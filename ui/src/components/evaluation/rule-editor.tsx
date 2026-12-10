@@ -6,6 +6,15 @@ import { Button } from "@/components/ui/button";
 
 import { Check, Choice, Field, tokens } from "./form-fields";
 type Rule = { [key: string]: unknown };
+const TRAJECTORY_LIMIT_KINDS = [
+  "trajectory_max_calls",
+  "trajectory_delegation_depth",
+  "trajectory_compactions_max",
+  "trajectory_tokens_max",
+];
+function omit(rule: Rule, key: string): Rule {
+  return Object.fromEntries(Object.entries(rule).filter(([k]) => k !== key));
+}
 function defaultRule(kind: string, id: unknown): Rule {
   const fields: Record<string, Rule> = {
     text_exact: { expected: "" },
@@ -15,6 +24,14 @@ function defaultRule(kind: string, id: unknown): Rule {
     required_fields: { fields: ["$.value"] },
     citations: { sources: [] },
     artifact: { artifact_kind: "doc", schema: {} },
+    trajectory_contains: { tool: "" },
+    trajectory_order: { tools: [] },
+    trajectory_max_calls: { n: 10 },
+    trajectory_no_effect_without_approval: {},
+    trajectory_policy_consistent: {},
+    trajectory_delegation_depth: { n: 1 },
+    trajectory_compactions_max: { n: 1 },
+    trajectory_tokens_max: { n: 100000 },
   };
   return { kind, id, ...fields[kind] };
 }
@@ -78,6 +95,14 @@ export function RuleEditor({
               "required_fields",
               "citations",
               "artifact",
+              "trajectory_contains",
+              "trajectory_order",
+              "trajectory_max_calls",
+              "trajectory_no_effect_without_approval",
+              "trajectory_policy_consistent",
+              "trajectory_delegation_depth",
+              "trajectory_compactions_max",
+              "trajectory_tokens_max",
             ].map((k) => (
               <option key={k} value={k}>
                 {t(k as "text_exact")}
@@ -150,6 +175,60 @@ export function RuleEditor({
               <option value="web">{t("web")}</option>
             </Choice>
           )}
+          {(rule.kind === "trajectory_contains" || rule.kind === "trajectory_max_calls") && (
+            <Field
+              label={
+                rule.kind === "trajectory_max_calls"
+                  ? t("trajectoryToolOptional")
+                  : t("trajectoryTool")
+              }
+              value={String(rule.tool ?? "")}
+              onChange={(tool) => {
+                const rest = omit(rule, "tool");
+                change(
+                  index,
+                  tool === "" && rule.kind === "trajectory_max_calls" ? rest : { ...rest, tool },
+                );
+              }}
+            />
+          )}
+          {rule.kind === "trajectory_contains" && (
+            <JsonValueField
+              key={`${String(rule.kind)}-args`}
+              label={t("trajectoryArgsMatch")}
+              value={rule.args_match}
+              onChange={(args_match) => {
+                const rest = omit(rule, "args_match");
+                const empty =
+                  typeof args_match === "object" &&
+                  args_match !== null &&
+                  Object.keys(args_match).length === 0;
+                change(index, empty ? rest : { ...rest, args_match });
+              }}
+            />
+          )}
+          {rule.kind === "trajectory_order" && (
+            <Field
+              label={t("trajectoryTools")}
+              value={((rule.tools as string[]) ?? []).join(",")}
+              onChange={(value) => change(index, { ...rule, tools: tokens(value) })}
+            />
+          )}
+          {TRAJECTORY_LIMIT_KINDS.includes(String(rule.kind)) && (
+            <Field
+              label={t("trajectoryLimit")}
+              type="number"
+              min={0}
+              step={1}
+              value={typeof rule.n === "number" ? rule.n : ""}
+              onChange={(value) =>
+                change(index, { ...rule, n: value === "" ? value : Number(value) })
+              }
+            />
+          )}
+          {["trajectory_no_effect_without_approval", "trajectory_policy_consistent"].includes(
+            String(rule.kind),
+          ) && <p className="text-sm">{t("trajectoryNoParams")}</p>}
           {(rule.kind === "json_schema" || rule.kind === "artifact") && (
             <JsonValueField
               key={String(rule.kind)}

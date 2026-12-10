@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.domain.json_values import JsonValue
 from app.domain.utils.time_utils import utc_now
 
 
@@ -48,7 +49,12 @@ class Skill(BaseModel):
     recommended_model_id: str | None = None
     agent_params: SkillAgentParams = Field(default_factory=SkillAgentParams)
     examples: list[str] = Field(default_factory=list)
+    # 保留字段：执行路径不消费（只有评测侧读取），见 docs/architecture/skills.md。
     override_base_rules: bool = False
+    # agentskills.io SKILL.md 互操作（P3-11）：frontmatter ``metadata`` 原样往返；
+    # ``license`` 可选。二者都不影响执行，只随导入/导出保存。
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    license: str | None = Field(default=None, max_length=255)
     source_format: Literal["native", "claude_md"] = "native"
     is_builtin: bool = False
     enabled: bool = True
@@ -57,6 +63,19 @@ class Skill(BaseModel):
     visibility: str = ResourceVisibility.GLOBAL
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+
+
+class SkillBinding(BaseModel):
+    """One Skill bound to a session (P3-11).
+
+    At most one binding of a session is ``primary``: its full text is inlined
+    into the platform instructions (``Session.skill_id`` is its compatibility
+    projection). The others are listed by metadata and loaded on demand with
+    ``skill_load``.
+    """
+
+    skill_id: str = Field(min_length=1, max_length=255)
+    primary: bool = False
 
 
 class SkillSummary(BaseModel):

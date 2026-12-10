@@ -10,13 +10,17 @@ from app.domain.evaluation.errors import ReplayMismatch
 from app.domain.evaluation.recording import (
     MAX_RECORDING_TOTAL_BYTES,
     RecordedContract,
+    RecordedPolicyDecision,
     RecordingCitationEvidence,
     RecordingManifest,
     RecordingSelection,
     RecordingSlot,
     canonical,
+    code_execute_result_schema,
+    delegate_result_schema,
     recording_key,
     sanitize_result,
+    validate_code_sub_invocations,
 )
 from app.domain.execution.context_resources import ContextResourceEvidence
 from app.domain.models.audit_log import AuditLog
@@ -24,11 +28,16 @@ from app.domain.models.knowledge_citation import KnowledgeCitation, deduplicate_
 from app.domain.models.resource_pin import ResourceIdentity
 from app.domain.models.tool_policy import ToolEffect
 from app.domain.models.tool_result import ToolResult
+from app.domain.services.tools.code_execute_tool import CODE_EXECUTE_TOOL_NAME
+from app.domain.services.tools.delegate_tool import DELEGATE_TOOL_NAME
 
 
 class RecordingWorker:
-    def __init__(self, service, object_lifecycle):
+    def __init__(self, service, object_lifecycle, *, trajectories=False):
         self.service, self.lifecycle = service, object_lifecycle
+        # Trajectory/cassette evidence reads kernel-only formal events and physical
+        # receipts; only the kernel-side maintenance worker can enable it.
+        self.trajectories = trajectories
 
     async def generate(self, scope, principal, job_id):
         service = self.service
@@ -40,11 +49,27 @@ class RecordingWorker:
             await uow.commit()
         if token is None:
             return
+        if await self._rerecord_pending(scope, principal, row, token):
+            return
         try:
-            manifest = await self._generate(scope, principal, row, token)
+            tool_slots: dict = {}
+            manifest = await self._generate(scope, principal, row, token, tool_slots=tool_slots)
+            evidence = (
+                await self._run_evidence(scope, principal, row["source_run_id"])
+                if self.trajectories
+                else None
+            )
+            if evidence is not None:
+                *evidence, policy = evidence
+                manifest = with_policy_decisions(manifest, tool_slots, policy)
             request_id = "recording-publish:" + str(job_id)
             async with service.uow_factory(service.auth(scope, principal, request_id)) as uow:
                 await uow.evaluation_dataset.authorize(scope, principal, write=True)
+                recorded = None
+                if evidence is not None:
+                    manifest, recorded = await self._bind_evidence(
+                        uow, scope, manifest, job_id, *evidence
+                    )
                 await uow.evaluation_recording.publish(scope, manifest, token)
                 await uow.resource_pins.acquire(
                     scope, "recording_version", str(manifest.id), manifest.pins
@@ -74,6 +99,19 @@ class RecordingWorker:
                     ),
                     authorization=service.auth(scope, principal, request_id),
                 )
+                if recorded is not None:
+                    await uow.audit.add_evaluation(
+                        AuditLog(
+                            actor_user_id=principal.user_id,
+                            team_id=scope.team_id,
+                            action="evaluation.trajectory_recorded",
+                            resource_type="evaluation_recording",
+                            resource_id=str(job_id),
+                            request_id=request_id,
+                            metadata={"revision": 1, **recorded.model_dump(mode="json")},
+                        ),
+                        authorization=service.auth(scope, principal, request_id),
+                    )
                 await uow.evaluation_dataset.authorize(scope, principal, write=True)
                 await uow.commit()
         except (ValueError, PermissionError) as error:
@@ -89,15 +127,39 @@ class RecordingWorker:
                 await uow.commit()
         # Crashes/transport errors keep a reclaimable lease, never ready partial output.
 
-    async def _generate(self, scope, principal, job, token):
+    async def _rerecord_pending(self, scope, principal, job, token):
+        """True when a rerecord job's sub-batch Run is not ready (job deferred or failed).
+
+        Ordinary jobs (no rerecord sub-batch) return False and generate as before.
+        """
+        service = self.service
+        auth = service.auth(scope, principal)
+        async with service.uow_factory(auth) as uow:
+            await uow.evaluation_dataset.authorize(scope, principal, write=True)
+            source = await uow.evaluation_batch.rerecord_source(scope, job["id"])
+            decision = rerecord_readiness(source, job["source_run_id"])
+            if decision == "wait":
+                await uow.evaluation_recording.defer(
+                    scope, job["id"], token, seconds=RERECORD_WAIT_SECONDS
+                )
+            elif decision != "ready":
+                await uow.evaluation_recording.fail(scope, job["id"], token, decision)
+            await uow.commit()
+        return decision != "ready"
+
+    async def _generate(self, scope, principal, job, token, *, tool_slots=None):
+        """``tool_slots`` (when given) collects slot id -> source tool.call activity id."""
         source, run_id = self.service.source, job["source_run_id"]
         at, steps = await source.steps(scope, run_id)
         if any(step.activity_id is not None and step.status != "completed" for step in steps):
             raise ReplayMismatch("source_activity_incomplete")
         selections = {s.tool: s for s in map(RecordingSelection.model_validate, job["selection"])}
-        from app.application.evaluation.context_recording import SUMMARY_RECORDING_TOOL
+        from app.application.evaluation.context_recording import (
+            SAFETY_RECORDING_TOOL,
+            SUMMARY_RECORDING_TOOL,
+        )
 
-        if SUMMARY_RECORDING_TOOL in selections:
+        if SUMMARY_RECORDING_TOOL in selections or SAFETY_RECORDING_TOOL in selections:
             raise ReplayMismatch("context_recording_selection_reserved")
         evidence, pins, contracts, slots, catalog = {}, {}, {}, [], None
         citation_evidence = {}
@@ -179,6 +241,18 @@ class RecordingWorker:
             )
             contracts[contract.name] = contract
             slots.append(slot)
+        recorded_safety: set[str] = set()
+        for step, inp, out, _input_redacted, output_redacted in evidence.values():
+            if out.get("kind") != "safety_classification":
+                continue
+            # P4-07: one slot per classified text digest (a RetryRun generation
+            # classifying the same text again is the same slot).
+            safety = await self._safety_slot(
+                scope, principal, job, token, step, inp, out, output_redacted, recorded_safety
+            )
+            if safety is not None:
+                contracts[safety[0].name] = safety[0]
+                slots.append(safety[1])
         for step, inp, out, input_redacted, _output_redacted in evidence.values():
             kind = out.get("kind")
             if kind not in {"tool", "retrieval"}:
@@ -227,6 +301,14 @@ class RecordingWorker:
                     args[contract.policy.approval_feedback_param] = feedback
                 result = json.loads(out["message"]["content"])
                 schema = ToolResult.model_json_schema()
+                if name == CODE_EXECUTE_TOOL_NAME:
+                    # P3-09: the script's callbacks (by sequence id) are part of
+                    # the recorded result; replay serves them aligned.
+                    schema = code_execute_result_schema()
+                elif name == DELEGATE_TOOL_NAME:
+                    # Decision 13: the delegate result (child summary, refs, child
+                    # identity) is kept whole; replay serves it, no child re-runs.
+                    schema = delegate_result_schema()
             selection = selections.get(name)
             if selection is None:
                 raise ReplayMismatch("recording_selection_incomplete")
@@ -250,9 +332,15 @@ class RecordingWorker:
             if "[redacted]" in canonical(args).decode():
                 raise ReplayMismatch("recording_arguments_redacted")
             normalized = selection.rule.normalize(args, contract.arguments_schema)
-            clean = sanitize_result(
-                result, schema, selection.allowed_fields, selection.replacements
-            )
+            allowed_fields = selection.allowed_fields
+            if kind == "tool" and name == CODE_EXECUTE_TOOL_NAME and "sub_invocations" in result:
+                try:
+                    validate_code_sub_invocations(result["sub_invocations"])
+                except (TypeError, ValueError) as error:
+                    raise ReplayMismatch("code_sub_invocations_invalid") from error
+                if "sub_invocations" not in allowed_fields:
+                    allowed_fields = (*allowed_fields, "sub_invocations")
+            clean = sanitize_result(result, schema, allowed_fields, selection.replacements)
             if sanitize_content(clean) != clean or "[redacted]" in canonical(clean).decode():
                 raise ReplayMismatch("replacement_requires_redaction")
             if contract.policy.effect != ToolEffect.READ_ONLY:
@@ -264,9 +352,12 @@ class RecordingWorker:
                 claim_token=token,
                 body=canonical(clean),
             )
+            slot_id = uuid4()
+            if kind == "tool" and tool_slots is not None:
+                tool_slots[slot_id] = str(step.activity_id)
             slots.append(
                 RecordingSlot(
-                    id=uuid4(),
+                    id=slot_id,
                     tool=name,
                     contract_digest=contract.digest,
                     match_key=recording_key(
@@ -302,6 +393,141 @@ class RecordingWorker:
             contracts=tuple(contracts.values()),
             slots=tuple(slots),
             pins=tuple(pins.values()),
+        )
+
+    async def _run_evidence(self, scope, principal, run_id):
+        """Terminal-Run facts read before the publication transaction."""
+        from app.application.evaluation.trajectory_builder import (
+            APPROVAL_EVENT_TYPES,
+            FORMAL_EVENT_TYPES,
+            build_cassette,
+            build_trajectory,
+        )
+        from app.application.execution.activity_types import MODEL_CALL
+
+        async with self.service.uow_factory(self.service.auth(scope, principal)) as uow:
+            await uow.evaluation_dataset.authorize(scope, principal, write=False)
+            repo = uow.evaluation_recording
+            events = await repo.formal_events(scope, run_id, FORMAL_EVENT_TYPES)
+            dispatches = await repo.dispatches_for_run(scope, run_id)
+            responses = await repo.responses_for_run(scope, run_id)
+            contracts = {}
+            for event in events:
+                payload = event["payload"]
+                if (
+                    event["event_type"] != "ActivityRequested"
+                    or payload.get("activity_type") != MODEL_CALL
+                ):
+                    continue
+                try:
+                    captured = await repo.captured(scope, run_id, payload["activity_id"])
+                except ReplayMismatch:
+                    continue  # no catalog for this round: its tools keep effect "unknown"
+                for raw in captured.get("contracts", ()):
+                    contract = RecordedContract.model_validate(raw)
+                    contracts.setdefault(contract.name, contract)
+        steps = [e for e in events if e["event_type"] not in APPROVAL_EVENT_TYPES]
+        approvals = [e for e in events if e["event_type"] in APPROVAL_EVENT_TYPES]
+        trajectory = build_trajectory(
+            run_id,
+            steps,
+            approvals=approvals,
+            dispatches=dispatches,
+            contracts=contracts,
+            responses=responses,
+        )
+        # No physical send means there is nothing a replay could serve: no cassette.
+        cassette = (
+            build_cassette(run_id, dispatches, responses, steps=steps, approvals=approvals)
+            if dispatches
+            else None
+        )
+        if cassette is not None and not cassette.entries:
+            cassette = None
+        return trajectory, cassette, policy_facts(events)
+
+    async def _bind_evidence(self, uow, scope, manifest, job_id, trajectory, cassette):
+        from app.domain.evaluation.trajectory import TrajectoryRecorded
+
+        repo = uow.evaluation_recording
+        trajectory_id, trajectory_digest = await repo.publish_trajectory(scope, trajectory, job_id)
+        cassette_id = cassette_digest = None
+        if cassette is not None:
+            cassette_id, cassette_digest = await repo.publish_cassette(scope, cassette, job_id)
+        bound = RecordingManifest.model_validate(
+            manifest.model_dump()
+            | {
+                "trajectory_id": trajectory_id,
+                "trajectory_digest": trajectory_digest,
+                "cassette_id": cassette_id,
+                "cassette_digest": cassette_digest,
+            }
+        )
+        return bound, TrajectoryRecorded(
+            job_id=job_id,
+            run_id=trajectory.run_id,
+            trajectory_digest=trajectory_digest,
+            cassette_digest=cassette_digest,
+            step_count=len(trajectory.steps),
+            entry_count=len(cassette.entries) if cassette is not None else 0,
+        )
+
+    async def _safety_slot(self, scope, principal, job, token, step, inp, out, redacted, seen):
+        """A recorded ``safety.classify`` result, keyed by its text digest (P4-07).
+
+        Only the score, its source and a fallback reason are recorded; the
+        classified text never is (the slot matches on its digest).
+        """
+        from app.application.evaluation.context_recording import (
+            safety_recording_contract,
+            safety_replay_group,
+        )
+        from app.domain.evaluation.recording import MatchRule
+
+        digest = out.get("texts_digest")
+        safety = out.get("safety")
+        if digest is None:
+            # Nothing was classified (no untrusted text): nothing to replay.
+            return None
+        if (
+            redacted
+            or not isinstance(digest, str)
+            or len(digest) != 64
+            or inp.get("request", {}).get("texts_digest") != digest
+            or not isinstance(safety, dict)
+            or set(safety) - {"suspicion_score", "source", "fallback"}
+        ):
+            raise ReplayMismatch("safety_recording_evidence_unavailable")
+        if digest in seen:
+            return None
+        seen.add(digest)
+        contract = safety_recording_contract()
+        group = safety_replay_group(digest)
+        args = {"texts_digest": digest}
+        body = canonical({"safety": safety, "texts_digest": digest})
+        object_id, result_digest, size = await self.lifecycle.put(
+            self.service.auth(scope, principal),
+            job_id=job["id"],
+            claim_token=token,
+            body=body,
+        )
+        return contract, RecordingSlot(
+            id=uuid4(),
+            tool=contract.name,
+            contract_digest=contract.digest,
+            match_key=recording_key(
+                contract.name, contract.digest, args, "root", 0, parallel_group=group
+            ),
+            rule=MatchRule(),
+            branch="root",
+            parallel_group=group,
+            ordinal=0,
+            source_step_id=step.step_id,
+            source_parent_step_id=step.parent_step_id,
+            object_id=object_id,
+            result_digest=result_digest,
+            result_bytes=size,
+            simulated_effect=False,
         )
 
     async def _summary_slot(self, scope, principal, job, token, step, inp, out, redacted, evidence):
@@ -383,6 +609,80 @@ class RecordingWorker:
             result_bytes=size,
             simulated_effect=False,
         )
+
+
+RERECORD_WAIT_SECONDS = 30
+
+
+def rerecord_readiness(source, run_id) -> str:
+    """``ready`` | ``wait`` | a failure reason, for a job whose source is a rerecord sub-batch.
+
+    ``source`` is the sub-batch row (None: not a rerecord job, generate as usual). The
+    job is bound to the predicted attempt-0 Run; a scheduler retry admits a different
+    Run, which this job can no longer follow.
+    """
+    from app.domain.evaluation.batch import TERMINAL_BATCH, TERMINAL_EXECUTION
+
+    if source is None:
+        return "ready"
+    if source["run_id"] is not None and source["run_id"] != run_id:
+        return "rerecord_source_unavailable"
+    if source["execution_status"] == "succeeded":
+        return "ready"
+    if source["execution_status"] in TERMINAL_EXECUTION:
+        return "rerecord_source_failed"
+    if source["batch_status"] in TERMINAL_BATCH:
+        return "rerecord_source_unavailable"
+    return "wait"
+
+
+def policy_facts(events) -> dict[str, tuple[str, str]]:
+    """tool.call activity id -> (tier, policy_revision_digest) from PolicyEvaluated facts."""
+    evaluated = {
+        str(event["payload"]["invocation_id"]): (
+            str(event["payload"]["tier"]),
+            str(event["payload"]["policy_revision_digest"]),
+        )
+        for event in events
+        if event["event_type"] == "PolicyEvaluated"
+    }
+    facts = {}
+    for event in events:
+        payload = event["payload"]
+        invocation = payload.get("invocation_id")
+        if event["event_type"] == "ActivityRequested" and str(invocation) in evaluated:
+            facts[str(payload["activity_id"])] = evaluated[str(invocation)]
+    return facts
+
+
+def with_policy_decisions(manifest, tool_slots, policy):
+    """Upgrade to a v2 manifest whose every slot carries the recorded policy decision.
+
+    Runs recorded before policy evaluation have no PolicyEvaluated facts and stay
+    v1. Otherwise each tool slot takes its invocation's frozen tier; kernel-internal
+    slots (retrieval, context summary) are not policy-governed and record T0 under
+    the Run's single frozen revision.
+    """
+    if not policy:
+        return manifest
+    revisions = {revision for _, revision in policy.values()}
+    if len(revisions) != 1:
+        raise ReplayMismatch("recording_policy_revision_ambiguous")
+    (revision,) = revisions
+    slots = []
+    for slot in manifest.slots:
+        if slot.id in tool_slots:
+            fact = policy.get(tool_slots[slot.id])
+            if fact is None:
+                raise ReplayMismatch("recording_policy_decision_missing")
+            tier = fact[0]
+        else:
+            tier = "T0"
+        decision = RecordedPolicyDecision(tier=tier, policy_revision_digest=revision)
+        slots.append(slot.model_copy(update={"policy_decision": decision}))
+    return RecordingManifest.model_validate(
+        manifest.model_dump() | {"schema_version": 2, "slots": [s.model_dump() for s in slots]}
+    )
 
 
 def retrieval_contract():

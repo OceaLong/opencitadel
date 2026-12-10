@@ -98,6 +98,7 @@ async def test_service_api_key_cannot_bypass_auditor_read_only_role():
     with pytest.raises(ForbiddenError):
         await require_service_api_key(
             x_api_key="sk-existing-auditor-key",
+            x_workspace_id=None,
             hasher=_Hasher(),
             uow_factory=_Uow,
         )

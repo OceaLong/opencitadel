@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 import app.execution_kernel_main as kernel_main
+from app.application.execution.outbox_dispatcher import DispatchStats
 from app.application.ports.coordination import RedisConnectivity
 from app.application.ports.streams import WakeupBatch
 from app.execution_kernel_main import ExecutionKernelProcess
@@ -68,7 +69,7 @@ class _IdleRuntime:
         return SimpleNamespace(fired=0)
 
     async def run_outbox_once(self, **_kwargs):
-        return SimpleNamespace(claimed=0)
+        return DispatchStats(claimed=0, published=0, failed=0)
 
 
 class _BlockingRuntime(_IdleRuntime):

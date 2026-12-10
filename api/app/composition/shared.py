@@ -13,8 +13,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.application.execution.activity_inputs import ActivityObjectStore
 from app.application.execution.admission import RunAdmissionService
 from app.application.execution.command_ingress import CommandIngress
+from app.application.execution.policy_evaluation import (
+    PolicyEvaluationService,
+    RepositoryCedarRevisions,
+)
 from app.application.execution.public_projection import PublicEventCursor
 from app.application.execution.run_control import RunControlService
+from app.application.ports.anchor import AnchorAdapter
 from app.application.ports.crypto import (
     ApplicationUrls,
     OutboundNetworkPolicy,
@@ -23,12 +28,18 @@ from app.application.ports.crypto import (
     TokenCodecPort,
     VersionedSecretCipher,
 )
+from app.application.ports.observability import install_governance_counter_sink
 from app.application.ports.reporting import (
     AuditVerificationKeyring,
     ComplianceRuntimeValues,
 )
 from app.application.services.a2a_server_service import A2AServerService
 from app.application.services.agent_service import AgentService
+from app.application.services.approver_eligibility import (
+    ApprovalDecisionGate,
+    RunGovernanceSource,
+)
+from app.application.services.approver_group_service import ApproverGroupService
 from app.application.services.artifact_service import ArtifactService
 from app.application.services.audit_service import AuditService
 from app.application.services.auth_service import AuthService, RedisAuthThrottleStore
@@ -41,6 +52,7 @@ from app.application.services.compliance_service import (
 )
 from app.application.services.embedding_service import EmbeddingService
 from app.application.services.evidence_service import EvidenceService
+from app.application.services.evidence_signing_keyring import EvidenceSigningKeyring
 from app.application.services.execution_usage_service import ExecutionUsageService
 from app.application.services.file_service import FileService
 from app.application.services.governance_overview_service import GovernanceOverviewService
@@ -49,6 +61,7 @@ from app.application.services.inference_binding_service import InferenceBindingS
 from app.application.services.inference_endpoint_service import InferenceEndpointService
 from app.application.services.inference_model_service import InferenceModelService
 from app.application.services.inference_status_service import InferenceStatusService
+from app.application.services.integration_secret_service import IntegrationSecretService
 from app.application.services.integration_server_service import (
     A2AIntegrationService,
     MCPServerService,
@@ -63,6 +76,7 @@ from app.application.services.patrol_pack_service import PatrolPackService
 from app.application.services.patrol_remediation_service import PatrolRemediationService
 from app.application.services.patrol_run_service import PatrolRunService
 from app.application.services.quota_service import QuotaService
+from app.application.services.reasoning_candidates import ReasoningCandidates
 from app.application.services.resource_binding_service import ResourceBindingService
 from app.application.services.resource_guard_service import ResourceGuardService
 from app.application.services.runtime_policy_reader import RuntimePolicyReader
@@ -78,6 +92,11 @@ from app.composition.context_runtime import (
     build_context_runtime,
     context_admission_sources,
 )
+from app.composition.integration_secrets import (
+    build_credential_proxy,
+    build_integration_secret_service,
+)
+from app.composition.outbound_policy import outbound_network_policy
 from app.composition.tasks import TaskSupervisor
 from app.composition.types import ResourceBundle
 from app.composition.uow import DBUnitOfWorkDependencies, create_uow_factory
@@ -89,7 +108,6 @@ from app.domain.models.health_status import HealthStatus
 from app.domain.repositories.runtime_policy_repository import RuntimePolicyRepository
 from app.domain.repositories.uow import UnitOfWorkFactory
 from app.domain.services.resource_version_provider import ResourceVersionProviderRegistry
-from app.domain.utils.outbound_url import parse_allowed_ports
 from app.infrastructure.adapters.connection_pool import (
     InfrastructureA2AConnectionPoolAdapter,
     InfrastructureMCPConnectionPoolAdapter,
@@ -126,9 +144,12 @@ from app.infrastructure.adapters.reporting_ports import (
     PrometheusGovernanceMetricsAdapter,
 )
 from app.infrastructure.adapters.security_ports import (
-    FernetSecretEnvelopeAdapter,
     FernetVersionedSecretCipherAdapter,
+    HeuristicCredentialClassifier,
     JwtTokenCodecAdapter,
+)
+from app.infrastructure.execution.postgres_execution_evidence import (
+    PostgresExecutionEvidenceSource,
 )
 from app.infrastructure.execution.postgres_public_projection import PostgresPublicProjection
 from app.infrastructure.execution.postgres_run_projection import PostgresRunProjection
@@ -149,7 +170,7 @@ from app.infrastructure.external.search.providers import (
     resolve_search_capability,
 )
 from app.infrastructure.external.session_list_notifier import DebouncedSessionListPublisher
-from app.infrastructure.observability.otel_adapter import OtelObservabilityAdapter
+from app.infrastructure.repositories.db_evidence_anchor_repository import DBEvidenceAnchorRecorder
 from app.infrastructure.repositories.db_execution_usage_repository import DBExecutionUsageRepository
 from app.infrastructure.repositories.postgres_runtime_policy_repository import (
     PostgresRuntimePolicyRepository,
@@ -171,6 +192,8 @@ class SharedServices:
     uow_factory: UnitOfWorkFactory
     runtime_policy_repository: RuntimePolicyRepository
     runtime_policy_reader: RuntimePolicyReader
+    # The one policy evaluation entry (tool calls, remediation propose and send).
+    policy_evaluation: PolicyEvaluationService
     token_codec: TokenCodecPort
     secret_cipher: VersionedSecretCipher
     password_hasher: PasswordHashPort
@@ -192,6 +215,9 @@ class SharedServices:
     usage_stats_service: UsageStatsService
     quota_service: QuotaService
     mcp_integration_service: MCPServerService
+    integration_secret_service: IntegrationSecretService
+    # API process only (``open_api_runtime``); None in every other composition.
+    evidence_signing_keyring: EvidenceSigningKeyring | None
     a2a_integration_service: A2AIntegrationService
     inference_model_service: InferenceModelService
     inference_endpoint_service: InferenceEndpointService
@@ -201,6 +227,7 @@ class SharedServices:
     inference_status_service: InferenceStatusService
     skill_service: SkillService
     team_service: TeamService
+    approver_group_service: ApproverGroupService
     service_api_key_service: ServiceApiKeyService
     memory_service: MemoryService
     llm_token_usage_service: LLMTokenUsageService
@@ -231,7 +258,6 @@ class SharedServices:
     search_engine: SearchEngine | None
     image_generator: ProviderImageGenerator
     resilient_llm_factory: ResilientLLMFactoryAdapter
-    observability: OtelObservabilityAdapter
 
 
 class _PostgresHealthChecker:
@@ -274,16 +300,19 @@ def _application_urls(resources: ResourceBundle) -> ApplicationUrls:
     )
 
 
+def _mcp_runner_launcher(resources, build):
+    """Only the execution kernel launches mcp-runners; the API process gets none.
+
+    Without a launcher a stdio MCP connection from the API (e.g. a channel
+    validation) fails ``MCP_RUNNER_NOT_CONFIGURED`` instead of starting one.
+    """
+    if resources.role is not ProcessRole.EXECUTION_KERNEL:
+        return None
+    return build(resources.settings)
+
+
 def _outbound_policy(resources: ResourceBundle) -> OutboundNetworkPolicy:
-    settings = resources.settings
-    return OutboundNetworkPolicy(
-        allowed_ports=parse_allowed_ports(settings.outbound_allowed_ports),
-        allow_private_hosts=frozenset(
-            value.strip()
-            for value in settings.outbound_private_host_allowlist.split(",")
-            if value.strip()
-        ),
-    )
+    return outbound_network_policy(resources.settings)
 
 
 def _audit_keyring(resources: ResourceBundle) -> AuditVerificationKeyring:
@@ -354,6 +383,10 @@ def build_shared_services(
     runtime_policy_repository_factory: RuntimePolicyRepositoryFactory = (
         _default_runtime_policy_repository
     ),
+    evidence_signing_keyring_factory: (
+        Callable[[IntegrationSecretService], EvidenceSigningKeyring] | None
+    ) = None,
+    evidence_anchor_factory: Callable[[OutboundNetworkPolicy], AnchorAdapter] | None = None,
 ) -> SharedServices:
     """Build one explicit service graph without starting background work."""
 
@@ -415,7 +448,6 @@ def build_shared_services(
         previous_secrets=settings.jwt_previous_secrets,
     )
     token_codec = JwtTokenCodecAdapter(codec=jwt_service)
-    secret_envelope = FernetSecretEnvelopeAdapter(cipher=cipher)
     application_urls = _application_urls(resources)
     outbound_policy = _outbound_policy(resources)
     service_api_key_hasher = ServiceApiKeyHasher()
@@ -436,6 +468,9 @@ def build_shared_services(
         secret=settings.audit_signing_key,
     )
     governance_metrics = PrometheusGovernanceMetricsAdapter()
+    # Application-side GovernanceCounter handles (credential leaks, secret
+    # redactions, anchor failures) record into the Prometheus registry.
+    install_governance_counter_sink(governance_metrics)
 
     audit_summary_query = SqlAlchemyAuditSummaryQuery(
         session_factory=resources.postgres.session_factory
@@ -454,9 +489,19 @@ def build_shared_services(
     )
     usage_query = SqlAlchemyUsageQuery(session_factory=resources.postgres.session_factory)
 
-    observability = OtelObservabilityAdapter(settings=settings)
+    # MCP url/headers/env references resolve only here, at connection time.
+    credential_proxy = build_credential_proxy(uow_factory, settings)
+    # stdio MCP servers run in mcp-runner containers (env injected there only);
+    # in-process spawning is the MCP_STDIO_IN_PROCESS development mode.
+    from app.infrastructure.external.tools.mcp_runner_launcher import (
+        build_mcp_runner_launcher,
+    )
+
     mcp_connection_pool = InfrastructureMCPConnectionPoolAdapter(
         outbound_policy=outbound_policy,
+        credential_resolver=credential_proxy.resolve_mcp,
+        stdio_in_process=settings.mcp_stdio_in_process,
+        runner_launcher=_mcp_runner_launcher(resources, build_mcp_runner_launcher),
     )
     a2a_connection_pool = InfrastructureA2AConnectionPoolAdapter(
         outbound_policy=outbound_policy,
@@ -551,11 +596,13 @@ def build_shared_services(
         governance_metrics=governance_metrics,
         summary_query=audit_summary_query,
     )
+    integration_secret_service = build_integration_secret_service(uow_factory, settings)
     mcp_integration_service = MCPServerService(
         uow_factory=uow_factory,
-        secret_envelope=secret_envelope,
+        credentials=HeuristicCredentialClassifier(),
         outbound_policy=outbound_policy,
         audit_service=audit_service,
+        secret_service=integration_secret_service,
     )
     a2a_integration_service = A2AIntegrationService(
         uow_factory=uow_factory,
@@ -682,8 +729,13 @@ def build_shared_services(
     )
     from app.infrastructure.execution.admission_definition_resolver import (
         AdmissionDefinitionResolver,
+        PinnedDefinitionLookup,
     )
     from app.infrastructure.execution.context_file_authority import ContextInputResourceResolver
+    from app.infrastructure.execution.postgres_run_principals import PostgresRunPrincipalStore
+
+    def run_principals(work):
+        return PostgresRunPrincipalStore(work.db_session)
 
     run_admission_service = RunAdmissionService(
         command_ingress=command_ingress,
@@ -692,7 +744,12 @@ def build_shared_services(
         policy_heads=runtime_policy_reader,
         context_resource_resolver=ContextInputResourceResolver(activity_objects),
         definition_resolver=AdmissionDefinitionResolver(),
+        # Delegated child Runs keep their parent's exact pin (P3-07).
+        definition_lookup=PinnedDefinitionLookup(),
+        # ...and their parent's frozen Execution Policy revision (spec §5).
+        execution_revisions=runtime_policy_repository.load_execution_revision,
         transaction_factory=lambda: uow_factory(execution_authorization),
+        run_principals=run_principals,
         # Hard per-scope root admission ceiling including pending commands (0 disables).
         max_active_runs_per_scope=settings.execution_max_active_runs_per_scope,
     )
@@ -739,6 +796,17 @@ def build_shared_services(
         object_storage=object_storage,
         file_storage=file_storage,
     )
+    # Only the API composition passes a factory: the signing key (and any
+    # preset private key) never exists in kernel or evaluation processes.
+    evidence_signing_keyring = (
+        evidence_signing_keyring_factory(integration_secret_service)
+        if evidence_signing_keyring_factory is not None
+        else None
+    )
+    # Evidence exports (and their anchoring) run in the API process only.
+    evidence_anchor_adapter = (
+        evidence_anchor_factory(outbound_policy) if evidence_anchor_factory is not None else None
+    )
     evidence_service = EvidenceService(
         uow_factory=uow_factory,
         audit_service=audit_service,
@@ -747,6 +815,18 @@ def build_shared_services(
         report_renderer=report_renderer,
         evidence_signer=evidence_signer,
         session_query=evidence_session_query,
+        execution_source=PostgresExecutionEvidenceSource(
+            session_factory=resources.postgres.session_factory,
+            authorization=execution_authorization,
+        ),
+        max_content_bytes=settings.evidence_max_content_bytes,
+        signing_keyring=evidence_signing_keyring,
+        anchor_adapter=evidence_anchor_adapter,
+        anchor_recorder=(
+            DBEvidenceAnchorRecorder(resources.postgres.session_factory)
+            if evidence_anchor_adapter is not None
+            else None
+        ),
     )
     outbound_notifier = HttpEmailOutboundNotifier(
         outbound_policy=outbound_policy,
@@ -788,6 +868,12 @@ def build_shared_services(
         evidence_service=evidence_service,
         audit_service=audit_service,
         evidence_signer=evidence_signer,
+        signing_keyring=evidence_signing_keyring,
+    )
+    policy_evaluation = PolicyEvaluationService(
+        cedar_revisions=RepositoryCedarRevisions(runtime_policy_repository),
+        # Live kill switch (Operations Policy), read at every evaluation.
+        operations=runtime_policy_reader,
     )
     patrol_remediation_service = PatrolRemediationService(
         uow_factory=uow_factory,
@@ -797,6 +883,8 @@ def build_shared_services(
         run_admission_service=run_admission_service,
         policy_reader=runtime_policy_reader,
         governance_metrics=governance_metrics,
+        # Propose evaluates with the same entry the remediation Activity uses.
+        policy_evaluation=policy_evaluation,
     )
     scheduled_job_service = ScheduledJobService(
         uow_factory=uow_factory,
@@ -819,11 +907,24 @@ def build_shared_services(
         context_sources_factory=context_admission_sources(
             signing_secret=settings.database_authorization_signing_secret
         ),
+        reasoning_candidates=ReasoningCandidates(
+            models=inference_model_service, policy_reader=runtime_policy_reader
+        ),
         # Event-driven chat SSE wakeup: subscribe to the same execution:wakeup
         # stream the kernel OutboxDispatcher publishes to, instead of fixed DB
         # polling. Requires the API's general_redis to point at the same Redis
         # instance/DB as the kernel; falls back to bounded polling otherwise.
         events_wakeup=RedisWakeupAdapter(redis),
+        # Approver eligibility against the governance each Run froze.
+        approval_gate=ApprovalDecisionGate(
+            governance_for_run=RunGovernanceSource(
+                run_projection=run_projection, policy_revisions=runtime_policy_repository
+            )
+        ),
+        run_principals=run_principals,
+    )
+    approver_group_service = ApproverGroupService(
+        uow_factory=uow_factory, audit_service=audit_service
     )
     a2a_server_service = A2AServerService(
         agent_service=agent_service,
@@ -846,6 +947,7 @@ def build_shared_services(
         uow_factory=uow_factory,
         runtime_policy_repository=runtime_policy_repository,
         runtime_policy_reader=runtime_policy_reader,
+        policy_evaluation=policy_evaluation,
         token_codec=token_codec,
         secret_cipher=versioned_cipher,
         password_hasher=password_hasher,
@@ -867,6 +969,8 @@ def build_shared_services(
         usage_stats_service=usage_stats_service,
         quota_service=quota_service,
         mcp_integration_service=mcp_integration_service,
+        integration_secret_service=integration_secret_service,
+        evidence_signing_keyring=evidence_signing_keyring,
         a2a_integration_service=a2a_integration_service,
         inference_model_service=inference_model_service,
         inference_endpoint_service=inference_endpoint_service,
@@ -876,6 +980,7 @@ def build_shared_services(
         inference_status_service=inference_status_service,
         skill_service=skill_service,
         team_service=team_service,
+        approver_group_service=approver_group_service,
         service_api_key_service=service_api_key_service,
         memory_service=memory_service,
         llm_token_usage_service=llm_token_usage_service,
@@ -906,5 +1011,4 @@ def build_shared_services(
         search_engine=search_engine,
         image_generator=image_generator,
         resilient_llm_factory=resilient_llm_factory,
-        observability=observability,
     )

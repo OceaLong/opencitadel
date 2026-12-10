@@ -30,6 +30,7 @@ def migration_lock(settings: DeploymentSettings) -> Iterator[None]:
     engine = create_engine(
         sqlalchemy_sync_migration_database_uri(settings),
         pool_pre_ping=True,
+        hide_parameters=True,
     )
     try:
         with engine.connect() as connection:

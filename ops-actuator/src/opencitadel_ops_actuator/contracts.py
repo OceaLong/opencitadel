@@ -120,6 +120,66 @@ class RollbackRequest(RestartRequest):
     idempotency_key: str = Field(min_length=1, max_length=200)
 
 
+PlanAction = Literal["restart_workload", "scale_workload", "rollback_workload"]
+
+
+class PlanOperationRequest(BaseModel):
+    action: PlanAction
+    namespace: str = Field(min_length=1, max_length=253)
+    workload: str = Field(min_length=1, max_length=253)
+    kind: Literal["deployment", "statefulset"]
+    parameters: dict[str, Any] = Field(default_factory=dict)
+
+
+class PlanEnvelope(BaseModel):
+    """Read-only plan of one registered action: what it would patch, never patched.
+
+    ``plan_digest`` (see :func:`plan_digest`) is null exactly when
+    ``error_code`` is set.
+    """
+
+    schema_version: Literal[2] = 2
+    action: str
+    target: TargetIdentity | None = None
+    capability_hash: str
+    before_snapshot: dict[str, Any] = Field(default_factory=dict)
+    planned_patch: dict[str, Any] = Field(default_factory=dict)
+    impact_summary: str = Field(default="", max_length=2000)
+    plan_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    error_code: ActuatorErrorCode | None = None
+    error_message: str | None = Field(default=None, max_length=2000)
+
+
+# Spec fields of the before-snapshot the plan depends on: identity, spec
+# generation, desired replicas and a hash of the live pod template (image,
+# env, command, resources ...). Status churn (resourceVersion, ready
+# replicas) is not a different plan.
+PLAN_BASELINE_FIELDS = ("uid", "generation", "replicas", "template_sha256")
+
+
+def plan_digest(
+    action: str,
+    target: dict[str, Any],
+    capability_hash: str,
+    before_snapshot: dict[str, Any],
+    planned_patch: dict[str, Any],
+) -> str:
+    """sha256 of canonical UTF-8 JSON: action, target, capability_hash, baseline, planned_patch.
+
+    ``baseline`` is ``before_snapshot`` restricted to ``PLAN_BASELINE_FIELDS``.
+    """
+    payload = {
+        "action": action,
+        "target": target,
+        "capability_hash": capability_hash,
+        "baseline": {key: before_snapshot.get(key) for key in PLAN_BASELINE_FIELDS},
+        "planned_patch": planned_patch,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 def operation_payload_digest(
     action: str,
     target_ref: str,

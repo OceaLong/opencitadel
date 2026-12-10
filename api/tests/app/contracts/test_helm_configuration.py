@@ -67,6 +67,41 @@ def test_effect_integrity_quarantine_alert_renders_with_monitoring_enabled(tmp_p
     assert rule["for"] == "0m"
 
 
+def _alerts(documents):
+    return {
+        rule["alert"]: rule
+        for document in documents
+        if document["kind"] == "PrometheusRule"
+        for group in document["spec"]["groups"]
+        for rule in group["rules"]
+    }
+
+
+def test_governance_plane_alerts_render_only_when_monitoring_is_enabled(tmp_path):
+    assert not [d for d in _render(tmp_path) if d["kind"] == "PrometheusRule"]
+
+    alerts = _alerts(_render(tmp_path, {"monitoring": {"prometheusRule": {"enabled": True}}}))
+
+    expected = {
+        "OpencitadelPolicyDrift": ("sum(increase(policy_drift_total[5m])) > 0", "0m"),
+        "OpencitadelCredentialLeakBlocked": (
+            "sum by (surface, kind) (increase(credential_leak_blocked_total[5m])) > 0",
+            "0m",
+        ),
+        "OpencitadelEvidenceAnchorUnavailable": (
+            "sum by (kind) (increase(evidence_anchor_unavailable_total[1h])) > 0",
+            None,
+        ),
+        "OpencitadelApprovalAuditParked": ("max(execution_approval_audit_parked_rows) > 0", "5m"),
+    }
+    for name, (expr, duration) in expected.items():
+        assert alerts[name]["expr"].strip() == expr, name
+        assert alerts[name].get("for") == duration, name
+        # Annotations template only bounded labels and the value.
+        assert "$labels.run" not in alerts[name]["annotations"]["description"]
+    assert alerts["OpencitadelApprovalAuditParked"]["labels"]["severity"] == "critical"
+
+
 def _environment(document):
     return {
         entry["name"]: entry.get("value", entry.get("valueFrom"))
@@ -451,7 +486,7 @@ def test_existing_secret_references_keep_the_four_database_trust_domains(tmp_pat
 
 
 @pytest.mark.parametrize(
-    "missing", ["SESSION_SECRET", "POSTGRES_PASSWORD", "BOOTSTRAP_ADMIN_PASSWORD"]
+    "missing", ["SESSION_SECRET", "POSTGRES_PASSWORD", "BOOTSTRAP_ADMIN_PASSWORD", "SECRETS_KEK"]
 )
 def test_existing_application_secret_missing_required_key_is_rejected(tmp_path, missing):
     first = _render(tmp_path)
@@ -560,3 +595,252 @@ def test_upgrade_can_enable_optional_services_and_preserves_their_tokens(tmp_pat
         generated = _resource(second, "Secret", name)["stringData"][key]
         assert len(generated) >= 32
         assert _resource(third, "Secret", name)["stringData"][key] == generated
+
+
+def _kek(documents) -> str:
+    return _resource(documents, "Secret", "citadel-secret")["stringData"]["SECRETS_KEK"]
+
+
+def test_first_install_generates_a_strong_kek_and_upgrades_keep_it(tmp_path):
+    from core.config import kek_material_problem
+
+    first = _render(tmp_path)
+    kek = _kek(first)
+    assert kek_material_problem(kek) is None
+    application = _resource(first, "Secret", "citadel-secret")["stringData"]
+    assert application["SECRETS_KEK_ID"] == "primary"
+    assert application["SECRETS_PREVIOUS_KEKS"] == "{}"
+    assert kek not in {application[key] for key in application if key != "SECRETS_KEK"}
+
+    chart, existing = _lookup_chart(tmp_path, first)
+    for _ in range(2):
+        again = _render(tmp_path, {"fixtureSecrets": existing}, chart=chart, upgrade=True)
+        assert _kek(again) == kek
+
+
+def test_explicit_kek_cannot_silently_replace_the_stored_one(tmp_path):
+    first = _render(tmp_path)
+    stored = _kek(first)
+    chart, existing = _lookup_chart(tmp_path, first)
+    replacement = "Zq3vZ0pNw7Ls9cXk2RtY8bFm4JdGaE1uQiO6hWnS5yVzC-_rPlKoTgUfMxBe7DjAsNq0Iw3vZpLmR9ck"
+    error = _render(
+        tmp_path,
+        {"fixtureSecrets": existing, "secrets": {"secretsKek": replacement}},
+        chart=chart,
+        upgrade=True,
+        succeeds=False,
+    )
+    assert "refusing to relabel" in error
+    assert stored not in error
+    assert replacement not in error
+
+    # Relabel attempt: new key under the stored id, even with the old key listed.
+    relabel = _render(
+        tmp_path,
+        {
+            "fixtureSecrets": existing,
+            "secrets": {
+                "secretsKek": replacement,
+                "secretsPreviousKeks": json.dumps({"old": stored}),
+            },
+        },
+        chart=chart,
+        upgrade=True,
+        succeeds=False,
+    )
+    assert "refusing to relabel" in relabel
+    for previous in ({"old": stored}, {"primary": replacement}, {}):
+        error = _render(
+            tmp_path,
+            {
+                "fixtureSecrets": existing,
+                "secrets": {
+                    "secretsKek": replacement,
+                    "secretsKekId": "k2",
+                    "secretsPreviousKeks": json.dumps(previous),
+                },
+            },
+            chart=chart,
+            upgrade=True,
+            succeeds=False,
+        )
+        assert 'secretsPreviousKeks["primary"]' in error
+        assert stored not in error
+        assert replacement not in error
+    # Unchanged: the explicit value equals the stored one.
+    unchanged = _render(
+        tmp_path,
+        {"fixtureSecrets": existing, "secrets": {"secretsKek": stored}},
+        chart=chart,
+        upgrade=True,
+    )
+    assert _kek(unchanged) == stored
+
+    rotated = _render(
+        tmp_path,
+        {
+            "fixtureSecrets": existing,
+            "secrets": {
+                "secretsKek": replacement,
+                "secretsKekId": "k2",
+                "secretsPreviousKeks": json.dumps({"primary": stored}),
+            },
+        },
+        chart=chart,
+        upgrade=True,
+    )
+    application = _resource(rotated, "Secret", "citadel-secret")["stringData"]
+    assert application["SECRETS_KEK"] == replacement
+    assert application["SECRETS_KEK_ID"] == "k2"
+    assert json.loads(application["SECRETS_PREVIOUS_KEKS"]) == {"primary": stored}
+
+
+def test_upgrade_that_lost_its_kek_fails_instead_of_generating_one(tmp_path):
+    first = _render(tmp_path)
+    chart, existing = _lookup_chart(tmp_path, first)
+    del existing["citadel-secret"]["data"]["SECRETS_KEK"]
+    error = _render(
+        tmp_path, {"fixtureSecrets": existing}, chart=chart, upgrade=True, succeeds=False
+    )
+    assert "refusing to generate a new KEK" in error
+
+
+def test_upgrade_of_a_release_that_never_had_a_kek_generates_one(tmp_path):
+    from core.config import kek_material_problem
+
+    first = _render(tmp_path)
+    chart, existing = _lookup_chart(tmp_path, first)
+    for key in ("SECRETS_KEK", "SECRETS_KEK_ID", "SECRETS_PREVIOUS_KEKS"):
+        del existing["citadel-secret"]["data"][key]
+    second = _render(tmp_path, {"fixtureSecrets": existing}, chart=chart, upgrade=True)
+    assert kek_material_problem(_kek(second)) is None
+    assert (
+        _resource(second, "Secret", "citadel-secret")["stringData"]["SECRETS_KEK_ID"] == "primary"
+    )
+
+
+def test_values_schema_rejects_a_weak_explicit_kek(tmp_path):
+    error = _render(tmp_path, {"secrets": {"secretsKek": "short-passphrase"}}, succeeds=False)
+    assert "secretsKek" in error
+
+
+def test_values_schema_rejects_a_kek_id_that_could_hold_a_key(tmp_path):
+    error = _render(
+        tmp_path,
+        {"secrets": {"secretsKekId": "Zq3vZ0pNw7Ls9cXk2RtY8bFm4JdGaE1uQiO6"}},
+        succeeds=False,
+    )
+    assert "secretsKekId" in error
+
+
+_EVIDENCE_KEY = base64.b64encode(bytes(range(32))).decode()
+
+
+def _evidence_signing_entries(documents):
+    """(workload, container, env names) for every container with an evidence variable."""
+    found = []
+    for document in documents:
+        if document["kind"] not in {"Deployment", "StatefulSet", "Job", "CronJob"}:
+            continue
+        spec = document["spec"]
+        pod = (
+            spec["jobTemplate"]["spec"]["template"]["spec"]
+            if document["kind"] == "CronJob"
+            else spec["template"]["spec"]
+        )
+        for container in [*pod.get("initContainers", []), *pod["containers"]]:
+            names = {
+                entry["name"]
+                for entry in container.get("env", [])
+                if entry["name"].startswith("EVIDENCE_SIGNING_")
+            }
+            if names:
+                found.append((document["metadata"]["name"], container["name"], names))
+    return found
+
+
+def test_evidence_signing_preset_reaches_only_the_api_container(tmp_path):
+    assert _evidence_signing_entries(_render(tmp_path)) == []
+
+    documents = _render(
+        tmp_path,
+        {"evidenceSigning": {"keyId": "offline-2026", "privateKeyB64": _EVIDENCE_KEY}},
+    )
+    assert _evidence_signing_entries(documents) == [
+        ("citadel-api", "api", {"EVIDENCE_SIGNING_KEY_ID", "EVIDENCE_SIGNING_PRIVATE_KEY_B64"})
+    ]
+    api = _resource(documents, "Deployment", "citadel-api")
+    container = api["spec"]["template"]["spec"]["containers"][0]
+    environment = _container_environment(documents, container)
+    assert environment["EVIDENCE_SIGNING_PRIVATE_KEY_B64"] == _EVIDENCE_KEY
+    assert environment["EVIDENCE_SIGNING_KEY_ID"] == "offline-2026"
+    # The key lives in its own Secret, never in one shared through envFrom.
+    for document in documents:
+        if document["kind"] == "Secret" and document["metadata"]["name"] != (
+            "citadel-evidence-signing"
+        ):
+            assert _EVIDENCE_KEY not in json.dumps(document)
+    shared = {
+        source["secretRef"]["name"]
+        for document in documents
+        if document["kind"] in {"Deployment", "StatefulSet"}
+        for container in [
+            *document["spec"]["template"]["spec"].get("initContainers", []),
+            *document["spec"]["template"]["spec"]["containers"],
+        ]
+        for source in container.get("envFrom", [])
+    }
+    assert "citadel-evidence-signing" not in shared
+
+    existing = _render(
+        tmp_path,
+        {
+            "evidenceSigning": {
+                "keyId": "offline-2026",
+                "existingSecret": "api-evidence-key",
+                "existingSecretKey": "ed25519",
+            }
+        },
+    )
+    assert not [
+        document
+        for document in existing
+        if document["kind"] == "Secret"
+        and document["metadata"]["name"] == "citadel-evidence-signing"
+    ]
+    api = _resource(existing, "Deployment", "citadel-api")
+    (reference,) = [
+        entry["valueFrom"]["secretKeyRef"]
+        for entry in api["spec"]["template"]["spec"]["containers"][0]["env"]
+        if entry["name"] == "EVIDENCE_SIGNING_PRIVATE_KEY_B64"
+    ]
+    assert reference == {"name": "api-evidence-key", "key": "ed25519"}
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        ({"privateKeyB64": _EVIDENCE_KEY}, "evidenceSigning.keyId is required"),
+        ({"keyId": "k1"}, "needs evidenceSigning.existingSecret"),
+        (
+            {"keyId": "k1", "privateKeyB64": _EVIDENCE_KEY, "existingSecret": "s"},
+            "Set only one of",
+        ),
+    ],
+)
+def test_evidence_signing_preset_values_are_validated(tmp_path, values, message):
+    assert message in _render(tmp_path, {"evidenceSigning": values}, succeeds=False)
+
+
+@pytest.mark.parametrize(
+    ("values", "field"),
+    [
+        # A valid source, so only the schema can reject these.
+        ({"keyId": "Bad Id", "existingSecret": "api-evidence-key"}, "keyId"),
+        ({"keyId": "k1", "privateKeyB64": "short"}, "privateKeyB64"),
+    ],
+)
+def test_evidence_signing_schema_rejects_malformed_values(tmp_path, values, field):
+    error = _render(tmp_path, {"evidenceSigning": values}, succeeds=False)
+    assert "values don't meet the specifications of the schema" in error
+    assert f"evidenceSigning/{field}" in error or f"evidenceSigning.{field}" in error

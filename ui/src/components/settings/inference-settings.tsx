@@ -27,8 +27,12 @@ import {
 import { Switch } from "@/components/ui/switch";
 
 import {
+  defaultThinkingBudget,
   inferenceProviders,
   providerSupportsKind,
+  thinkingBudgetInvalid,
+  thinkingCompatNotice,
+  thinkingSettingsUnchanged,
   useInferenceSettings,
 } from "@/hooks/use-inference-settings";
 import type {
@@ -52,6 +56,33 @@ type Props = {
 };
 
 const purposes: InferencePurpose[] = ["chat", "embedding", "rerank"];
+
+function ThinkingCompatWarning({
+  model,
+  provider,
+}: {
+  model: Pick<InferenceModel, "thinking_compatibility">;
+  provider: string | undefined;
+}) {
+  const t = useTranslations("settingsInference");
+  const notice = thinkingCompatNotice(model, provider);
+  if (!notice) return null;
+  const mode = (value: string) =>
+    value === "adaptive" ? t("thinkingModeAdaptive") : t("thinkingModeBudget");
+  return (
+    <p role="status" className="text-warning mt-1 text-xs">
+      {notice.effective_mode === null
+        ? t("thinkingCompatDisabled", { configured: mode(notice.configured_mode) })
+        : t("thinkingCompatWarning", {
+            configured: mode(notice.configured_mode),
+            effective:
+              notice.effective_mode === "budget"
+                ? `${mode("budget")} (${notice.effective_budget_tokens})`
+                : mode(notice.effective_mode),
+          })}
+    </p>
+  );
+}
 
 function canManage(
   resource: {
@@ -108,9 +139,13 @@ export function InferenceSettings({ embedded = false, isAdmin = false, userId }:
               max_video_frames: 8,
               image_encoding: "data_url",
               structured_output: "auto",
+              reasoning_passthrough: false,
             },
     });
   };
+
+  const budgetInvalid =
+    state.modelInput.settings.kind === "chat" && thinkingBudgetInvalid(state.modelInput.settings);
 
   const updateChatSettings = (patch: Partial<ChatModelSettings>) => {
     const settings = state.modelInput.settings;
@@ -269,6 +304,7 @@ export function InferenceSettings({ embedded = false, isAdmin = false, userId }:
                           ? `1536 · batch ${model.settings.kind === "embedding" ? model.settings.max_batch_size : "-"}`
                           : `temperature ${model.settings.kind === "chat" ? model.settings.temperature : "-"}`}
                       </p>
+                      <ThinkingCompatWarning model={model} provider={endpoint.provider} />
                     </div>
                     <div className="flex gap-1">
                       <Button
@@ -499,6 +535,89 @@ export function InferenceSettings({ embedded = false, isAdmin = false, userId }:
                     }
                   />
                 </div>
+                <div>
+                  <Label>{t("thinkingMode")}</Label>
+                  <Select
+                    value={state.modelInput.settings.thinking_mode ?? "off"}
+                    onValueChange={(mode) =>
+                      updateChatSettings(
+                        mode === "budget"
+                          ? {
+                              thinking_mode: "budget",
+                              thinking_budget_tokens: defaultThinkingBudget(
+                                state.modelInput.settings.kind === "chat"
+                                  ? state.modelInput.settings.max_output_tokens
+                                  : 0,
+                              ),
+                            }
+                          : {
+                              thinking_mode: mode === "adaptive" ? "adaptive" : null,
+                              thinking_budget_tokens: null,
+                            },
+                      )
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="off">{t("thinkingModeOff")}</SelectItem>
+                      <SelectItem value="adaptive">{t("thinkingModeAdaptive")}</SelectItem>
+                      <SelectItem value="budget">{t("thinkingModeBudget")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <p className="text-muted-foreground text-xs">{t("thinkingModeDesc")}</p>
+                  {state.editingModel &&
+                  thinkingSettingsUnchanged(state.editingModel, state.modelInput) ? (
+                    <ThinkingCompatWarning
+                      model={state.editingModel}
+                      provider={
+                        state.endpoints.find((item) => item.id === state.modelInput.endpoint_id)
+                          ?.provider
+                      }
+                    />
+                  ) : null}
+                </div>
+                {state.modelInput.settings.thinking_mode === "budget" ? (
+                  <div>
+                    <Label>{t("thinkingBudgetTokens")}</Label>
+                    <Input
+                      type="number"
+                      min={1024}
+                      value={state.modelInput.settings.thinking_budget_tokens ?? ""}
+                      onChange={(event) =>
+                        updateChatSettings({
+                          thinking_budget_tokens:
+                            event.target.value === "" ? null : Number(event.target.value),
+                        })
+                      }
+                    />
+                    <p className="text-muted-foreground text-xs">{t("thinkingBudgetTokensDesc")}</p>
+                    {budgetInvalid ? (
+                      <p role="alert" className="text-destructive text-xs">
+                        {t("thinkingBudgetInvalid")}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+                <div className="col-span-full flex items-center justify-between rounded-lg border p-3">
+                  <div>
+                    <Label>{t("reasoningPassthrough")}</Label>
+                    <p className="text-muted-foreground text-xs">{t("reasoningPassthroughDesc")}</p>
+                  </div>
+                  <Switch
+                    checked={state.modelInput.capabilities?.reasoning_passthrough ?? false}
+                    onCheckedChange={(checked) =>
+                      state.setModelInput({
+                        ...state.modelInput,
+                        capabilities: {
+                          ...state.modelInput.capabilities!,
+                          reasoning_passthrough: checked,
+                        },
+                      })
+                    }
+                  />
+                </div>
                 <div className="col-span-full flex items-center justify-between rounded-lg border p-3">
                   <div>
                     <Label>{t("supportsMultimodal")}</Label>
@@ -567,7 +686,7 @@ export function InferenceSettings({ embedded = false, isAdmin = false, userId }:
             <Button variant="outline" onClick={() => state.setModelDialogOpen(false)}>
               {tCommon("cancel")}
             </Button>
-            <Button disabled={state.saving} onClick={() => void state.saveModel()}>
+            <Button disabled={state.saving || budgetInvalid} onClick={() => void state.saveModel()}>
               {state.saving && <Loader2 className="mr-1 size-4 animate-spin" />}
               {tCommon("save")}
             </Button>

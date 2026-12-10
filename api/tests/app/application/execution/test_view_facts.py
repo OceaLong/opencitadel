@@ -278,3 +278,86 @@ def test_terminal_step_fact_matches_frozen_public_dto():
     )
     assert row.status == "completed"
     assert row.business_outcome == "failure"
+
+
+def test_p3_approval_batch_events_project_one_approval_fact_per_item():
+    from app.application.execution.view_facts import to_view_facts
+
+    first, second = str(UUID(int=21)), str(UUID(int=22))
+    requested = to_view_facts(
+        event(
+            "ApprovalBatchRequested",
+            {
+                "batch_id": str(UUID(int=20)),
+                "subjects": [
+                    {
+                        "approval_id": approval_id,
+                        "subject_activity_id": str(UUID(int=30 + index)),
+                        "subject_digest": f"{index:064x}",
+                        "subject_label": "write_file",
+                        "risk_summary": "writes a file",
+                        "approval_kind": "tool_effect",
+                        "public_preview": {},
+                    }
+                    for index, approval_id in enumerate((first, second))
+                ],
+                "batch_digest": "b" * 64,
+                "expires_at": "2026-09-07T01:00:00+00:00",
+            },
+        )
+    )
+    assert [(fact.kind, fact.entity_id, fact.patch["status"]) for fact in requested] == [
+        ("approval", first, "waiting"),
+        ("approval", second, "waiting"),
+    ]
+    patch = requested[1].playback_patch()["patch"]
+    assert patch["subject_digest"] == f"{1:064x}"
+    assert patch["subject_activity_id"] == str(UUID(int=31))
+    assert patch["public_preview"] is None
+    assert patch["batch_id"] == str(UUID(int=20))
+
+    decided = to_view_fact(
+        event(
+            "ApprovalDecided",
+            {
+                "approval_id": first,
+                "decision": "declined_with_feedback",
+                "actor_user_id": "reviewer",
+                "feedback": "not this one",
+                "expected_subject_digest": f"{0:064x}",
+                "batch_id": str(UUID(int=20)),
+            },
+        )
+    )
+    assert decided.patch["batch_id"] == str(UUID(int=20))
+    assert decided.patch["decision"] == "declined_with_feedback"
+    assert "feedback" not in decided.patch
+
+    expired = to_view_facts(
+        event(
+            "ApprovalBatchExpired",
+            {"batch_id": str(UUID(int=20)), "approval_ids": [first, second]},
+        )
+    )
+    assert [(fact.entity_id, fact.playback_patch()["patch"]) for fact in expired] == [
+        (first, {"approval_id": first, "batch_id": str(UUID(int=20)), "status": "expired"}),
+        (second, {"approval_id": second, "batch_id": str(UUID(int=20)), "status": "expired"}),
+    ]
+    assert to_view_fact(event("ApprovalBatchExpired", {"approval_ids": [first]})) is None
+
+
+def test_deferred_approval_timer_is_a_notice_without_a_view_fact():
+    """P3 final review I3: the approval keeps its waiting status."""
+    from app.application.execution.view_facts import to_view_facts
+
+    deferred = event(
+        "ApprovalTimerDeferred",
+        {
+            "approval_id": str(UUID(int=9)),
+            "batch_id": None,
+            "command_type": "ExpireApproval",
+            "due_at": "2026-09-07T00:15:00Z",
+        },
+    )
+    assert to_view_fact(deferred) is None
+    assert to_view_facts(deferred) == ()

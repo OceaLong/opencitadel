@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from app.domain.services.tools.untrusted import wrap_untrusted_text
 from app.infrastructure.execution.verified_run_loader import PostgresVerifiedRunLoader
 from tests.app.infrastructure.repositories.test_context_physical_dispatch import (
     budget_binding_fixture,
@@ -72,6 +73,7 @@ async def test_150_fixed_messages_survive_compaction_and_original_read(compact_r
         for message in final
         if message.get("tool_call_id") == "read-0-1"
     )
-    assert restored["data"]["text"] == FIRST
+    # P4-07: original pages are fenced.
+    assert restored["data"]["text"] == wrap_untrusted_text(FIRST)
     assert not runtime.responses.main[-1].get("tools")
     assert max(item["read_bytes"] for item in runtime.preparation_reads) <= 8388608

@@ -8,6 +8,9 @@ import time
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import httpx
+from openai import APIConnectionError, APIStatusError, OpenAIError
+
 from app.application.ports.inference import (
     CircuitBreakerPort,
     InferenceProviderCatalog,
@@ -21,6 +24,7 @@ from app.domain.external.llm import LLM
 from app.domain.models.error_codes import (
     MODEL_NOT_CONFIGURED,
     MODEL_QUOTA_EXCEEDED,
+    MODEL_TIMEOUT,
     MODEL_UNAVAILABLE,
 )
 from app.domain.models.inference import ResolvedInferenceModel
@@ -32,6 +36,7 @@ from app.domain.utils.llm_retry import (
     is_quota_fallback_eligible,
     is_retriable_llm_error,
 )
+from app.infrastructure.external.llm.anthropic_wire import AnthropicMessageOrderError
 from app.infrastructure.external.llm.base_llm import (
     _has_multimodal_image_content,
     _strip_multimodal_to_text,
@@ -42,6 +47,29 @@ logger = logging.getLogger(__name__)
 
 _THINKING_PARAM_KEYS = frozenset({"thinking_request_params", "thinking_extra_body"})
 
+# Raw transport/SDK errors a provider stream raises mid-iteration (adapters only
+# wrap errors raised before the stream starts). Handled only after the first chunk.
+_MID_STREAM_ERRORS = (httpx.TransportError, OpenAIError)
+
+
+def _mid_stream_retriable(exc: Exception) -> bool:
+    """Same-candidate retry is allowed for transport drops and transient answers."""
+    if isinstance(exc, httpx.TransportError | APIConnectionError):
+        return True
+    if isinstance(exc, APIStatusError):
+        return exc.status_code >= 500 or exc.status_code == 429
+    if isinstance(exc, OpenAIError):
+        return False
+    return is_retriable_llm_error(exc)
+
+
+def _mid_stream_error_code(exc: Exception) -> str:
+    if isinstance(exc, httpx.TimeoutException) or type(exc).__name__ == "APITimeoutError":
+        return MODEL_TIMEOUT
+    if isinstance(exc, httpx.TransportError | APIConnectionError):
+        return MODEL_UNAVAILABLE
+    return classify_llm_error_code(exc)
+
 
 class ModelUnavailableError(ServerRequestsError):
     """Raised when circuit is open or no invokable model remains."""
@@ -51,6 +79,19 @@ class ModelUnavailableError(ServerRequestsError):
     ) -> None:
         super().__init__(msg)
         self.error_code = error_code
+
+
+class StreamInterrupted(ModelUnavailableError):
+    """The provider stream broke and could not be resumed on the same candidate.
+
+    A ``RuntimeError`` (via ``AppException``). ``after_first_chunk`` is True once
+    any chunk reached the consumer: from then on the call never switches candidate
+    (same-candidate retries are announced with a ``{"stream_reset": True}`` chunk).
+    """
+
+    def __init__(self, msg: str, *, error_code: str, after_first_chunk: bool) -> None:
+        super().__init__(msg, error_code=error_code)
+        self.after_first_chunk = after_first_chunk
 
 
 class ResilientLLMClient:
@@ -69,8 +110,10 @@ class ResilientLLMClient:
         inference_model_service: InferenceModelService | None = None,
         scope: OwnerScope | None = None,
         thinking_enabled: bool = False,
+        typed_thinking: bool = False,
     ) -> None:
         self._inner = inner
+        self._typed_thinking = typed_thinking
         self._model = model
         self._active_model = model
         self._inference_model_service = inference_model_service
@@ -121,11 +164,28 @@ class ResilientLLMClient:
     def _thinking_enabled_for(
         model: ResolvedInferenceModel,
         session_thinking: bool,
+        typed: bool = False,
     ) -> bool:
         if not session_thinking:
             return False
+        if typed and getattr(model, "thinking_mode", None) is not None:
+            # A typed, proof-frozen budget: prepared-context calls only (that
+            # path forbids extra params). Legacy calls keep their old behaviour.
+            return True
         extra = model.extra_params or {}
         return any(key in extra for key in _THINKING_PARAM_KEYS)
+
+    @staticmethod
+    def _adapter_model(model: ResolvedInferenceModel, typed: bool) -> ResolvedInferenceModel:
+        """Outside prepared context the typed thinking settings are invisible to adapters."""
+        if typed or getattr(model, "thinking_mode", None) is None:
+            return model
+        settings = model.model.settings.model_copy(
+            update={"thinking_mode": None, "thinking_budget_tokens": None}
+        )
+        return model.model_copy(
+            update={"model": model.model.model_copy(update={"settings": settings})}
+        )
 
     def _mark_quota_exhausted(self, model_id: str) -> None:
         self._quota_exhausted_model_ids.add(model_id)
@@ -206,6 +266,10 @@ class ResilientLLMClient:
                             "fallback_success", candidate.id, candidate.provider.value
                         )
                     return result
+                except AnthropicMessageOrderError:
+                    # A request-shape fault: no breaker failure, no retry, no
+                    # failover (every candidate would build the same order).
+                    raise
                 except (OSError, RuntimeError, ValueError) as exc:
                     last_error = exc
                     candidate_error = exc
@@ -229,7 +293,7 @@ class ResilientLLMClient:
                 cfg, candidate_error or last_error, candidate_idx, candidates
             ):
                 break
-        raise self._build_final_error(last_error, candidates, streaming=False)
+        raise self._build_final_error(last_error, candidates, streaming=False) from last_error
 
     async def stream_invoke(
         self,
@@ -262,10 +326,15 @@ class ResilientLLMClient:
             stripped_for_multimodal = False
             request_messages = messages
             candidate_error: Exception | None = None
+            pending_reset = False
             while attempts < cfg.max_attempts_per_call:
-                if attempts > 0 and time.monotonic() >= deadline:
+                # A pending reset already passed the budget check before its backoff.
+                if attempts > 0 and not pending_reset and time.monotonic() >= deadline:
                     break
                 attempts += 1
+                if pending_reset:
+                    pending_reset = False
+                    yield {"stream_reset": True}
                 client = self._client_for(candidate)
                 try:
                     with dispatch_candidate(candidate):
@@ -290,12 +359,36 @@ class ResilientLLMClient:
                             "fallback_success", candidate.id, candidate.provider.value
                         )
                     return
-                except (OSError, RuntimeError, ValueError) as exc:
+                except AnthropicMessageOrderError:
+                    raise  # Never sent: not a candidate fault (see invoke).
+                except (OSError, RuntimeError, ValueError, *_MID_STREAM_ERRORS) as exc:
+                    if not self._streaming_started and isinstance(exc, _MID_STREAM_ERRORS):
+                        raise
                     last_error = exc
                     candidate_error = exc
                     if self._streaming_started:
-                        code = classify_llm_error_code(exc)
-                        raise ModelUnavailableError(str(exc), error_code=code) from exc
+                        # After the first chunk the candidate is fixed: only a
+                        # same-candidate transport retry, announced so the consumer
+                        # drops what it already received. The backoff must fit the
+                        # remaining call budget.
+                        await self._breaker.record_failure(candidate.id, exc, cfg)
+                        delay = min(2 ** (attempts - 1), 8)
+                        if (
+                            not _mid_stream_retriable(exc)
+                            or attempts >= cfg.max_attempts_per_call
+                            or time.monotonic() + delay >= deadline
+                        ):
+                            raise StreamInterrupted(
+                                str(exc) or type(exc).__name__,
+                                error_code=_mid_stream_error_code(exc),
+                                after_first_chunk=True,
+                            ) from exc
+                        self._metrics.record_resilience_event(
+                            "stream_reset", candidate.id, candidate.provider.value
+                        )
+                        await asyncio.sleep(delay)
+                        pending_reset = True
+                        continue
                     if (
                         not stripped_for_multimodal
                         and _has_multimodal_image_content(messages)
@@ -325,7 +418,7 @@ class ResilientLLMClient:
                 cfg, candidate_error or last_error, candidate_idx, candidates
             ):
                 break
-        raise self._build_final_error(last_error, candidates, streaming=True)
+        raise self._build_final_error(last_error, candidates, streaming=True) from last_error
 
     def _can_advance_to_next_candidate(
         self,
@@ -349,8 +442,10 @@ class ResilientLLMClient:
         if cached is not None:
             return cached
         client = self._model_client_factory.create_model_client(
-            model,
-            thinking_enabled=self._thinking_enabled_for(model, self._thinking_enabled),
+            self._adapter_model(model, self._typed_thinking),
+            thinking_enabled=self._thinking_enabled_for(
+                model, self._thinking_enabled, self._typed_thinking
+            ),
         )
         self._fallback_clients[model.id] = client
         return client
@@ -407,7 +502,9 @@ class ResilientLLMClient:
             eligible=lambda candidate: self._is_valid_fallback_candidate(
                 candidate, require_vision=require_vision
             ),
-            thinking=lambda candidate: self._thinking_enabled_for(candidate, True),
+            thinking=lambda candidate: self._thinking_enabled_for(
+                candidate, True, self._typed_thinking
+            ),
             thinking_enabled=self._thinking_enabled,
         )
 
@@ -469,10 +566,13 @@ def create_resilient_llm(
     provider_catalog: InferenceProviderCatalog,
     model_client_factory: ModelClientFactoryPort,
     metrics: ModelMetricsPort,
+    typed_thinking: bool = False,
 ) -> ResilientLLMClient:
     inner = model_client_factory.create_model_client(
-        model,
-        thinking_enabled=ResilientLLMClient._thinking_enabled_for(model, thinking_enabled),
+        ResilientLLMClient._adapter_model(model, typed_thinking),
+        thinking_enabled=ResilientLLMClient._thinking_enabled_for(
+            model, thinking_enabled, typed_thinking
+        ),
     )
     return ResilientLLMClient(
         inner,
@@ -485,4 +585,5 @@ def create_resilient_llm(
         inference_model_service=inference_model_service,
         scope=scope,
         thinking_enabled=thinking_enabled,
+        typed_thinking=typed_thinking,
     )

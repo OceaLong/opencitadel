@@ -1,23 +1,27 @@
 """One durable, budgeted summary chunk; persisted responses survive worker loss."""
 
 import json
+import logging
 import re
 from uuid import UUID
 
+from opentelemetry import metrics
 from pydantic import ValidationError
 
 from app.application.evaluation.budget_candidates import BudgetPayloadGuard
 from app.application.execution import activity_types
+from app.application.execution.activities.model_call import request_shape_failure
 from app.application.execution.context_compaction import require_proposal_binding
 from app.application.ports.inference_dispatch import (
     candidate_authority_context,
     dispatch_context,
     owned_inference_adapter,
 )
+from app.application.services.execution_usage_service import settlement_total_tokens
 from app.domain.evaluation.context_profile import context_profiles
 from app.domain.evaluation.errors import ReplayMismatch
 from app.domain.execution.activity import ActivityOutcome
-from app.domain.execution.context_models import ContextCompilation
+from app.domain.execution.context_models import ContextCompilation, context_allowance
 from app.domain.execution.context_summary import (
     ContextCompactBinding,
     ContextSummary,
@@ -26,6 +30,12 @@ from app.domain.execution.context_summary import (
 )
 from app.domain.execution.definition import DefinitionIntegrityError, DefinitionUnavailable
 from app.domain.execution.serialization import canonical_json_bytes
+
+logger = logging.getLogger(__name__)
+# A summary call charged a conservative estimate: no provider usage (P3-07).
+_USAGE_ESTIMATED = metrics.get_meter(__name__).create_counter(
+    "opencitadel.context_compact.usage_estimated"
+)
 
 
 class ContextCompactActivityHandler:
@@ -63,7 +73,7 @@ class ContextCompactActivityHandler:
             return ActivityOutcome.failed(failure_code=ReplayMismatch.code)
         except ValueError as error:
             code = str(error)
-            if re.fullmatch(r"CONTEXT_[A-Z_]{1,80}", code):
+            if re.fullmatch(r"CONTEXT_[A-Z_]{1,80}|MODEL_MESSAGE_ORDER_INVALID", code):
                 return ActivityOutcome(
                     status="failed",
                     failure_code=code,
@@ -111,7 +121,15 @@ class ContextCompactActivityHandler:
                 raise ValueError("CONTEXT_SUMMARY_PROPOSAL_MISMATCH")
             summary = ContextSummary.model_validate(result.get("summary"))
             summary.require_chunk(chunk)
-            return self._outcome(proposal.result_ref, summary, plan=plan, chunk=chunk)
+            # A persisted response whose activity never completed: its call was
+            # never charged; its provider usage is gone, so charge the estimate.
+            return self._outcome(
+                proposal.result_ref,
+                summary,
+                plan=plan,
+                chunk=chunk,
+                usage=_summary_usage(None, plan, chunk),
+            )
         candidates, purpose, namespace_id = await self.usage.summary_authority(
             context.run.owner_scope, context
         )
@@ -134,7 +152,9 @@ class ContextCompactActivityHandler:
                 },
                 run_id=context.run.run_id,
             )
-            return self._outcome(ref, summary, plan=plan, chunk=chunk)
+            return self._outcome(
+                ref, summary, plan=plan, chunk=chunk, usage=_summary_usage(None, plan, chunk)
+            )
         scope = context.run.owner_scope
         model = candidates.primary(
             await self.models.resolve_chat(
@@ -191,6 +211,9 @@ class ContextCompactActivityHandler:
                     # sends has a known failure; never turn it into unknown.
                     if receipts.rejection_code is not None and not receipts.started:
                         raise ValueError(receipts.rejection_code) from error
+                    shape = request_shape_failure(error)
+                    if shape is not None:
+                        raise ValueError(shape) from error
                     raise
         if not receipts.completed:
             raise ValueError("CONTEXT_SUMMARY_PHYSICAL_RECEIPT_UNAVAILABLE")
@@ -202,9 +225,29 @@ class ContextCompactActivityHandler:
         try:
             body = json.loads(text)
             # The digest belongs to the kernel, not a model's assertion.
-            if not isinstance(body, dict) or set(body) != {"facts"}:
+            if (
+                not isinstance(body, dict)
+                or set(body) != {"facts"}
+                or not isinstance(body["facts"], list)
+                or not all(
+                    isinstance(fact, dict) and isinstance(fact.get("source_ids"), list)
+                    for fact in body["facts"]
+                )
+            ):
                 raise ValueError("CONTEXT_SUMMARY_FORMAT_INVALID")
-            summary = ContextSummary(chunk_digest=chunk.digest, facts=body["facts"])
+            # The model attributes facts by the handles it was shown; the kept
+            # summary names the internal sources (unknown handles fail below).
+            facts = [
+                {
+                    **fact,
+                    "source_ids": [
+                        chunk.source_for_handle(item) if isinstance(item, str) else item
+                        for item in fact["source_ids"]
+                    ],
+                }
+                for fact in body["facts"]
+            ]
+            summary = ContextSummary(chunk_digest=chunk.digest, facts=facts)
             summary.require_chunk(chunk)
         except (json.JSONDecodeError, ValidationError) as error:
             raise ValueError("CONTEXT_SUMMARY_FORMAT_INVALID") from error
@@ -231,14 +274,21 @@ class ContextCompactActivityHandler:
             result_digest=ref.rsplit("/", 1)[-1].removesuffix(".json"),
         )
         await self.proposals.save(proposal, request, context)
-        return self._outcome(ref, summary, plan=plan, chunk=chunk)
+        return self._outcome(
+            ref, summary, plan=plan, chunk=chunk, usage=_summary_usage(response, plan, chunk)
+        )
 
     @staticmethod
-    def _outcome(ref, summary, *, plan, chunk):
+    def _outcome(ref, summary, *, plan, chunk, usage):
         return ActivityOutcome.succeeded(
             result_ref=ref,
             result_summary="context compacted",
-            decision_data={"context_status": "compacted", "chunk_digest": summary.chunk_digest},
+            # usage_tokens charges the Run's token cap (RunUsageAccrued, P3-07).
+            decision_data={
+                "context_status": "compacted",
+                "chunk_digest": summary.chunk_digest,
+                **usage,
+            },
             public_data={
                 "kind": "context",
                 "context": {
@@ -279,7 +329,7 @@ class _SourceCheckedSummaryGuard:
             raise
         except ValueError as error:
             code = str(error)
-            if re.fullmatch(r"CONTEXT_[A-Z_]{1,80}", code):
+            if re.fullmatch(r"CONTEXT_[A-Z_]{1,80}|MODEL_MESSAGE_ORDER_INVALID", code):
                 self.rejection_code = code
             elif code == "budget_exhausted":
                 self.rejection_code = "CONTEXT_SUMMARY_BUDGET_EXCEEDED"
@@ -288,13 +338,36 @@ class _SourceCheckedSummaryGuard:
         self.started.add(UUID(identity))
         return permit
 
-    async def after_send(self, identity, usage, revision):
+    async def after_send(self, identity, usage, revision, *, response=None):
         key = UUID(identity)
         if key not in self.started:
             raise ValueError("CONTEXT_SUMMARY_PHYSICAL_RECEIPT_MISMATCH")
-        await self.downstream.after_send(identity, usage, revision)
+        await self.downstream.after_send(identity, usage, revision, response=response)
         if key not in self.completed:
             self.completed.append(key)
 
-    async def after_completion(self, identity, revision):
-        return await self.downstream.after_completion(identity, revision)
+    async def after_completion(self, identity, revision, **evidence):
+        return await self.downstream.after_completion(identity, revision, **evidence)
+
+
+def _summary_usage(response, plan, chunk) -> dict:
+    """The tokens one summary call charges the Run's cap (P3-07).
+
+    The provider-reported total (the larger of normalized and native, cache
+    and reasoning included), else a conservative estimate: the chunk's planned
+    input bound (wire bytes plus the candidates' allowance) plus the summary's
+    maximum output, counted by a metric.
+    """
+    total = settlement_total_tokens(response.get("_usage")) if response else None
+    if total is not None:
+        # Never below the visible summary's estimate (a 0/1 report cannot slip).
+        text = response.get("content")
+        visible = len(text) // 4 + 1 if isinstance(text, str) else 0
+        if total >= visible:
+            return {"usage_tokens": total}
+        return {"usage_tokens": visible, "usage_estimated": True}
+    wire = canonical_json_bytes({"messages": [m.wire() for m in chunk.messages], "tools": []})
+    estimate = len(wire) + context_allowance(chunk.messages, plan.candidates) + plan.output_tokens
+    _USAGE_ESTIMATED.add(1)
+    logger.warning("context summary usage unreported; charged estimate tokens=%s", estimate)
+    return {"usage_tokens": estimate, "usage_estimated": True}

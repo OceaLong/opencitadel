@@ -109,6 +109,48 @@ config_random() {
   printf '%s' "$value"
 }
 
+config_random_kek() {
+  # SECRETS_KEK: URL-safe base64 of 48 random bytes (api/core/config.py rejects
+  # anything weaker; a draw missing a character class is simply redrawn).
+  local value="" attempt
+  for attempt in 1 2 3 4 5; do
+    value=""
+    if command -v openssl >/dev/null 2>&1; then
+      value="$(openssl rand -base64 48 2>/dev/null | tr -d '\n' | tr '+/' '-_')" || value=""
+    fi
+    if [[ ! "$value" =~ ^[A-Za-z0-9_-]{64}$ ]] && [[ -r /dev/urandom ]]; then
+      value="$(head -c 48 /dev/urandom | base64 | tr -d '\n' | tr '+/' '-_')"
+    fi
+    if [[ "$value" =~ ^[A-Za-z0-9_-]{64}$ && "$value" =~ [A-Z] && "$value" =~ [a-z] && "$value" =~ [0-9] ]]; then
+      printf '%s' "$value"
+      return 0
+    fi
+  done
+  printf '%s\n' 'ERROR: Cannot obtain secure random bytes for SECRETS_KEK (openssl or /dev/urandom required).' >&2
+  return 1
+}
+
+config_ensure_kek() {
+  # The integration-secret KEK is generated when absent and never replaced. A
+  # configuration that names a KEK id but lost the key stops instead: its
+  # integration secrets are encrypted under that key.
+  local file="$1" value
+  [[ -z "$(dotenv_read "$file" SECRETS_KEK)" ]] || return 0
+  if [[ -n "$(dotenv_read "$file" SECRETS_KEK_ID)" ]]; then
+    printf '%s\n' 'ERROR: SECRETS_KEK is missing but SECRETS_KEK_ID is set. Restore the original key; refusing to generate a new one (existing integration secrets need it).' >&2
+    return 1
+  fi
+  value="${SECRETS_KEK:-}"
+  if [[ -z "$value" ]]; then
+    value="$(config_random_kek)" || return 1
+  fi
+  if [[ -s "$file" && -n "$(tail -c 1 "$file")" ]]; then
+    printf '\n' >> "$file" || return 1
+  fi
+  config_write_value "$file" SECRETS_KEK "$value" || return 1
+  config_write_value "$file" SECRETS_KEK_ID "${SECRETS_KEK_ID:-primary}" || return 1
+}
+
 config_write_value() {
   local file="$1" key="$2" value="$3" escaped
   if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
@@ -215,6 +257,7 @@ configure_local_env() {
     done
     config_write_value "$temporary" BOOTSTRAP_ADMIN_EMAIL "${BOOTSTRAP_ADMIN_EMAIL:-admin@example.com}" \
       || { rm -f "$temporary"; return 1; }
+    config_ensure_kek "$temporary" || { rm -f "$temporary"; return 1; }
     if [[ -n "$CONFIG_GENERATED_ADMIN_PASSWORD" ]]; then
       printf '# opencitadel-initial-admin-login-pending: %s\n' \
         "$(config_login_fingerprint "$CONFIG_GENERATED_ADMIN_PASSWORD")" >> "$temporary"
@@ -244,6 +287,9 @@ configure_local_env() {
       printf '%s\n' 'For an existing database, restore its original .env and encryption/signing credentials.' >&2
       return 1
     fi
+    # Installations from before integration_secrets have no KEK yet: add one
+    # (never replacing a stored key).
+    config_ensure_kek "$CONFIG_FILE" || return 1
   fi
 
   value="$(dotenv_read "$CONFIG_FILE" OPENCITADEL_ENV_FILE)"

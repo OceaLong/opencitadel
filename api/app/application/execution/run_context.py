@@ -31,6 +31,15 @@ class RunContextSource(Protocol):
     async def load(self, run_id: UUID) -> RunExecutionContext: ...
 
 
+def _ancestor_run_ids(state: RunState) -> tuple[UUID, ...]:
+    """Root-first ancestors: the admission-frozen chain plus the parent (P3-07)."""
+    frozen = state.semantic_payload.get("ancestor_run_ids")
+    chain = [UUID(str(item)) for item in frozen] if isinstance(frozen, list | tuple) else []
+    if state.parent_run_id is not None:
+        chain.append(state.parent_run_id)
+    return tuple(dict.fromkeys(item for item in chain if item != state.run_id))
+
+
 def run_execution_context(state: RunState) -> RunExecutionContext:
     """Fail closed unless state contains one complete admitted Run identity."""
     try:
@@ -54,6 +63,9 @@ def run_execution_context(state: RunState) -> RunExecutionContext:
             correlation_id=state.correlation_id,
             source_entity_type=state.source_entity_type,
             source_entity_id=state.source_entity_id,
+            exposed_deferred_tools=state.exposed_deferred_tools,
+            ancestor_run_ids=_ancestor_run_ids(state),
+            plan_head=state.plan_head,
         )
     except (RuntimePolicyIntegrityError, ValidationError, ValueError) as exc:
         raise RuntimePolicyIntegrityError(_INVALID_CONTEXT) from exc

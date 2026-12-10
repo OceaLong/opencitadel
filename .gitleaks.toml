@@ -13,7 +13,13 @@ paths = [
   # placeholder-marker secrets are intentionally rejected by production
   # startup validation and must never be "fixed" into real-looking values.
   '''(^|/)\.env\.e2e$''',
+  # Deterministic fixtures whose 64-hex values are SHA-256 digests
+  # (evidence-anchor manifests, evaluation-gate match keys), not secrets.
+  '''^scripts/tests/fixtures/.*''',
+  '''^api/evaluation_gate/bundle/.*''',
 ]
 regexes = [
   '''<[^<>\n]{0,60}(SECRET|KEY|PASSWORD|TOKEN|Secret|密钥|随机)[^<>\n]{0,60}>''',
+  # Env-var / constant names (UPPER_SNAKE), optionally as a keyword argument.
+  '''^(?:[a-z_]+=)?[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$''',
 ]

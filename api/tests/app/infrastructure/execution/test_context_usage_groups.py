@@ -3,6 +3,7 @@
 from decimal import Decimal
 
 from app.application.dto.execution_view import UsagePurposeSummary
+from app.application.execution.view_facts import usage_to_public
 from app.infrastructure.execution.postgres_execution_usage import usage_summary
 
 
@@ -24,7 +25,7 @@ def test_summary_costs_are_separate_and_unknowns_do_not_disappear():
         fact("context_summary", "0.2", "evaluation_subject"),
     ]
     before = usage_summary(records)
-    product = UsagePurposeSummary.model_validate(before["production"])
+    product = UsagePurposeSummary.model_validate(usage_to_public(before)["production"])
     assert product.known_cost_usd == "0.123"
     assert product.calls == 4
     assert product.unknown_cost_calls == 1

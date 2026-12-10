@@ -10,6 +10,10 @@ from .file import File
 from .operator import normalize_operator_domains
 from .resource_bindings import ResourceBindingProjection, ResourceKind
 from .session_mode import SessionMode
+from .skill import SkillBinding
+
+# Upper bound of skills bound to one session (P3-11).
+MAX_SKILL_BINDINGS = 16
 
 
 class SessionStatus(StrEnum):
@@ -34,7 +38,9 @@ class Session(BaseModel):
     latest_message_at: datetime | None = None  # 最新消息时间
     files: list[File] = Field(default_factory=list)  # 文件列表
     model_id: str | None = None  # 会话级模型id，null使用全局默认
-    skill_id: str | None = None  # 会话级Skill id，null表示不启用
+    skill_id: str | None = None  # 会话级 primary Skill id（skill_bindings 的兼容投影）
+    # 多技能绑定（P3-11）：最多一个 primary（全文内联），其余按元数据列入可加载目录。
+    skill_bindings: list[SkillBinding] = Field(default_factory=list, max_length=MAX_SKILL_BINDINGS)
     thinking_enabled: bool = False  # 会话级思考模式，默认关闭
     resource_bindings: list[ResourceBindingProjection] = Field(
         default_factory=list
@@ -60,6 +66,36 @@ class Session(BaseModel):
         if self.operator_scope is not None and not self.operator_domains:
             raise ValueError("operator sessions require at least one allowed domain")
         return self
+
+    @model_validator(mode="after")
+    def sync_primary_skill(self) -> "Session":
+        """Keep ``skill_id`` and the primary binding one fact (at most one primary).
+
+        A primary binding without ``skill_id`` fills it in (new clients send
+        bindings only); a ``skill_id`` (old clients, the FK column) is the
+        primary binding, re-flagging or adding it.
+        """
+        self.skill_bindings = normalize_skill_bindings(self.skill_bindings, self.skill_id)
+        primary = next((item.skill_id for item in self.skill_bindings if item.primary), None)
+        self.skill_id = primary
+        return self
+
+    def set_skill_bindings(self, bindings: list[SkillBinding]) -> "Session":
+        """Replace the bindings; ``skill_id`` follows their primary (or clears)."""
+        self.skill_bindings = normalize_skill_bindings(bindings, None)
+        self.skill_id = next((item.skill_id for item in self.skill_bindings if item.primary), None)
+        return self
+
+    def set_primary_skill(self, skill_id: str | None) -> "Session":
+        """Old-client write of ``skill_id``: re-point (or clear) the primary binding."""
+        demoted = [item.model_copy(update={"primary": False}) for item in self.skill_bindings]
+        self.skill_bindings = normalize_skill_bindings(demoted, skill_id)
+        self.skill_id = skill_id
+        return self
+
+    def loadable_skill_ids(self) -> list[str]:
+        """The non-primary bound skills, in binding order."""
+        return [item.skill_id for item in self.skill_bindings if not item.primary]
 
     def attach_run(self, run_id: UUID, request_id: UUID) -> "Session":
         """绑定一次已准入的正式执行 Run 到会话（记录当前活跃 Run 身份）。
@@ -93,3 +129,26 @@ class Session(BaseModel):
         if len(matches) > 1:
             raise ValueError(f"会话[{self.id}]存在重复的[{kind.value}]资源绑定")
         return matches[0] if matches else None
+
+
+def normalize_skill_bindings(
+    bindings: list[SkillBinding], skill_id: str | None
+) -> list[SkillBinding]:
+    """Validated bindings with ``skill_id`` (when given) as the only primary.
+
+    Duplicate skills and more than one primary are rejected. Without
+    ``skill_id`` the bindings' own primary (if any) stands.
+    """
+    ids = [item.skill_id for item in bindings]
+    if len(set(ids)) != len(ids):
+        raise ValueError("skill_bindings must not repeat a skill")
+    if sum(item.primary for item in bindings) > 1:
+        raise ValueError("skill_bindings allow at most one primary")
+    if skill_id is None:
+        return list(bindings)
+    result = [item.model_copy(update={"primary": item.skill_id == skill_id}) for item in bindings]
+    if skill_id not in ids:
+        result.insert(0, SkillBinding(skill_id=skill_id, primary=True))
+    if len(result) > MAX_SKILL_BINDINGS:
+        raise ValueError("too many skill bindings")
+    return result

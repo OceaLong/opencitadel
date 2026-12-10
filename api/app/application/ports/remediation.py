@@ -37,6 +37,19 @@ class PatrolActuatorPort(Protocol):
         timeout_seconds: int = 15,
     ) -> dict[str, Any]: ...
 
+    async def plan_operation(
+        self,
+        server: MCPServerRecord,
+        *,
+        action: str,
+        namespace: str,
+        workload: str,
+        kind: str,
+        parameters: dict[str, Any],
+        policy: ActivityExecutionPolicy,
+        timeout_seconds: int = 15,
+    ) -> dict[str, Any]: ...
+
     async def execute_action(
         self,
         server: MCPServerRecord,

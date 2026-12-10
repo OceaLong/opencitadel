@@ -74,6 +74,8 @@ class DBSkillRepository(SkillRepository):
             record.recommended_model_id = skill.recommended_model_id
             record.agent_params = skill.agent_params.model_dump()
             record.examples = skill.examples
+            record.skill_metadata = dict(skill.metadata)
+            record.license = skill.license
             record.enabled = skill.enabled
             record.owner_user_id = skill.owner_user_id
             record.team_id = skill.team_id

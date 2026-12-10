@@ -69,12 +69,14 @@ def test_summary_replay_requires_typed_groups_and_exact_source_attribution():
     material = {
         "sources": [ref.model_dump(mode="json") for ref in chunk.sources],
         "messages": [message.wire() for message in chunk.messages],
+        "handles": [item.model_dump(mode="json") for item in chunk.handles],
     }
     legacy = ContextCompactionChunk(
         ordinal=chunk.ordinal,
         sources=chunk.sources,
         messages=chunk.messages,
         digest=context_digest(material),
+        handles=chunk.handles,
     )
     with pytest.raises(ReplayMismatch, match="context_recording_groups_missing"):
         summary_replay_request(plan, legacy, round_index=0)
@@ -96,3 +98,30 @@ def test_compiler_group_boundaries_are_part_of_chunk_digest():
     body["groups"][0]["start"] += 1
     with pytest.raises(ValueError, match="group evidence mismatch"):
         ContextCompactionChunk.model_validate(body)
+
+
+def test_summary_evidence_in_a_chunk_is_keyed_by_alias_not_handle_or_internal_id():
+    from tests.app.application.execution.test_context_compiler import summary_text
+
+    original = source(1, "older fact amount=7341")
+    summary = source(
+        2, summary_text("amount=7341", original.ref), kind="summary", closure=(original.ref,)
+    )
+    rest = [source(index, f"later fact {index}") for index in range(3, 9)]
+    plan = compile(
+        [summary, *rest], policy=ContextPolicy(selected_sources=4, recent_units=1)
+    ).compaction
+    chunk = next(
+        item for item in plan.chunks if any(group.kind == "summary" for group in item.groups)
+    )
+    request, aliases = summary_replay_request(plan, chunk, round_index=0)
+    group = next(group for group in chunk.groups if group.kind == "summary")
+    evidence = request["messages"][group.start + 1]["content"]
+    assert evidence.startswith("Evidence (summary; source derived:")
+    assert f'"source_ids":["{aliases[original.ref.source_id]}"]' in evidence
+    assert original.ref.source_id not in evidence
+    # The model-visible chunk shows the same fact by handle.
+    shown = chunk.messages[group.start + 1].content
+    assert f"Evidence (summary; source {summary.ref.source_id}):" in shown
+    assert f'"source_ids":["{original.ref.source_id}"]' in shown
+    assert "chunk_digest" not in shown

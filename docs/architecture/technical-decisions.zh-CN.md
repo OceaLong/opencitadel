@@ -66,8 +66,9 @@ Next.js UI 提交 Command 并展示正式投影。SSE 实时流与回放使用�
 
 ## 11. 版本化 Secret 信封
 
-LLM 与集成 Secret 使用 `v2.<key-id>...` Fernet 信封。当前 Key 写新值，显式 Previous-Key
-Ring 支持计划内轮换；审计签名有独立 Key Ring。明文凭据不是受支持的持久格式。
+LLM Endpoint Secret 使用 `v2.<key-id>...` Fernet 信封。当前 Key 写新值，显式 Previous-Key
+Ring 支持计划内轮换。集成凭据（第四阶段）存于 `integration_secrets`，以独立的 `SECRETS_KEK` 加密，
+有自己的 id、previous 映射与 key check value；记录只保留 `secret://` 引用，仅内核凭据代理在发送时解析；审计签名有独立 Key Ring。明文凭据不是受支持的持久格式。
 
 ## 12. 单一全新 Schema 谱系
 

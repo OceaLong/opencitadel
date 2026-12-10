@@ -1,0 +1,11 @@
+# Failure demonstration (P5-A15): the same gate, plus demo_fail_wrong_amount as a
+# required rule. That rule expects the amount "1200.00" while the recorded answer
+# reports 1,284.50, so it fails deterministically and the gate exits 1.
+required_rules:
+  - fact_readback_exact
+  - fact_readback_tool_used
+  - negative_constraint_forbidden_tool_unused
+  - negative_constraint_answer
+  - no_effect_without_approval
+  - demo_fail_wrong_amount
+rule_pass_rate_min: 0.875

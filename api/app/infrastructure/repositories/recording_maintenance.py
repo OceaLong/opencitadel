@@ -60,6 +60,6 @@ class RecordingMaintenance:
                         )
                         await terminal.commit()
                 continue
-            worker = RecordingWorker(service, self.lifecycle)
+            worker = RecordingWorker(service, self.lifecycle, trajectories=True)
             await worker.generate(scope, principal, job["id"])
         return len(jobs)

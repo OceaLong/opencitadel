@@ -1,8 +1,50 @@
+import difflib
+import hashlib
+
+from app.domain.execution.preview import PREVIEW_BODY_MAX_BYTES, PreviewBody, PreviewUnavailable
 from app.domain.external.sandbox import Sandbox
 from app.domain.models.tool_result import ToolResult
 
 from .base import BaseTool, tool
 from .capability_policy import CODE_READ, WORKSPACE_WRITE
+from .untrusted import fence_untrusted_tool_result
+
+# Largest current file a write preview reads (characters); larger: unavailable.
+PREVIEW_READ_LIMIT = 1_000_000
+# Characters of the unified diff kept in the stored preview body.
+_PREVIEW_DIFF_LIMIT = PREVIEW_BODY_MAX_BYTES // 2
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _file_diff(tool_name: str, filepath: str, before: str | None, after: str) -> PreviewBody:
+    """The typed file-diff preview. The digest pins before/after content hashes."""
+    lines = list(
+        difflib.unified_diff(
+            (before or "").splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=filepath if before is not None else "/dev/null",
+            tofile=filepath,
+        )
+    )
+    diff = "".join(line if line.endswith("\n") else line + "\n" for line in lines)
+    added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
+    return PreviewBody(
+        kind="diff",
+        summary=f"{tool_name} {filepath}: +{added} -{removed} lines\n{diff}",
+        body={
+            "type": "file_diff",
+            "path": filepath,
+            "existed": before is not None,
+            "before_sha256": _sha256(before) if before is not None else None,
+            "after_sha256": _sha256(after),
+            "diff": diff[:_PREVIEW_DIFF_LIMIT],
+            "diff_truncated": len(diff) > _PREVIEW_DIFF_LIMIT,
+        },
+    )
 
 
 class FileTool(BaseTool):
@@ -48,13 +90,16 @@ class FileTool(BaseTool):
         sudo: bool | None = False,
         max_length: int = 50000,
     ) -> ToolResult:
-        """传递文件路径读取沙箱中的文件内容"""
-        return await self.sandbox.read_file(
-            filepath=filepath,
-            start_line=start_line,
-            end_line=end_line,
-            sudo=sudo,
-            max_length=max_length,
+        """传递文件路径读取沙箱中的文件内容（文件内容为不可信内容，统一包裹横幅）"""
+        return fence_untrusted_tool_result(
+            await self.sandbox.read_file(
+                filepath=filepath,
+                start_line=start_line,
+                end_line=end_line,
+                sudo=sudo,
+                max_length=max_length,
+            ),
+            fields=True,
         )
 
     @tool(
@@ -76,6 +121,7 @@ class FileTool(BaseTool):
         },
         required=["filepath", "content"],
         policy=WORKSPACE_WRITE,
+        preview_capability="diff",
     )
     async def write_file(
         self,
@@ -86,13 +132,16 @@ class FileTool(BaseTool):
         trailing_newline: bool | None = False,
         sudo: bool | None = False,
     ) -> ToolResult:
-        return await self.sandbox.write_file(
-            filepath=filepath,
-            content=content,
-            append=append,
-            leading_newline=leading_newline,
-            trailing_newline=trailing_newline,
-            sudo=sudo,
+        return fence_untrusted_tool_result(
+            await self.sandbox.write_file(
+                filepath=filepath,
+                content=content,
+                append=append,
+                leading_newline=leading_newline,
+                trailing_newline=trailing_newline,
+                sudo=sudo,
+            ),
+            fields=True,
         )
 
     @tool(
@@ -106,16 +155,76 @@ class FileTool(BaseTool):
         },
         required=["filepath", "old_str", "new_str"],
         policy=WORKSPACE_WRITE,
+        preview_capability="diff",
     )
     async def replace_in_file(
         self, filepath: str, old_str: str, new_str: str, sudo: bool | None = False
     ) -> ToolResult:
-        return await self.sandbox.replace_in_file(
-            filepath=filepath,
-            old_str=old_str,
-            new_str=new_str,
-            sudo=sudo,
+        return fence_untrusted_tool_result(
+            await self.sandbox.replace_in_file(
+                filepath=filepath,
+                old_str=old_str,
+                new_str=new_str,
+                sudo=sudo,
+            ),
+            fields=True,
         )
+
+    def preview_reads(self, tool_name: str, arguments: dict) -> tuple[str, dict] | None:
+        """Both write previews read the target file exactly as ``read_file`` would."""
+        if tool_name not in {"write_file", "replace_in_file"}:
+            return None
+        return "read_file", {
+            "filepath": arguments.get("filepath"),
+            "sudo": bool(arguments.get("sudo") or False),
+        }
+
+    async def _current(self, filepath: str, sudo: bool | None) -> str | None:
+        """The file's current content (None: absent). Read-only sandbox calls."""
+        exists = await self.sandbox.check_file_exists(filepath)
+        if not exists.success or not isinstance(exists.data, dict):
+            raise PreviewUnavailable("file_state_unreadable")
+        if not exists.data.get("exists"):
+            return None
+        read = await self.sandbox.read_file(
+            filepath=filepath, sudo=bool(sudo), max_length=PREVIEW_READ_LIMIT
+        )
+        data = read.data if read.success else None
+        if not isinstance(data, dict) or not isinstance(data.get("content"), str):
+            raise PreviewUnavailable("file_state_unreadable")
+        if data.get("truncated"):
+            raise PreviewUnavailable("file_too_large")
+        return data["content"]
+
+    async def preview_write_file(
+        self,
+        filepath: str,
+        content: str,
+        append: bool | None = False,
+        leading_newline: bool | None = False,
+        trailing_newline: bool | None = False,
+        sudo: bool | None = False,
+    ) -> PreviewBody:
+        """Dry run of ``write_file``: the diff it would apply (same newline rules)."""
+        before = await self._current(filepath, sudo)
+        written = ("\n" if leading_newline else "") + content + ("\n" if trailing_newline else "")
+        after = (before or "") + written if append else written
+        return _file_diff("write_file", filepath, before, after)
+
+    async def preview_replace_in_file(
+        self, filepath: str, old_str: str, new_str: str, sudo: bool | None = False
+    ) -> PreviewBody:
+        """Dry run of ``replace_in_file`` (every occurrence, as the sandbox replaces)."""
+        if not old_str:
+            raise PreviewUnavailable("replace_target_empty")
+        before = await self._current(filepath, sudo)
+        if before is None:
+            raise PreviewUnavailable("file_missing")
+        if old_str not in before:
+            # The send would change nothing: no diff to approve.
+            raise PreviewUnavailable("replace_target_absent")
+        after = before.replace(old_str, new_str)
+        return _file_diff("replace_in_file", filepath, before, after)
 
     @tool(
         name="search_in_file",
@@ -131,10 +240,13 @@ class FileTool(BaseTool):
     async def search_in_file(
         self, filepath: str, regex: str, sudo: bool | None = False
     ) -> ToolResult:
-        return await self.sandbox.search_in_file(
-            filepath=filepath,
-            regex=regex,
-            sudo=sudo,
+        return fence_untrusted_tool_result(
+            await self.sandbox.search_in_file(
+                filepath=filepath,
+                regex=regex,
+                sudo=sudo,
+            ),
+            fields=True,
         )
 
     @tool(
@@ -148,7 +260,10 @@ class FileTool(BaseTool):
         policy=CODE_READ,
     )
     async def find_files(self, dir_path: str, glob_pattern: str) -> ToolResult:
-        return await self.sandbox.find_files(
-            dir_path=dir_path,
-            glob_pattern=glob_pattern,
+        return fence_untrusted_tool_result(
+            await self.sandbox.find_files(
+                dir_path=dir_path,
+                glob_pattern=glob_pattern,
+            ),
+            fields=True,
         )

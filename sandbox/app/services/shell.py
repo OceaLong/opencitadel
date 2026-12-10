@@ -1,9 +1,11 @@
 import asyncio
 import codecs
+import contextlib
 import getpass
 import logging
 import os.path
 import re
+import signal
 import socket
 import time
 import uuid
@@ -24,6 +26,57 @@ from app.models.shell import (
     ShellWaitResult,
     ShellWriteResult,
 )
+
+# exec-command refused before any process was spawned (provably not run):
+# returned as ``data.error_code`` so a caller may retry safely. Any other
+# exec-command failure may come after the spawn.
+SHELL_COMMAND_NOT_STARTED = "SHELL_COMMAND_NOT_STARTED"
+
+
+def _session_members(session_id: int) -> list[int]:
+    """Linux：同一会话（sid == 命令进程 pid）内的全部进程。
+
+    命令内部可能另建进程组（GNU timeout 非 --foreground 时会 setpgid），
+    只按进程组发信号会漏掉它们；按会话扫描 /proc 补齐。无 /proc 时返回空。
+    """
+    members: list[int] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return members
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", encoding="utf-8") as stat:
+                fields = stat.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        # fields: state, ppid, pgrp, session, ...
+        if len(fields) > 3 and fields[3] == str(session_id):
+            members.append(int(entry))
+    return members
+
+
+def _signal_group(process: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+    """向命令的整个会话发信号（进程以 start_new_session 启动，sid == pgid == pid）。"""
+    # 进程组已不存在时忽略
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, sig)
+    for pid in _session_members(process.pid):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            continue
+
+
+class ShellCommandNotStartedException(BadRequestException):
+    """exec-command 在创建子进程之前被拒绝（命令确定未执行）。"""
+
+    def __init__(self, msg: str) -> None:
+        super().__init__(msg)
+        self.data = {"error_code": SHELL_COMMAND_NOT_STARTED}
+
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +160,17 @@ class ShellService:
             stderr=asyncio.subprocess.STDOUT,  # 将标准错误重定向到标准输出流
             stdin=asyncio.subprocess.PIPE,  # 创建管道以允许标准输入
             limit=1024 * 1024,  # 设置缓冲区大小并限制为1MB
+            # 独立会话/进程组（pgid == pid）：kill_process 按进程组终止，
+            # 命令派生的子进程（如 timeout 下的 python）一并结束，不会残留。
+            start_new_session=True,
         )
+
+    async def _spawn(self, exec_dir: str, command: str) -> asyncio.subprocess.Process:
+        """创建子进程；创建失败时命令确定未执行（SHELL_COMMAND_NOT_STARTED）。"""
+        try:
+            return await self._create_process(exec_dir, command)
+        except (OSError, ValueError) as e:
+            raise ShellCommandNotStartedException(f"命令未能启动: {e!s}") from e
 
     async def _start_output_reader(
         self, session_id: str, process: asyncio.subprocess.Process
@@ -319,7 +382,7 @@ class ShellService:
             exec_dir = str(await AsyncPath.home())
         if not await AsyncPath(exec_dir).exists():
             logger.error("当前目录不存在: %s", exec_dir)
-            raise BadRequestException(f"当前目录不存在: {exec_dir}")
+            raise ShellCommandNotStartedException(f"当前目录不存在: {exec_dir}")
 
         try:
             await self._ensure_session_capacity()
@@ -332,7 +395,7 @@ class ShellService:
             if session_id not in self.active_shells:
                 # 4.创建一个新的进程
                 logger.debug("创建一个新的Shell会话: %s", session_id)
-                process = await self._create_process(exec_dir, command)
+                process = await self._spawn(exec_dir, command)
                 self.active_shells[session_id] = Shell(
                     process=process,
                     exec_dir=exec_dir,
@@ -362,7 +425,7 @@ class ShellService:
                 await self._cancel_reader(old_process)
 
                 # 10.关闭之后创建一个新的进程
-                process = await self._create_process(exec_dir, command)
+                process = await self._spawn(exec_dir, command)
 
                 # 11.更新会话信息
                 shell.process = process
@@ -480,22 +543,25 @@ class ShellService:
         try:
             # 3.检查子进程是否还在运行
             if process.returncode is None:
-                # 4.记录日志并尝试先优雅的关闭
+                # 4.记录日志并尝试先优雅的关闭（整个进程组）
                 logger.info("尝试优雅终止进程: %s", session_id)
-                process.terminate()
+                _signal_group(process, signal.SIGTERM)
 
                 try:
                     # 5.等待3秒时间
                     await asyncio.wait_for(process.wait(), timeout=3)
                 except TimeoutError as _:
-                    # 6.优雅关闭失败，则强制关闭
+                    # 6.优雅关闭失败，则强制关闭整个进程组
                     logger.warning("尝试强制关闭进程: %s", session_id)
-                    process.kill()
+                    _signal_group(process, signal.SIGKILL)
+                    await asyncio.wait_for(process.wait(), timeout=3)
 
-                # 7.记录日志并返回关闭结果
+                # 7.清理进程组中残留的子进程后返回关闭结果
+                _signal_group(process, signal.SIGKILL)
                 logger.info("进程已终止, 返回代码为: %s", process.returncode)
                 return ShellKillResult(status="terminated", returncode=process.returncode)
-            # 8.进程已结束无需重复关闭
+            # 8.主进程已结束：仍清理同组残留的子进程
+            _signal_group(process, signal.SIGKILL)
             logger.info("进程已终止, 返回代码为: %s", process.returncode)
             return ShellKillResult(status="already_terminated", returncode=process.returncode)
         except (OSError, RuntimeError, ValueError) as e:

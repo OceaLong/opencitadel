@@ -121,6 +121,8 @@ DECISION_PLANNERS: Mapping[RunFamily, DecisionPlannerSpec] = {
                 activity_types.MODEL_CALL,
                 activity_types.TOOL_CALL,
                 activity_types.TOOL_INTENT_REFRESH,
+                # Only the v3 planner routes delegation calls to child Runs.
+                activity_types.CHILD_RUN_START,
             }
         ),
     ),

@@ -22,8 +22,9 @@ from app.application.services.patrol_pack_service import PatrolPackService
 from app.domain.models.inference import InferencePurpose, ResourceVisibility
 from app.domain.models.integration_server import MCPServerRecord
 from app.domain.models.patrol import PatrolPackConfig
+from app.domain.models.secret_ref import is_secret_ref
 from app.infrastructure.adapters.inference_ports import InfrastructureInferenceProviderAdapter
-from app.infrastructure.adapters.security_ports import FernetSecretEnvelopeAdapter
+from app.infrastructure.adapters.security_ports import HeuristicCredentialClassifier
 from app.infrastructure.security.api_key_cipher import ApiKeyCipher
 from app.seed_demo import (
     DEMO_INFERENCE_ENDPOINT_NAME,
@@ -38,6 +39,11 @@ from app.seed_demo import (
     seed_demo_pack,
     seed_inference,
     seed_mcp_tool_policies,
+)
+from tests.app.integration_secret_support import (
+    MemorySecretStore,
+    memory_secret_resolver,
+    memory_secret_service,
 )
 
 # ---------------------------------------------------------------------------
@@ -195,6 +201,7 @@ class FakeUow:
 class Repos:
     def __init__(self) -> None:
         self.mcp_server = _FakeMcpServerRepo()
+        self.integration_secret = MemorySecretStore()
         self.scheduled_job = _FakeScheduledJobRepo()
         self.patrol = _FakePatrolRepo()
         self.inference_endpoint = _FakeEndpointRepo()
@@ -204,6 +211,7 @@ class Repos:
     def uow_factory(self):
         return FakeUow(
             mcp_server=self.mcp_server,
+            integration_secret=self.integration_secret,
             scheduled_job=self.scheduled_job,
             patrol=self.patrol,
             inference_endpoint=self.inference_endpoint,
@@ -224,8 +232,9 @@ def deps(repos) -> SeedDeps:
     outbound_policy = OutboundNetworkPolicy(allowed_ports=frozenset({80, 443, 8000, 8090, 11434}))
     mcp_server_service = MCPServerService(
         repos.uow_factory,
-        FernetSecretEnvelopeAdapter(cipher),
+        HeuristicCredentialClassifier(),
         outbound_policy,
+        secret_service=memory_secret_service(repos.integration_secret),
     )
     inference_endpoint_service = InferenceEndpointService(
         repos.uow_factory,
@@ -305,7 +314,13 @@ async def test_seed_mcp_tool_policies_injects_collector_bearer_header(deps, repo
         collector_token="strong-collector-token-0123456789abcdef",
     )
     saved = repos.mcp_server.servers[DEMO_MCP_SERVER_ID]
-    assert saved.headers == {"Authorization": "Bearer strong-collector-token-0123456789abcdef"}
+    # The bearer token is stored as an integration secret; the record holds its ref.
+    ref = saved.headers["Authorization"]
+    assert is_secret_ref(ref)
+    assert (
+        await memory_secret_resolver(repos.integration_secret).resolve(ref, scope=None)
+        == "Bearer strong-collector-token-0123456789abcdef"
+    )
 
 
 @pytest.mark.asyncio
@@ -523,6 +538,7 @@ async def test_main_seeds_integration_with_postgres_only(monkeypatch, repos):
             user=_FakeAdminUserRepo("admin-1"),
             audit=_FakeAuditRepoForMain(),
             mcp_server=repos.mcp_server,
+            integration_secret=repos.integration_secret,
             scheduled_job=repos.scheduled_job,
             patrol=repos.patrol,
             inference_endpoint=repos.inference_endpoint,

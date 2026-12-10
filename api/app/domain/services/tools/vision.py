@@ -11,6 +11,7 @@ from app.domain.utils.vision import build_image_content_part, is_image_mime
 
 from .base import BaseTool, tool
 from .capability_policy import WEB_READ
+from .untrusted import wrap_untrusted_text
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +112,8 @@ class VisionTool(BaseTool):
         data: dict[str, Any] = {
             "filepath": filepath,
             "mime_type": mime_type,
-            "analysis": content,
+            # Transcribed image text (OCR) may carry injected instructions.
+            "analysis": wrap_untrusted_text(content),
             "prompt": user_prompt,
         }
         return ToolResult(success=True, message="图片分析完成", data=data)

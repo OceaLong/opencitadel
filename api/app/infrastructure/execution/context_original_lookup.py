@@ -70,14 +70,15 @@ class OriginalLookup:
             searchable_ranges=retrieval_ranges(content) if ref.kind == "knowledge" else None,
         )
 
-    def search(self, query):
+    def search(self, query, handle):
+        """Matching spans as protected sources; ``handle(ref)`` names each to the model."""
         hits, record = self.index.search(query, limit=self.policy.ask_retrievals)
         values = []
         for ref, offset, content in hits:
             message = ContextMessage(
                 role=ref.kind if ref.kind in {"user", "assistant"} else "user",
                 content=(
-                    f"[Original source {ref.source_id}; bytes {offset}..{offset + len(content.encode())}]\n"
+                    f"[Original source {handle(ref)}; bytes {offset}..{offset + len(content.encode())}]\n"
                     + content
                 ),
             )

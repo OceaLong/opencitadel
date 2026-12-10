@@ -113,7 +113,7 @@ def replay_reader(provider, kind, boundary):
                 uow=self,
             )
 
-        async def approve(self, *args):
+        async def approve(self, *args, **kwargs):
             pass
 
         async def commit(self):

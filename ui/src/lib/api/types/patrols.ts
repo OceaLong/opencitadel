@@ -157,6 +157,18 @@ export type PatrolRemediationStatus =
   | "failed"
   | "cancelled";
 
+/** Ops Actuator plan preview bound into the remediation approval (propose response only). */
+export type PatrolRemediationPlanPreview = {
+  status: "ready" | "preview_unavailable";
+  reason?: string | null;
+  plan_digest?: string | null;
+  capability_hash?: string | null;
+  target?: Record<string, unknown> | null;
+  before_snapshot?: Record<string, unknown> | null;
+  planned_patch?: Record<string, unknown> | null;
+  impact_summary?: string | null;
+};
+
 export type PatrolRemediation = {
   id: string;
   pack_id: string;
@@ -190,6 +202,7 @@ export type PatrolRemediation = {
   created_by: string;
   created_at: string;
   updated_at: string;
+  plan_preview?: PatrolRemediationPlanPreview | null;
 };
 
 export type PatrolRemediationList = { items: PatrolRemediation[] };

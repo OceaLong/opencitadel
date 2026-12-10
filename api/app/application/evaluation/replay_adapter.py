@@ -22,7 +22,7 @@ class ReplayAdapter:
                 raise ReplayMismatch("contract_changed")
             descriptor = descriptors[0]
             # Approval uses the current run/activity, never recorded approval state.
-            await self.authority.approve(access, context, descriptor.policy)
+            await self.authority.approve(access, context, descriptor.policy, tool=tool)
             candidates = [
                 slot
                 for slot in manifest.slots

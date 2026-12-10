@@ -5,7 +5,7 @@ x-pip-build-args: &pip-build-args
   PIP_DEFAULT_TIMEOUT: ${PIP_DEFAULT_TIMEOUT:-300}
   PIP_RETRIES: ${PIP_RETRIES:-5}
   UV_INDEX_URL: ${UV_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
-  UV_VERSION: ${UV_VERSION:-0.11.33}
+  UV_VERSION: ${UV_VERSION:-0.13.6}
   UV_HTTP_TIMEOUT: ${UV_HTTP_TIMEOUT:-300}
   PYPI_FILES_MIRROR: ${PYPI_FILES_MIRROR-https://mirrors.aliyun.com/pypi/packages/}
   NPM_CONFIG_REGISTRY: ${NPM_CONFIG_REGISTRY:-https://registry.npmmirror.com}
@@ -29,6 +29,11 @@ x-runtime-environment: &runtime-environment
   REDIS_PORT: ${REDIS_PORT:-6379}
   REDIS_DB: ${REDIS_DB:-0}
   REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+  OTEL_ENABLED: ${OTEL_ENABLED:-false}
+  OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-opencitadel-api}
+  OTEL_EXPORTER_ENDPOINT: ${OTEL_EXPORTER_ENDPOINT:-}
+  OTEL_CAPTURE_CONTENT: ${OTEL_CAPTURE_CONTENT:-none}
+  OTEL_REEXPORT_ON_REBUILD: ${OTEL_REEXPORT_ON_REBUILD:-false}
   STORAGE_PROVIDER: ${STORAGE_PROVIDER:-minio}
   MINIO_ENDPOINT: ${MINIO_ENDPOINT:-opencitadel-minio:9000}
   MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-opencitadel}
@@ -42,6 +47,11 @@ x-runtime-environment: &runtime-environment
   DATABASE_AUTHORIZATION_SIGNING_SECRET: ${DATABASE_AUTHORIZATION_SIGNING_SECRET:-}
   PUBLIC_CURSOR_SECRET: ${PUBLIC_CURSOR_SECRET:-}
   SANDBOX_TOKEN_SEED: ${SANDBOX_TOKEN_SEED:?SANDBOX_TOKEN_SEED must be set}
+  # Integration credential KEK: required when ENV=production (startup refuses).
+  SECRETS_KEK: ${SECRETS_KEK:-}
+  SECRETS_KEK_ID: ${SECRETS_KEK_ID:-primary}
+  SECRETS_PREVIOUS_KEKS: >-
+    ${SECRETS_PREVIOUS_KEKS:-{}}
   OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS: ${OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS:-90}
 
 x-sandbox-environment: &sandbox-environment
@@ -55,6 +65,16 @@ x-sandbox-environment: &sandbox-environment
   SANDBOX_HTTPS_PROXY: ${SANDBOX_HTTPS_PROXY:-http://opencitadel-sandbox-egress:3128}
   SANDBOX_NO_PROXY: ${SANDBOX_NO_PROXY:-localhost,127.0.0.1}
   SANDBOX_CHROME_ARGS: ${SANDBOX_CHROME_ARGS:---proxy-server=http://opencitadel-sandbox-egress:3128}
+  # Docker runtime for dynamic sandboxes (empty = daemon default, normally runc).
+  # sysbox-runc / runsc must be installed and registered in the Docker daemon.
+  SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-}
+  # stdio MCP servers run in per-integration mcp-runner containers created by
+  # the sandbox broker on their own internal network (egress via the proxy).
+  # MCP_STDIO_IN_PROCESS=true spawns them inside the kernel instead (dev only).
+  MCP_RUNNER_IMAGE: ${MCP_RUNNER_IMAGE:-opencitadel-mcp-runner}
+  MCP_RUNNER_NETWORK: ${MCP_RUNNER_NETWORK:-${COMPOSE_PROJECT_NAME:-opencitadel}_opencitadel-mcp-runner-network}
+  MCP_RUNNER_RUNTIME: ${MCP_RUNNER_RUNTIME:-}
+  MCP_STDIO_IN_PROCESS: ${MCP_STDIO_IN_PROCESS:-false}
 
 services:
   # ==================== 基础设施 ====================
@@ -171,8 +191,24 @@ services:
     pids_limit: 128
     security_opt:
       - no-new-privileges:true
+    # Squid in the foreground plus a poll loop that reconfigures it when the
+    # API rewrites the deployment-global egress include (Operations Policy
+    # egress_proxy.mode); see deploy/squid/entrypoint.sh.
+    entrypoint: ["/bin/bash", "/usr/local/bin/opencitadel-egress-entrypoint.sh"]
+    environment:
+      EGRESS_CONF_DIR: /etc/squid/opencitadel.d
+      EGRESS_CONF_POLL_SECONDS: "5"
+      # The API (uid 10001) writes the shared include; the entrypoint hands
+      # it the directory before Squid starts.
+      EGRESS_CONF_OWNER: "10001"
+      # Seed for an empty include volume: allowlist seeds "deny all" (fail-
+      # closed until the API publishes), denylist seeds "allow all". Set it to
+      # match the Operations Policy egress_proxy.mode.
+      EGRESS_PROXY_MODE: ${EGRESS_PROXY_MODE:-denylist}
     volumes:
       - ./deploy/squid/squid.conf:/etc/squid/squid.conf:ro
+      - ./deploy/squid/entrypoint.sh:/usr/local/bin/opencitadel-egress-entrypoint.sh:ro
+      - squid-conf-d:/etc/squid/opencitadel.d
     tmpfs:
       - /tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777
       # mode=1777: squid drops privileges to the unprivileged "proxy" user
@@ -183,6 +219,7 @@ services:
     networks:
       - opencitadel-sandbox-network
       - opencitadel-egress-network
+      - opencitadel-mcp-runner-network
     healthcheck:
       # The stock ubuntu/squid rock image has no "pebble" binary (that's a
       # different family of Canonical rock images) and ships no built-in
@@ -191,7 +228,13 @@ services:
       # is available in the image and needs no extra tooling (no curl,
       # wget, nc, or squidclient present) to confirm the proxy is accepting
       # connections.
-      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3128"]
+      # Also unhealthy when the entrypoint could not reconfigure Squid after an
+      # accepted allowlist change (status reload_failed).
+      test:
+        - CMD
+        - bash
+        - -c
+        - '[ "$$(cat /tmp/opencitadel-egress/status 2>/dev/null)" != reload_failed ] && exec 3<>/dev/tcp/127.0.0.1/3128'
       interval: 15s
       timeout: 5s
       retries: 5
@@ -206,6 +249,10 @@ services:
       args:
         <<: *pip-build-args
     image: opencitadel-sandbox
+    # Container runtime: runc (default), sysbox-runc (user namespaces, lets
+    # Chromium keep its own sandbox) or runsc (gVisor). Non-runc runtimes must
+    # be installed and registered in the Docker daemon first.
+    runtime: ${SANDBOX_RUNTIME:-runc}
     restart: "no"
     mem_limit: 1g
     memswap_limit: 1g
@@ -248,6 +295,32 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
+
+  # Image only (never started by compose): the sandbox broker starts one
+  # container per stdio MCP integration from it. Build it with
+  # `docker compose build opencitadel-mcp-runner`.
+  opencitadel-mcp-runner:
+    labels: *ownership-labels
+    profiles:
+      - mcp-runner-image
+    build:
+      context: ./mcp-runner
+      dockerfile: Dockerfile
+      args:
+        UV_INDEX_URL: ${UV_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
+        UV_VERSION: ${UV_VERSION:-0.13.6}
+        MCP_SERVER_PACKAGES: ${MCP_SERVER_PACKAGES:-}
+    image: opencitadel-mcp-runner
+    restart: "no"
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - opencitadel-mcp-runner-network
 
   # The only service allowed to access Docker. It receives no database,
   # provider, OAuth, or application secrets and exposes a narrow token-
@@ -354,6 +427,11 @@ services:
     cpus: "2.00"
     env_file:
       - ${OPENCITADEL_ENV_FILE:-.env}
+      # Optional API-only file for the evidence signing key preset
+      # (EVIDENCE_SIGNING_PRIVATE_KEY_B64 / EVIDENCE_SIGNING_KEY_ID). Only this
+      # service reads it; never put the preset into the shared .env.
+      - path: ${OPENCITADEL_API_ENV_FILE:-.env.api}
+        required: false
     environment:
       <<: [*runtime-environment, *sandbox-environment]
       POSTGRES_ADMIN_USER: ""
@@ -365,6 +443,11 @@ services:
       SANDBOX_BROKER_URL: ${SANDBOX_BROKER_URL:-http://opencitadel-sandbox-broker:8090}
       SANDBOX_BROKER_TOKEN: ${SANDBOX_BROKER_TOKEN:?SANDBOX_BROKER_TOKEN must be set}
       METRICS_TOKEN: ${METRICS_TOKEN:-}
+      # Deployment-global egress allowlist include shared with the egress proxy.
+      EGRESS_POLICY_PUBLISHER: file
+      EGRESS_POLICY_CONF_DIR: /var/lib/opencitadel/egress-conf.d
+    volumes:
+      - squid-conf-d:/var/lib/opencitadel/egress-conf.d
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -375,6 +458,9 @@ services:
       opencitadel-migrate:
         condition: service_completed_successfully
       opencitadel-sandbox-broker:
+        condition: service_healthy
+      # The proxy entrypoint prepares the shared include directory first.
+      opencitadel-sandbox-egress:
         condition: service_healthy
     networks:
       - opencitadel-network
@@ -436,6 +522,8 @@ services:
       - opencitadel-network
       - opencitadel-sandbox-network
       - opencitadel-ops-network
+      # Only the kernel (and the egress proxy) reach mcp-runner containers.
+      - opencitadel-mcp-runner-network
     command: ["python", "-m", "app.execution_kernel_main"]
     healthcheck:
       test: ["CMD", "python", "-m", "app.execution_kernel_health", "readiness"]
@@ -634,6 +722,23 @@ services:
 
   # ==================== Nginx 网关 ====================
 
+  # Optional local OTLP sink: docker compose --profile observability up.
+  # Point OTEL_EXPORTER_ENDPOINT at http://opencitadel-otel-collector:4317.
+  # ./tmp/otel must be writable by the collector's uid (e.g. chmod 777 tmp/otel, or set user:).
+  opencitadel-otel-collector:
+    labels: *ownership-labels
+    profiles: [observability]
+    image: otel/opentelemetry-collector-contrib:0.123.0
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yaml"]
+    ports:
+      - "127.0.0.1:4317:4317"
+    volumes:
+      - ./deploy/config/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+      - ./tmp/otel:/var/otel
+    networks:
+      - opencitadel-network
+
   opencitadel-nginx:
     labels: *ownership-labels
     security_opt:
@@ -695,6 +800,10 @@ volumes:
   nginx_conf:
     labels: *ownership-labels
     driver: local
+  # Egress proxy include written by the API, read by the proxy (P4-A21).
+  squid-conf-d:
+    labels: *ownership-labels
+    driver: local
 
 # ==================== 网络 ====================
 networks:
@@ -708,6 +817,12 @@ networks:
     labels: *ownership-labels
     driver: bridge
   opencitadel-sandbox-network:
+    labels: *ownership-labels
+    driver: bridge
+    internal: true
+  # mcp-runner containers: internal (no route out except the egress proxy),
+  # shared only with the execution kernel and the proxy, not with sandboxes.
+  opencitadel-mcp-runner-network:
     labels: *ownership-labels
     driver: bridge
     internal: true

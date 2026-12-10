@@ -38,7 +38,16 @@ def test_model_and_json_payload_have_identical_digest() -> None:
     canonical = _canonical_module()
     policy = policy_module.ExecutionPolicy()
 
+    # A model hashes its canonical payload: default-valued post-baseline fields
+    # are left out so revisions stored before them keep their digests.
     assert canonical.policy_digest(1, policy) == canonical.policy_digest(
         1,
-        policy.model_dump(mode="json"),
+        canonical.canonical_policy_payload(policy),
     )
+    governed = policy.model_copy(
+        update={"governance": policy_module.GovernanceExecutionPolicy(tiers="template")}
+    )
+    body = canonical.canonical_policy_payload(governed)
+    assert body["governance"] == governed.governance.model_dump(mode="json")
+    assert "governance" not in canonical.canonical_policy_payload(policy)
+    assert canonical.policy_digest(1, governed) == canonical.policy_digest(1, body)

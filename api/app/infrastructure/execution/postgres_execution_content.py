@@ -96,6 +96,11 @@ class ExecutionContentWriter:
 
             captured = value
             if phase == "output":
+                from app.application.execution.content_sanitization import (
+                    without_private_reasoning,
+                )
+
+                captured = without_private_reasoning(captured)
                 from app.infrastructure.execution.context_summary_capture import (
                     summary_capture_evidence,
                 )

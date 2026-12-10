@@ -49,6 +49,7 @@ class BudgetAuthority:
     async def candidates_in_uow(self, uow, scope, selection, primary, *, policy):
         from dataclasses import dataclass
 
+        from app.domain.models.inference import fit_thinking_budget
         from app.domain.models.inference_candidates import ordered_candidates
 
         @dataclass(frozen=True)
@@ -86,6 +87,7 @@ class BudgetAuthority:
                 settings["temperature"] = selection.temperature
             if selection.max_output_tokens is not None:
                 settings["max_output_tokens"] = selection.max_output_tokens
+            settings = fit_thinking_budget(settings)
             proof = self.configuration({**body, "settings": settings})
             proofs.append(
                 {

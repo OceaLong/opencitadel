@@ -26,7 +26,11 @@
 - `GET /api/admin/governance/sessions/{id}/profile`：单 Session 的 Run、Approval、Activity
   与已验证 Chain Timeline。
 - `GET /api/admin/evidence/sessions`：可出证 Session 与 Event 数量。
-- `GET /api/admin/evidence/sessions/{id}/package`：签名、脱敏 Evidence Archive。
+- `GET /api/admin/evidence/sessions/{id}/package`：签名、脱敏 Evidence Archive；查询参数
+  `include_content`（附脱敏原文）、`anchor`（请求时间戳锚定）。每次导出（含 404/失败）写
+  审计 `evidence.package.export`，记录两个参数、结果、`content_bytes`、`content_truncated`
+  与包 sha256；审计写入失败则不返回包。
+- `GET /api/compliance/signing-keys`：证据签名公钥（离线校验的信任锚）。
 - `GET /api/admin/audit/verify-chain`：平台 Chain Verification。
 - `GET /api/admin/audit/verify-chain/sessions/{session_id}`：Session Chain Verification。
 - `GET /api/admin/compliance/report`：聚合合规报告，支持 `framework`、`start`、`end`
@@ -38,11 +42,32 @@
 
 ## Evidence Package
 
-证据包由服务端代码生成，不调用 LLM；生成时间与 ZIP Metadata 使重复导出不保证字节一致。
+证据包由服务端代码生成，不调用 LLM。ZIP 成员使用固定时间戳（1980-01-01），`execution/`
+下的 JSON 为规范化编码（键排序、紧凑），同一数据重复导出这些文件逐字节一致；Manifest 的
+`generated_at` 与审计材料（含上一次导出的审计记录）会变化，因此整包不保证字节一致。
 它包含 Manifest、JSON/Markdown Governance Profile、Audit Material、授权范围内的 Artifact
 Metadata/Content，以及 Renderer 可用时的 PDF Summary。Audit 与 Governance Export Data
 做脱敏；授权 Artifact 原始字节不经过 Profile Redactor。Manifest 包含 Session Metadata、
 Chain Verification Result 与 File Digest，其 HMAC Signature 支持离线完整性验证。
+
+`execution/` 目录（总是存在，Session 无 Run 时为空）：`runs/{run_id}/events.json` 为正式公开
+事件流的结构字段（自由文本只列字段名于 `omitted_fields`；每 Run 至多 5000 条，超出标
+`truncated`）；`invocations/{invocation_id}.json` 为契约/参数/目标/结果 digest、策略评估
+（tier、策略修订 digest、命中策略 id）、审批决定、preview digest 与输入/输出原文 digest；
+`model_calls/{activity_id}.json` 为 usage 与 payload digest。`include_content=true` 时附
+`content/{digest}.json`：捕获原文再经 `sanitize_content` 与逐字符串秘密扫描（含 JSON 字符串与
+转义 JSON；单个字符串超过 512 Ki 字符时整体替换为 `[REDACTED:oversized]`），总字节受 `EVIDENCE_MAX_CONTENT_BYTES`（默认 1 MiB，上限 64 MiB）限制，超限只保留
+引用并在 Manifest `execution.content_truncated`/`content_omitted` 标出。对象存储引用、provider
+locator、决定载荷等内部引用不出包。Manifest 新增 `execution` 与 `anchor`，`file_hashes` 按文件名
+排序。Patrol 证据包复用同一构建器，因此同样带 `execution/` 目录（不含原文）与上述 Manifest 字段。
+
+签名与锚定（第四阶段）：`manifest.json` 以 Ed25519 签名（`signatures.json`，公钥在
+`signing-keys.json`；密钥由 API 首次启动生成并以 `SECRETS_KEK` 加密入库，或经仅 API 可见的
+`EVIDENCE_SIGNING_*` 预置），并保留兼容 HMAC（`chain-signature.txt`）。`anchor=true` 且
+`EVIDENCE_ANCHOR=rfc3161` 或 `transparency_log` 时，`anchor/` 下附 `sha256(manifest.json)` 的回执；锚定
+失败从不阻断导出：Manifest 记 `anchor_unavailable`，`evidence_anchor_unavailable_total` 加一。
+`scripts/verify_evidence_package.py` 依据可信公钥离线校验证据包（退出码 0 通过、1 失败、2 用法错误、
+3 未完全可信）；信任模型与参数见[部署](../operations/deployment.zh-CN.md#配置与-secret)。
 
 可选 PDF 能力缺失不会改变 Source Evidence，Package 会记录缺项。Chain Check 失败会
 记录在 Profile/Manifest，仍可生成并签名导出。有效 Package Signature 证明导出字节未被

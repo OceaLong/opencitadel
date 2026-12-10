@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -27,6 +28,10 @@ class SessionModel(Base):
     __tablename__ = "sessions"
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_sessions_id"),
+        # P3-11: skill bindings are a JSON array (0069session_skill_bindings).
+        CheckConstraint(
+            "jsonb_typeof(skill_bindings) = 'array'", name="ck_sessions_skill_bindings_array"
+        ),
         # RLS predicate shape: team-scoped listing ordered by recency. The leading
         # team_id column also serves the teams FK (SET NULL) integrity scan.
         Index("ix_sessions_team_latest", "team_id", "latest_message_at"),
@@ -77,6 +82,15 @@ class SessionModel(Base):
         nullable=True,
         index=True,
     )  # 会话级Skill
+    # 多技能绑定 [{skill_id, primary}]；skill_id 列是其 primary 的兼容投影（P3-11）。
+    skill_bindings: Mapped[list] = mapped_column(
+        JSONB,
+        nullable=False,
+        # Python-side default too: rows built without it (and SQLite test
+        # schemas, which drop PG server defaults) still get an empty array.
+        default=list,
+        server_default=text("'[]'::jsonb"),
+    )
     thinking_enabled: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
@@ -173,6 +187,13 @@ class SessionModel(Base):
                 "files": [],
                 "model_id": self.model_id,
                 "skill_id": self.skill_id,
+                # A NULL skill_id (cleared, or the skill deleted: FK SET NULL)
+                # leaves no primary binding behind.
+                "skill_bindings": [
+                    {**item, "primary": bool(item.get("primary")) and self.skill_id is not None}
+                    for item in (self.skill_bindings or [])
+                    if isinstance(item, dict)
+                ],
                 "thinking_enabled": self.thinking_enabled,
                 "resource_bindings": [],
                 "owner_user_id": self.owner_user_id,

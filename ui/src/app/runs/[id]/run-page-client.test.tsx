@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   },
   replace: vi.fn(),
   debug: false,
+  trace: {} as { trace_id?: string; trace_url?: string },
 }));
 vi.mock("@/providers/auth-provider", () => ({
   useAuth: () => ({ user: { id: "u" }, loading: false }),
@@ -40,6 +41,7 @@ vi.mock("@/hooks/use-execution-workbench", () => ({
         run_id: "r",
         source: mocks.source,
         status: "completed",
+        ...mocks.trace,
         completeness: { state: "complete" },
       },
       steps: [],
@@ -83,4 +85,20 @@ test("non-session Debug mounts shared trace", async () => {
   expect(result.container.querySelector('section[aria-label="title"]')).not.toBeNull();
   await result.unmount();
   mocks.debug = false;
+});
+
+test("trace id shows; external link only when trace_url present", async () => {
+  mocks.source = { entity_type: "patrol_run", entity_id: "p" };
+  mocks.trace = { trace_id: "abc123" };
+  const without = await renderComponent(<RunPageClient runId="r" />);
+  expect(without.container.textContent).toContain("abc123");
+  expect(without.container.querySelector('a[href^="https://"]')).toBeNull();
+  await without.unmount();
+  mocks.trace = { trace_id: "abc123", trace_url: "https://trace.example/t/abc123" };
+  const withUrl = await renderComponent(<RunPageClient runId="r" />);
+  const link = withUrl.container.querySelector('a[href="https://trace.example/t/abc123"]');
+  expect(link?.getAttribute("target")).toBe("_blank");
+  expect(link?.getAttribute("rel")).toContain("noopener");
+  await withUrl.unmount();
+  mocks.trace = {};
 });

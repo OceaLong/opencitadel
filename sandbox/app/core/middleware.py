@@ -10,6 +10,9 @@ from app.interfaces.service_dependencies import get_supervisor_service
 
 logger = logging.getLogger(__name__)
 
+# 需要 Bearer token 的 HTTP 路径前缀：数据面 API 与 Chrome DevTools HTTP 反代。
+PROTECTED_PATH_PREFIXES = ("/api/", "/cdp/")
+
 
 async def auto_extend_timeout_middleware(request: Request, call_next):
     """使用中间件延长每次API请求是超时销毁时间"""
@@ -52,20 +55,34 @@ async def require_sandbox_token_middleware(request: Request, call_next):
 
     这挡住了同一沙箱网络内其它容器对本沙箱数据面（shell/文件/CDP/VNC 反代）的
     越权访问。
+
+    注意：Starlette 的 http 中间件不作用于 WebSocket 路由，`/vnc` 与 `/cdp/devtools/...`
+    的 WS 握手在 `app.interfaces.endpoints.proxy` 中用 `sandbox_token_matches` 显式校验。
     """
-    if not request.url.path.startswith("/api/"):
+    if not request.url.path.startswith(PROTECTED_PATH_PREFIXES):
         return await call_next(request)
 
-    expected = os.environ.get("SANDBOX_ACCESS_TOKEN", "")
-    if not expected:
+    if not os.environ.get("SANDBOX_ACCESS_TOKEN", ""):
         logger.error("SANDBOX_ACCESS_TOKEN 未配置，拒绝所有数据面请求")
         return JSONResponse(
             {"detail": "sandbox access token not configured"},
             status_code=503,
         )
 
-    provided = request.headers.get("Authorization", "")
-    if not hmac.compare_digest(provided, f"Bearer {expected}"):
+    if not sandbox_token_matches(request.headers.get("Authorization")):
         return JSONResponse({"detail": "unauthorized"}, status_code=401)
 
     return await call_next(request)
+
+
+def sandbox_token_matches(authorization: str | None) -> bool:
+    """恒定时间比对 `Authorization` 头与 `Bearer <SANDBOX_ACCESS_TOKEN>`。
+
+    token 未配置时恒为 False（fail-closed）。HTTP 中间件与 WebSocket 路由共用此判定，
+    保证两条数据面入口的鉴权口径一致。
+    """
+    expected = os.environ.get("SANDBOX_ACCESS_TOKEN", "")
+    if not expected:
+        logger.error("SANDBOX_ACCESS_TOKEN 未配置，拒绝所有数据面请求")
+        return False
+    return hmac.compare_digest(authorization or "", f"Bearer {expected}")

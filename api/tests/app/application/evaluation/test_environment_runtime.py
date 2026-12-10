@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 
 from app.application.execution.agent_tool_catalog import AgentToolCatalog
+from app.application.execution.tool_catalog import CatalogSnapshot
 
 
 @pytest.mark.asyncio
@@ -26,15 +27,21 @@ async def test_marked_isolation_missing_binding_never_enters_ordinary_catalog():
 async def test_isolated_catalog_before_discovery_and_recorded_dispatch_preserved():
     isolated = SimpleNamespace(
         active=AsyncMock(return_value=True),
-        definitions=AsyncMock(return_value="isolated"),
+        definitions=AsyncMock(return_value=CatalogSnapshot(definitions=(), fingerprint="isolated")),
         invoke=AsyncMock(return_value={"success": True}),
         retrieval=AsyncMock(return_value={"query": "test", "sources": []}),
     )
     catalog = object.__new__(AgentToolCatalog)
     catalog._isolated = isolated
     catalog._build = AsyncMock(side_effect=AssertionError("ordinary catalog discovered"))
-    context = SimpleNamespace(run=SimpleNamespace(source_entity_type="evaluation_isolated_case"))
-    assert await catalog.definitions({}, context) == "isolated"
+    # The send-time kill switch reads the owning Run's id (P4 Task 7).
+    context = SimpleNamespace(
+        run=SimpleNamespace(source_entity_type="evaluation_isolated_case", run_id=uuid4())
+    )
+    isolated_snapshot = await catalog.definitions({}, context)
+    assert isolated_snapshot.fingerprint == "isolated"
+    # Isolated Runs are bound to the same policy evaluator as ordinary catalogs.
+    assert isolated_snapshot.policy is not None
     assert (await catalog.invoke({}, context, name="shell_execute", arguments={}))["success"]
     assert (await catalog.retrieve({}, context, query="test"))["sources"] == []
     catalog._replay = SimpleNamespace(

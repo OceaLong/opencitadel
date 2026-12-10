@@ -55,6 +55,123 @@ verified_clean`；结果不确定或验证失败进入 `quarantine`。只有 `ve
 隔离中的 Lease 必须获得明确管理员修复授权才能重新清理；取消或进程退出不能证明清理
 成功。
 
+## 轨迹、Cassette 与完整回放
+
+Trajectory 是一次 Subject Run 的有序事实序列（模型调用、带结果 digest 的工具
+Invocation、审批决定、子 Run、压缩），由正式事件构建并存为内容寻址对象。步骤使用与
+Run 无关的逻辑键（例如轮次与调用序号），不使用 Run 作用域的 id，所以同一 Case 的两次
+Run 得到相同的轨迹 digest。它只含 digest 与计数，不含 Prompt、参数或结果原文。
+Cassette 记录被录制 Run 的每一次物理模型调用：原生 Payload digest、脱敏响应或确定的原生
+拒绝，按逻辑身份、attempt 与 Fallback 序号索引。响应体未被捕获（超过 1 MiB、被拒绝或
+从未结算）的调用是缺口，该 Cassette 对它不可回放。轨迹与 Cassette 遵循对象保留与
+OwnerScope，其他团队读取会被行级安全拒绝。录制详情返回轨迹与 Cassette 摘要。
+
+`SuiteVersion.mode=replay_full` 与 `recorded`、`isolated` 并列，并进入 Suite
+fingerprint。它要求录制版本，禁止绑定环境。该模式下仍由真实 Provider Adapter 构造原生
+Payload 并经过 Dispatch Guard，`ReplayTransport` 只替换网络发送，按逻辑身份、attempt
+与 Fallback 序号选取 Cassette 条目。拒绝条目按 HTTP 状态错误回放，因此 Fallback 路径也
+被覆盖。Payload 不一致时抛出 `ReplayMismatch` 并指出首个分歧字段，不发真实请求，也不
+回退到真实调用。`replay_full` Run 中任何其他物理发送（例如未录制的压缩）都以
+`replay_send_not_replayable` 失败闭合。回放的调用写入 `replayed=true` 的
+Dispatch/Settlement 行，费用为 0，带录制的 usage，不占用
+`evaluation_budget_reservations`，也不进入生产账本。
+
+轨迹规则扩展了规则引擎：`trajectory_contains`、`trajectory_order`、
+`trajectory_max_calls`、`trajectory_no_effect_without_approval`、
+`trajectory_policy_consistent`、`trajectory_delegation_depth`、
+`trajectory_compactions_max`、`trajectory_tokens_max`。轨迹缺失或过大时评为
+`not_evaluable`。否定约束用 `n: 0` 的 `trajectory_max_calls` 表达，没有单独的「文本不
+包含」规则类型。`trajectory_policy_consistent` 需要第四阶段的 `policy_decision` 事实，
+在此之前不可评。Rubric 维度可声明 `evidence=trajectory`，Judge 此时收到脱敏轨迹摘要
+（工具名、参数 digest、结果摘要、决定），不会收到参数原文。默认 Rubric 新增
+`process_efficiency` 与 `tool_appropriateness`。每条规则评分都会发出
+`gen_ai.evaluation.result` 事件（规则类型作为 `gen_ai.evaluation.name`，附带分数与来源）。
+
+`judge_mode=pairwise` 的 Rubric 让 Judge 比较同一 Case 的两个 Subject。每个配置与 Suite
+的第一个配置（基线）配对；为消除位置偏差会交换答案顺序，交换标记与 id 不会进入 Judge
+材料。偏好以规范方向单独存储（`evaluation_pairwise_results`），与逐点评分分开。
+`GET /evaluation/batches/{batch_id}/pairwise` 返回偏好与 Bootstrap 胜率区间（平局按半场
+胜利计），不返回 Judge 的理由。
+
+### Suite Bundle
+
+Suite 版本可导出为 zip Bundle（`bundle.json` 加内容寻址的 `objects/<sha256>`），接口为
+`GET /evaluation/suite/versions/{version_id}/bundle`，导入为
+`POST /evaluation/suite/bundles/import`，也可用
+`python -m app.evaluation_bundle export --suite-version <uuid> --out <dir> --user <uuid> [--team <uuid>]`
+与
+`python -m app.evaluation_bundle import --path <dir> --user <uuid> [--team <uuid>]`
+（导入时 `--request-id` 可选）。导入把
+Bundle 当作不可信输入：重算每个 digest，校验 Suite `fingerprint` 与数据集
+`membership_digest`，把身份重新绑定到导入者，在导入者作用域内重新解析 model id，
+Cassette 按 digest 而不是版本 id 绑定。体积、条目数、压缩比与并发都有上限。Bundle 拒绝
+带 Resource、Attachment、Knowledge 绑定的 Case，带 Resource 选择的 Configuration，以及
+Isolated Suite。轨迹不随 Bundle 携带：导入后的录制没有轨迹。导入以 `evaluation.suite.publish` 记审计。
+
+### 评测门禁（`make eval-gate`）
+
+在待合入的第三阶段修复落地之前，门禁目前退出码为 2；见[当前限制](#当前限制)。
+
+`ENV=test make eval-gate`（Makefile 不会设置 `ENV`）以 `replay_full` 回放 Bundle，零真实 Provider 调用，并套用版本化阈值
+文件（顶层 `required_rules` 与 `rule_pass_rate_min`；可选的 `judge:` 块含
+`dimension_min_mean` 与 `max_regression`，其中 `max_regression` 需要
+`judge.baseline_path`）。它在 `tmp/eval-gate/` 下写出 JUnit 与 Markdown 摘要，
+只含规则 id、分数、计数与原因码。退出码：0 通过，1 阈值未达，2 回放不匹配、出现真实
+发送、输入无效或基础设施失败。必需规则为 `not_evaluable`、出错或缺失都算失败；阈值在
+运行前固定。
+
+Judge 阈值作用于录制的评判结果，门禁从不运行或接纳 Judge。门禁为每个回放的 Subject
+结果按在线 Judge 的方式重建 Judge 材料，用其中 Subject 输出的 digest 选中 Bundle 携带的
+Judge Cassette，并按当前 Rubric 重新校验 Cassette 的最终回答。随后各维度均值与
+`dimension_min_mean` 比较，配置了 `max_regression` 时再与基线比较。某维度为
+`not_evaluable`、出错或缺失（例如 Subject 失败）时该阈值不通过（退出 1）。回放结果没有
+可用录制（没有对应其 Subject 输出的 Cassette，或 Cassette 的维度、证据已与 Rubric 不符）
+视为过期：原因 `judge_recording_missing`，退出 2，需要重录。没有 `judge:` 块时门禁不读取
+任何 Judge 录制。Judge Cassette 来自已打分的 Batch（Bundle 导出会携带），或来自
+`python -m app.eval_gate record --judge`；pairwise Rubric 不回放（退出 2）。
+
+前置条件：`ENV=test`（门禁会导入 Bundle 并向数据库写入门禁用户与模型，因此拒绝其他环境）；
+已迁移（`app.migrate`）的专用数据库；内核数据库角色（门禁直接驱动内核 Lane）；以及按
+部署上限设置的 `PHYSICAL_GLOBAL_CONCURRENCY`、`PHYSICAL_USER_CONCURRENCY`、
+`PHYSICAL_PROVIDER_CONCURRENCY`（未设置则退出 2）。阈值文件默认
+`EVAL_GATE_THRESHOLDS=api/evaluation_gate/eval-gate.yaml`，Bundle 默认
+`EVAL_GATE_BUNDLE=api/evaluation_gate/bundle`。
+
+### Cassette 重录
+
+`POST /evaluation/recordings/{job_id}/rerecord`（请求体 `{"request_id": ...}`，返回 202）
+重新生成过期的录制，例如 Subject 的请求构造变化后，回放报 `cassette_payload_mismatch`。
+录制的源 Run 必须是某个 `recorded` Suite Batch 中的用例。重录会向该 Batch 提交一个只含
+一个槽位的 `retry_failed` 子 Batch，用例、Configuration 与重复序号都与源 Run 相同。调度器
+像普通 Batch 一样运行它：真实模型调用、预算预留与计费，子 Batch 也会被 Judge 打分。新的
+录制任务沿用原来的选择项，绑定到子 Batch 的 Run 上等待；Run 成功后，任务在一个事务里发布
+新的录制版本（含 Cassette 与轨迹）。原录制版本不可变，保持原样；要回放新录制，需要发布
+引用它的新 Suite 版本。
+
+血缘：子 Batch 的 `parent_batch` 是源 Batch，其命令载荷记下源录制任务与新录制任务，审计
+`evaluation.recording.rerecord` 与 `evaluation.batch.retry_failed` 使用同一个 request id。
+拒绝时返回 409：源 Run 不是 Batch 用例（`rerecord_source_not_batch`），源 Suite 不是
+`recorded`（`rerecord_requires_recorded_suite`），或任务仍在排队或运行（`recording_busy`）。
+Run 失败时新任务以 `rerecord_source_failed` 失败；子 Batch 结束仍没有该 Run，或调度器换了
+新的 Run id 重试该用例时，以 `rerecord_source_unavailable` 失败。录制页面提供这个操作，
+执行前需要确认「会产生真实模型调用并计费」。内置门禁 Bundle 改用
+`python -m app.eval_gate record` 重新生成（见 `api/evaluation_gate/README.md`）。
+
+### 当前限制
+
+- `replay_full` 的端到端匹配与 `make eval-gate` 目前会失败（退出码 2）。模型可见的
+  来源引用仍内嵌 Run 专属标识，在另一个 Run 中回放会得到不同的 Payload digest。需要
+  待合入的第三阶段修复先让它们与 Run 无关。因此内置门禁 Bundle、阈值文件与 CI
+  `eval-gate` Job 尚未交付。
+- 内置门禁 Bundle 尚未携带 Judge 录制（确定性 fixture Provider 不回答门禁用例的 Judge
+  请求），因此其阈值文件没有 `judge:` 块；要加上，需要用 `record --judge` 对能评判的
+  Provider 重录。
+- 重录只能跟随源 Run 来自 `recorded` Suite Batch 的录制。其他 Run 生成的录制，或工具
+  契约已与当前内置工具不一致的录制，需要从新的 Run 重新录制。
+- `trajectory_policy_consistent` 与 `opencitadel.approval.tier` /
+  `opencitadel.policy.decision` 属性依赖第四阶段策略面；门禁中的委派深度与工具并行顺序
+  用例依赖第三阶段。
+
 ## 物理模型调用与预算
 
 Budget Namespace 固定 Suite、原始请求人、所选 Candidate、策略版本、来源身份以及

@@ -100,3 +100,139 @@ def test_cross_tenant_session_returns_not_found():
         response = client.get("/admin/governance/sessions/other-team-session/profile")
 
     assert response.status_code == 404
+
+
+class _FakeEvidenceService:
+    def __init__(self, *, error: Exception | None = None):
+        self.calls: list[tuple[str, bool, bool]] = []
+        self.error = error
+
+    async def build_session_evidence_package_with_summary(
+        self, session_id, *, include_content, anchor
+    ):
+        self.calls.append((session_id, include_content, anchor))
+        if self.error is not None:
+            raise self.error
+        return b"PK-package", {
+            "package_sha256": "f" * 64,
+            "content_bytes": 42 if include_content else 0,
+            "content_truncated": include_content,
+        }
+
+
+class _FakeAuditService:
+    def __init__(self, *, fail: bool = False):
+        self.records = []
+        self.fail = fail
+
+    async def record(self, log):
+        if self.fail:
+            raise RuntimeError("audit chain unavailable")
+        self.records.append(log)
+
+
+def _evidence_app(service, audit, *, role: GlobalRole, allow: bool) -> FastAPI:
+    from app.interfaces.service_dependencies import get_audit_service, get_evidence_service
+
+    app = _app(_FakeGovernanceProfileService(), role=role, allow=allow)
+    app.dependency_overrides[get_evidence_service] = lambda: service
+    app.dependency_overrides[get_audit_service] = lambda: audit
+    return app
+
+
+def test_evidence_export_with_content_is_audited_with_flags():
+    service, audit = _FakeEvidenceService(), _FakeAuditService()
+    app = _evidence_app(service, audit, role=GlobalRole.AUDITOR, allow=True)
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/admin/evidence/sessions/session-1/package",
+            params={"include_content": "true", "anchor": "true"},
+        )
+
+    assert response.status_code == 200
+    assert response.content == b"PK-package"
+    assert service.calls == [("session-1", True, True)]
+    [log] = audit.records
+    assert (log.action, log.actor_user_id, log.resource_id) == (
+        "evidence.package.export",
+        "caller-1",
+        "session-1",
+    )
+    assert log.metadata == {
+        "outcome": "exported",
+        "include_content": True,
+        "anchor": True,
+        "package_sha256": "f" * 64,
+        "content_bytes": 42,
+        "content_truncated": True,
+    }
+
+
+def test_evidence_export_defaults_exclude_content():
+    service, audit = _FakeEvidenceService(), _FakeAuditService()
+    app = _evidence_app(service, audit, role=GlobalRole.ADMIN, allow=True)
+
+    with TestClient(app) as client:
+        response = client.get("/admin/evidence/sessions/session-1/package")
+
+    assert response.status_code == 200
+    assert service.calls == [("session-1", False, False)]
+    assert audit.records[0].metadata["include_content"] is False
+
+
+def test_evidence_export_forbidden_for_regular_user():
+    service, audit = _FakeEvidenceService(), _FakeAuditService()
+    app = _evidence_app(service, audit, role=GlobalRole.USER, allow=False)
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/admin/evidence/sessions/session-1/package", params={"include_content": "true"}
+        )
+
+    assert response.status_code == 403
+    assert service.calls == []
+    assert audit.records == []
+
+
+def test_evidence_export_not_served_when_audit_fails():
+    service, audit = _FakeEvidenceService(), _FakeAuditService(fail=True)
+    app = _evidence_app(service, audit, role=GlobalRole.AUDITOR, allow=True)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get(
+            "/admin/evidence/sessions/session-1/package", params={"include_content": "true"}
+        )
+
+    assert response.status_code == 500
+    assert b"PK-package" not in response.content
+
+
+def test_evidence_export_missing_session_is_404_and_audited():
+    from app.application.services.evidence_service import EvidenceSessionNotFoundError
+
+    service = _FakeEvidenceService(error=EvidenceSessionNotFoundError("会话[x]不存在"))
+    audit = _FakeAuditService()
+    app = _evidence_app(service, audit, role=GlobalRole.AUDITOR, allow=True)
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/admin/evidence/sessions/missing/package", params={"include_content": "true"}
+        )
+
+    assert response.status_code == 404
+    [log] = audit.records
+    assert log.metadata == {"outcome": "not_found", "include_content": True, "anchor": False}
+
+
+def test_evidence_export_internal_error_is_500_without_detail_and_audited():
+    service = _FakeEvidenceService(error=ValueError("formal Run projection integrity mismatch"))
+    audit = _FakeAuditService()
+    app = _evidence_app(service, audit, role=GlobalRole.ADMIN, allow=True)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/admin/evidence/sessions/session-1/package")
+
+    assert response.status_code == 500
+    assert "integrity" not in response.text
+    assert [log.metadata["outcome"] for log in audit.records] == ["failed"]

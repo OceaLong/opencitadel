@@ -48,7 +48,7 @@ class Guard:
     def __init__(self):
         self.facts = []
 
-    async def after_send(self, *fact):
+    async def after_send(self, *fact, **_evidence):
         self.facts.append(fact)
 
 

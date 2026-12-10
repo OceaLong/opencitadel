@@ -76,6 +76,7 @@ def _build_approval_stats(stats: dict[str, Any]) -> dict[str, Any]:
         "outcomes": {
             "approved": outcomes.get("approved", 0),
             "rejected": outcomes.get("rejected", 0),
+            "declined": outcomes.get("declined", 0),
             "cancelled": outcomes.get("cancelled", 0),
         },
     }

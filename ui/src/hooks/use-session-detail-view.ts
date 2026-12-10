@@ -6,6 +6,7 @@ import { useLocale, useTranslations } from "next-intl";
 import { toast } from "sonner";
 
 import type { ChatInputRef } from "@/components/session/chat-input";
+import { skillBindingsFor } from "@/components/session/chat-options-sheet";
 
 import { useExecutionWorkbench } from "@/hooks/use-execution-workbench";
 import { useIncrementalTimeline } from "@/hooks/use-incremental-timeline";
@@ -72,12 +73,18 @@ function getLatestApprovalFromEvents(
 export function getLatestAskFromEvents(
   events: SSEEventData[],
   waiting: boolean,
+  now: number = Date.now(),
 ): PendingAskEventData | null {
-  if (!waiting) return null;
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const ev = events[i];
     if (ev.type !== "ask") continue;
-    return ev.data.status === "pending" ? ev.data : null;
+    if (ev.data.status !== "pending") return null;
+    // MCP 输入请求在工具调用进行中提出（运行仍是 running），到期即失效。
+    if (ev.data.source === "mcp_input") {
+      const expires = ev.data.expires_at ? Date.parse(ev.data.expires_at) : NaN;
+      return Number.isNaN(expires) || expires > now ? ev.data : null;
+    }
+    return waiting ? ev.data : null;
   }
   return null;
 }
@@ -127,6 +134,7 @@ export function useSessionDetailView({
     streaming,
     streamStatus,
     streamError,
+    streamingText,
   } = detail;
 
   const [activeSkill, setActiveSkill] = useState<Skill | null>(null);
@@ -357,6 +365,15 @@ export function useSessionDetailView({
     [updateSessionConfig],
   );
 
+  const handleLoadableSkillsChange = useCallback(
+    async (loadable: string[]) => {
+      await updateSessionConfig({
+        skill_bindings: skillBindingsFor(session?.skill_id, loadable),
+      });
+    },
+    [updateSessionConfig, session?.skill_id],
+  );
+
   const handleViewAllFiles = useCallback(() => {
     refreshFiles();
     setFileListOpen(true);
@@ -437,6 +454,7 @@ export function useSessionDetailView({
     admissionPending,
     admissionRevision,
     streaming,
+    streamingText,
     activeSkill,
     setActiveSkill,
     configEditable,
@@ -457,6 +475,7 @@ export function useSessionDetailView({
     handleThinkingChange,
     handleModelChange,
     handleSkillChange,
+    handleLoadableSkillsChange,
     handleViewAllFiles,
     handleFileClick,
     handleToolClick,

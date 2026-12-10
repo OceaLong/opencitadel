@@ -99,6 +99,15 @@ class DBEvaluationConfigurationRepository:
             raise DatasetNotFound("configuration_version_unavailable")
         return body
 
+    async def version_by_fingerprint(self, scope, kind, fingerprint):
+        """Oldest scoped version with this fingerprint (bundle import reuse), else None."""
+        return await self.db.scalar(
+            text(
+                f"SELECT body FROM {table(kind)} WHERE scope_key=:scope AND fingerprint=:fingerprint ORDER BY created_at,id LIMIT 1"
+            ),
+            params(scope, fingerprint=fingerprint),
+        )
+
     async def publish(self, scope, kind, version):
         if await self.db.scalar(
             text(

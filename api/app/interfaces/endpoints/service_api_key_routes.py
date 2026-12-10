@@ -38,14 +38,24 @@ async def create_service_key(
     service: ServiceApiKeyService = Depends(get_service_api_key_service),
     audit: AuditService = Depends(get_audit_service),
 ) -> Response[CreatedServiceApiKeyResponse]:
-    created = await service.create_key(user_id=ctx.principal.user_id, name=request.name)
+    created = await service.create_key(
+        principal=ctx.principal,
+        name=request.name,
+        scopes=request.scopes,
+        team_id=request.team_id,
+    )
     await record_workspace_audit(
         audit,
         ctx,
         action="service_api_key_created",
         resource_type="service_api_key",
         resource_id=created.key.id,
-        metadata={"name": request.name, "prefix": created.key.prefix},
+        metadata={
+            "name": request.name,
+            "prefix": created.key.prefix,
+            "scopes": list(created.key.scopes),
+            "team_id": created.key.team_id,
+        },
     )
     response = CreatedServiceApiKeyResponse(
         **ServiceApiKeyResponse.from_domain(created.key).model_dump(),

@@ -17,6 +17,7 @@ from app.application.services.skill_service import SkillService
 from app.domain.errors import NotFoundError
 from app.domain.models.audit_log import AuditLog
 from app.domain.models.scope import OwnerScopeType, Principal, WorkspaceContext
+from app.domain.models.skill import SkillBinding
 from app.interfaces.auth_dependencies import get_workspace_context, require_non_auditor
 from app.interfaces.client_ip import get_client_ip
 from app.interfaces.endpoints.session import (
@@ -56,6 +57,13 @@ from app.interfaces.streaming import finish_snapshot_before_cancellation
 router = APIRouter(prefix="/sessions", tags=["会话模块"])
 
 
+def _bindings(requested) -> list[SkillBinding] | None:
+    """Request skill bindings as domain bindings (``None`` leaves them unchanged)."""
+    if requested is None:
+        return None
+    return [SkillBinding(skill_id=item.skill_id, primary=item.primary) for item in requested]
+
+
 @router.post(
     path="",
     response_model=Response[CreateSessionResponse],
@@ -77,6 +85,7 @@ async def create_session(
         title=request.title or "新对话",
         model_id=request.model_id,
         skill_id=request.skill_id,
+        skill_bindings=_bindings(request.skill_bindings),
         thinking_enabled=bool(request.thinking_enabled)
         if request.thinking_enabled is not None
         else False,
@@ -297,6 +306,7 @@ async def chat(
             ),
             model_id=request.model_id,
             skill_id=request.skill_id,
+            skill_bindings=_bindings(request.skill_bindings),
             thinking_enabled=request.thinking_enabled,
             mode=request.mode,
         ):
@@ -467,6 +477,7 @@ async def patch_session(
         session_id,
         model_id=request.model_id,
         skill_id=request.skill_id,
+        skill_bindings=_bindings(request.skill_bindings),
         thinking_enabled=request.thinking_enabled,
         operator_domains=request.operator_domains,
         scope=ctx.scope,

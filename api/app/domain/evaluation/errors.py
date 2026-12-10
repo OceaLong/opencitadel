@@ -30,8 +30,10 @@ class ReplayMismatch(ValueError):
 
     code = "REPLAY_MISMATCH"
 
-    def __init__(self, reason="recording_mismatch"):
+    def __init__(self, reason="recording_mismatch", *, detail: dict | None = None):
+        # detail carries digests and a JSON Pointer only, never request bodies.
         self.reason = reason
+        self.detail = detail
         super().__init__(reason)
 
 

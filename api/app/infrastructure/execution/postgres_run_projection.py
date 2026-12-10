@@ -2,6 +2,7 @@
 
 import hmac
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.application.execution import activity_types
 from app.application.ports.queries import (
+    ApprovalCredentialScope,
     ApprovalInboxEntry,
     ResourceBuildView,
     RunHistoryEntry,
@@ -94,12 +96,81 @@ class PostgresRunProjection:
                 select(ExecutionRunProjectionORM.run_id)
                 .where(
                     ExecutionRunProjectionORM.terminal.is_(False),
-                    ExecutionRunProjectionORM.state["pending_approval_id"].astext
-                    == str(approval_id),
+                    # The pending set: the count column prunes Runs with no
+                    # undecided approval before the JSONB containment test.
+                    ExecutionRunProjectionORM.pending_approval_count > 0,
+                    ExecutionRunProjectionORM.state["pending_approvals"].contains(
+                        [{"approval_id": str(approval_id)}]
+                    ),
                     self._scope_filter(owner_scope),
                 )
                 .order_by(ExecutionRunProjectionORM.updated_at.desc())
                 .limit(1)
+            )
+
+    async def pending_approvals_for_batch(
+        self,
+        *,
+        batch_id: UUID,
+        owner_scope: OwnerScope,
+    ) -> tuple[ApprovalInboxEntry, ...]:
+        """Undecided approvals of one batch, in the batch's declaration order.
+
+        Backed by ``ix_execution_approval_projection_batch``. Batch rows share
+        one request event, so order comes from the Run's pending set.
+        """
+        async with self._session_factory() as session:
+            await configure_session_authorization(session, self._authorization)
+            rows = (
+                await session.scalars(
+                    select(ExecutionApprovalProjectionORM).where(
+                        ExecutionApprovalProjectionORM.batch_id == batch_id,
+                        ExecutionApprovalProjectionORM.status == "pending",
+                        self._approval_scope_filter(owner_scope),
+                    )
+                )
+            ).all()
+            pending = await self._pending_set(session, rows, owner_scope)
+        order = {approval_id: index for index, approval_id in enumerate(pending)}
+        ordered = sorted(
+            rows,
+            key=lambda row: (order.get(row.approval_id, len(order)), str(row.approval_id)),
+        )
+        digests = {key: value for key, value in pending.items() if value is not None}
+        return tuple(self._approval_entry(row, digests) for row in ordered)
+
+    async def pending_approval(
+        self,
+        *,
+        approval_id: UUID,
+        owner_scope: OwnerScope,
+    ) -> ApprovalInboxEntry | None:
+        """One undecided approval in the reviewer's scope, with its frozen policy fields."""
+        async with self._session_factory() as session:
+            await configure_session_authorization(session, self._authorization)
+            row = await session.scalar(
+                select(ExecutionApprovalProjectionORM).where(
+                    ExecutionApprovalProjectionORM.approval_id == approval_id,
+                    ExecutionApprovalProjectionORM.status == "pending",
+                    self._approval_scope_filter(owner_scope),
+                )
+            )
+        return self._approval_entry(row, {}) if row is not None else None
+
+    async def execution_policy_revision_id(
+        self,
+        *,
+        run_id: UUID,
+        owner_scope: OwnerScope,
+    ) -> UUID | None:
+        """The execution policy revision the Run froze at admission."""
+        async with self._session_factory() as session:
+            await configure_session_authorization(session, self._authorization)
+            return await session.scalar(
+                select(ExecutionRunProjectionORM.execution_policy_revision_id).where(
+                    ExecutionRunProjectionORM.run_id == run_id,
+                    self._scope_filter(owner_scope),
+                )
             )
 
     async def status_for_run(
@@ -154,11 +225,14 @@ class PostgresRunProjection:
                     ExecutionApprovalProjectionORM.decided_at.is_not(None),
                 )
             )
-        outcomes = {"approved": 0, "rejected": 0, "cancelled": 0}
+        outcomes = {"approved": 0, "rejected": 0, "declined": 0, "cancelled": 0}
         pending_count = 0
         for status, count in status_rows:
             if status == "pending":
                 pending_count = int(count)
+            elif status == "declined_with_feedback":
+                # The reviewer refused one call with feedback; the Run continues.
+                outcomes["declined"] = int(count)
             elif status in outcomes:
                 outcomes[status] = int(count)
         return {
@@ -176,11 +250,17 @@ class PostgresRunProjection:
         status: str | None,
         limit: int,
         offset: int,
+        group_by: str | None = None,
     ) -> tuple[ApprovalInboxEntry, ...]:
         """Return a reviewer's scope-filtered approval inbox, newest first.
 
         Backed by ``ix_execution_approval_projection_{owner,team}_status``.
+        ``group_by="root_run"`` (P3-07) orders by each root Run's newest
+        request first, so a root's own and its children's approvals are
+        contiguous. Delegated children's entries carry the delegation brief.
         """
+        from app.infrastructure.execution.postgres_delegations import delegation_briefs
+
         async with self._session_factory() as session:
             await configure_session_authorization(session, self._authorization)
             stmt = select(ExecutionApprovalProjectionORM).where(
@@ -191,33 +271,128 @@ class PostgresRunProjection:
             )
             if status is not None:
                 stmt = stmt.where(ExecutionApprovalProjectionORM.status == status)
+            order = [
+                ExecutionApprovalProjectionORM.requested_at.desc(),
+                ExecutionApprovalProjectionORM.approval_id.desc(),
+            ]
+            if group_by == "root_run":
+                root = func.coalesce(
+                    ExecutionApprovalProjectionORM.root_run_id,
+                    ExecutionApprovalProjectionORM.run_id,
+                )
+                order = [
+                    func.max(ExecutionApprovalProjectionORM.requested_at)
+                    .over(partition_by=root)
+                    .desc(),
+                    root.desc(),
+                    *order,
+                ]
             rows = (
                 await session.scalars(
-                    stmt.order_by(
-                        ExecutionApprovalProjectionORM.requested_at.desc(),
-                        ExecutionApprovalProjectionORM.approval_id.desc(),
-                    )
-                    .offset(max(offset, 0))
-                    .limit(max(1, min(limit, 200)))
+                    stmt.order_by(*order).offset(max(offset, 0)).limit(max(1, min(limit, 200)))
                 )
             ).all()
+            digests = await self._subject_digests(session, rows, owner_scope)
+            briefs = await delegation_briefs(
+                session, {row.delegation_id for row in rows if row.delegation_id is not None}
+            )
         return tuple(
-            ApprovalInboxEntry(
-                approval_id=row.approval_id,
-                run_id=row.run_id,
-                source_entity_type=row.source_entity_type,
-                source_entity_id=row.source_entity_id,
-                approval_kind=row.approval_kind,
-                subject_activity_id=row.subject_activity_id,
-                subject_label=row.subject_label,
-                risk_summary=row.risk_summary,
-                status=row.status,
-                decision=row.decision,
-                decided_by_user_id=row.decided_by_user_id,
-                requested_at=row.requested_at,
-                decided_at=row.decided_at,
+            replace(
+                self._approval_entry(row, digests),
+                brief=briefs.get(row.delegation_id) or None,
             )
             for row in rows
+        )
+
+    async def _subject_digests(
+        self,
+        session: AsyncSession,
+        rows,
+        owner_scope: OwnerScope,
+    ) -> dict[UUID, str]:
+        """approval_id -> subject digest, from the Runs' recorded approval subjects."""
+        run_ids = {row.run_id for row in rows}
+        if not run_ids:
+            return {}
+        subjects = (
+            await session.execute(
+                select(ExecutionRunProjectionORM.state["approval_subjects"]).where(
+                    ExecutionRunProjectionORM.run_id.in_(run_ids),
+                    self._scope_filter(owner_scope),
+                )
+            )
+        ).scalars()
+        return {
+            UUID(str(approval_id)): str(digest)
+            for recorded in subjects
+            for approval_id, _subject_activity_id, digest in recorded or ()
+        }
+
+    async def _pending_set(
+        self,
+        session: AsyncSession,
+        rows,
+        owner_scope: OwnerScope,
+    ) -> dict[UUID, str | None]:
+        """approval_id -> subject digest, in the Runs' ordered pending sets."""
+        run_ids = {row.run_id for row in rows}
+        if not run_ids:
+            return {}
+        pending_sets = (
+            await session.execute(
+                select(ExecutionRunProjectionORM.state["pending_approvals"]).where(
+                    ExecutionRunProjectionORM.run_id.in_(run_ids),
+                    self._scope_filter(owner_scope),
+                )
+            )
+        ).scalars()
+        return {
+            UUID(str(item["approval_id"])): item.get("subject_digest")
+            for pending in pending_sets
+            for item in pending or ()
+        }
+
+    @staticmethod
+    def _approval_entry(row, digests: dict[UUID, str]) -> ApprovalInboxEntry:
+        lineage = (
+            {
+                "root_run_id": str(row.root_run_id),
+                "parent_run_id": str(row.parent_run_id) if row.parent_run_id else None,
+                "delegation_id": str(row.delegation_id) if row.delegation_id else None,
+            }
+            if row.root_run_id is not None
+            else None
+        )
+        return ApprovalInboxEntry(
+            approval_id=row.approval_id,
+            run_id=row.run_id,
+            source_entity_type=row.source_entity_type,
+            source_entity_id=row.source_entity_id,
+            approval_kind=row.approval_kind,
+            subject_activity_id=row.subject_activity_id,
+            subject_label=row.subject_label,
+            risk_summary=row.risk_summary,
+            status=row.status,
+            decision=row.decision,
+            decided_by_user_id=row.decided_by_user_id,
+            requested_at=row.requested_at,
+            decided_at=row.decided_at,
+            batch_id=row.batch_id,
+            invocation_id=row.invocation_id,
+            subject_digest=digests.get(row.approval_id),
+            lineage=lineage,
+            team_id=row.team_id,
+            owner_user_id=row.owner_user_id,
+            tier=row.tier,
+            self_approval_permitted=row.self_approval_permitted,
+            quorum_required=row.quorum_required,
+            quorum_approvers=tuple(str(voter) for voter in row.quorum_approvers or ()),
+            matched_policy_ids=tuple(str(item) for item in row.matched_policy_ids or ()),
+            credential_scopes=_credential_scopes(row.credential_scopes),
+            preview_status=row.preview_status or "none",
+            preview_summary=row.preview_summary
+            if row.preview_status in {"ready", "changed"}
+            else None,
         )
 
     async def execution_metrics(
@@ -572,3 +747,20 @@ class PostgresRunProjection:
 
 
 __all__ = ["PostgresRunProjection"]
+
+
+def _credential_scopes(stored: object) -> tuple[ApprovalCredentialScope, ...]:
+    """Projected credential scopes, re-read as names only.
+
+    Anything but an ``{integration_name, scope}`` pair of strings is dropped,
+    and no other key is ever carried, so the inbox cannot surface a value.
+    """
+    if not isinstance(stored, list):
+        return ()
+    return tuple(
+        ApprovalCredentialScope(integration_name=item["integration_name"], scope=item["scope"])
+        for item in stored
+        if isinstance(item, dict)
+        and isinstance(item.get("integration_name"), str)
+        and isinstance(item.get("scope"), str)
+    )

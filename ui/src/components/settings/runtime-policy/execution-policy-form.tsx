@@ -7,9 +7,12 @@ import { FieldDescription, FieldGroup, FieldLegend, FieldSet } from "@/component
 import type { ExecutionPolicy } from "@/lib/api/runtime-policies";
 
 import {
+  collectPolicyIssues,
   PolicyField,
+  type PolicyFieldIssue,
   type PolicyGroupDefinition,
   readPolicyPath,
+  usePolicyIssueMessage,
   writePolicyPath,
 } from "./policy-field";
 
@@ -19,6 +22,26 @@ const GROUPS: readonly PolicyGroupDefinition[] = [
     fields: [
       { path: "agent.max_iterations", type: "number", min: 1, max: 1000 },
       { path: "agent.max_retries", type: "number", min: 0, max: 10 },
+      { path: "agent.parallel_tool_calls", type: "number", min: 1, max: 8 },
+      { path: "agent.max_tool_calls_per_round", type: "number", min: 1, max: 16 },
+      { path: "agent.retrieval_mode", type: "enum", options: ["always", "on_demand", "off"] },
+      { path: "agent.plan_required", type: "boolean" },
+      { path: "agent.plan_threshold_rounds", type: "number", min: 1, max: 1000 },
+      { path: "agent.tool_schema_budget_tokens", type: "number", min: 1024, max: 131072 },
+      { path: "agent.tool_search_threshold", type: "number", min: 1, max: 512 },
+      { path: "agent.code_tool_callbacks_max", type: "number", min: 1, max: 500 },
+      { path: "agent.run_token_cap", type: "number", min: 1000 },
+      { path: "agent.max_attempts", type: "number", min: 1, max: 10 },
+      { path: "agent.stream_reasoning_summary", type: "boolean" },
+      { path: "agent.delegation.max_depth", type: "number", min: 1, max: 2 },
+      { path: "agent.delegation.max_fanout", type: "number", min: 1, max: 16 },
+      {
+        path: "agent.delegation.default_budget_fraction",
+        type: "number",
+        min: 0.01,
+        max: 1,
+        step: 0.01,
+      },
     ],
   },
   {
@@ -65,6 +88,7 @@ const GROUPS: readonly PolicyGroupDefinition[] = [
     key: "memory",
     fields: [
       { path: "memory.recall_limit", type: "number", min: 1, max: 100 },
+      { path: "memory.recall_mode", type: "enum", options: ["always", "on_demand", "off"] },
       { path: "memory.vector_enabled", type: "boolean" },
     ],
   },
@@ -115,6 +139,58 @@ const GROUPS: readonly PolicyGroupDefinition[] = [
       { path: "knowledge_base.document.max_pages", type: "number", min: 1, max: 10000 },
     ],
   },
+  {
+    key: "governance",
+    fields: [
+      { path: "governance.tiers", type: "enum", options: ["baseline", "template"] },
+      { path: "governance.self_approval", type: "enum", options: ["policy", "deny"] },
+      { path: "governance.quorum", type: "number", min: 2, max: 5 },
+      {
+        path: "governance.on_expire",
+        type: "enum",
+        options: ["cancel_run", "decline_with_feedback", "extend_once"],
+      },
+      { path: "governance.require_preview", type: "boolean" },
+      {
+        path: "governance.escalation.at_fraction",
+        type: "number",
+        min: 0,
+        max: 1,
+        exclusive: true,
+        step: 0.05,
+      },
+      {
+        path: "governance.escalation.chain",
+        type: "multi-enum",
+        options: ["approver_group", "team_owner", "webhook"],
+      },
+      {
+        path: "governance.escalation.webhook_url",
+        type: "string",
+        pattern: "httpUrl",
+        maxLength: 2048,
+        nullable: true,
+      },
+    ],
+  },
+  {
+    key: "safety",
+    fields: [
+      {
+        path: "safety.injection_detector",
+        type: "enum",
+        options: ["off", "heuristic", "external"],
+      },
+      {
+        path: "safety.external_endpoint",
+        type: "string",
+        pattern: "httpUrl",
+        maxLength: 2048,
+        nullable: true,
+      },
+      { path: "safety.secret_scan", type: "boolean" },
+    ],
+  },
 ];
 
 function fieldIsVisible(policy: ExecutionPolicy, path: string): boolean {
@@ -130,6 +206,20 @@ function fieldIsVisible(policy: ExecutionPolicy, path: string): boolean {
   return true;
 }
 
+/** 执行策略的前端校验（字段约束 + 后端 model_validator 的跨字段规则）。 */
+export function executionPolicyIssues(policy: ExecutionPolicy): Record<string, PolicyFieldIssue> {
+  const issues = collectPolicyIssues(GROUPS, policy, (path) => fieldIsVisible(policy, path));
+  const safety = policy.safety;
+  if (
+    safety?.injection_detector === "external" &&
+    !safety.external_endpoint &&
+    !issues["safety.external_endpoint"]
+  ) {
+    issues["safety.external_endpoint"] = { kind: "externalEndpointRequired" };
+  }
+  return issues;
+}
+
 export function ExecutionPolicyForm({
   policy,
   disabled,
@@ -140,6 +230,8 @@ export function ExecutionPolicyForm({
   onChange: (policy: ExecutionPolicy) => void;
 }) {
   const t = useTranslations("runtimePolicy");
+  const issueMessage = usePolicyIssueMessage();
+  const issues = executionPolicyIssues(policy);
   const knowledge = policy.knowledge_base;
   const basicKnowledge =
     knowledge?.vector_enabled === false &&
@@ -172,6 +264,15 @@ export function ExecutionPolicyForm({
           <FieldDescription>
             {t(`groupDescriptions.execution.${group.key}` as Parameters<typeof t>[0])}
           </FieldDescription>
+          {group.key === "governance" ? (
+            <FieldDescription>
+              {policy.governance?.cedar_revision_digest
+                ? t("governanceCedarPublished", {
+                    digest: policy.governance.cedar_revision_digest,
+                  })
+                : t("governanceCedarBuiltin")}
+            </FieldDescription>
+          ) : null}
           {group.key === "knowledge_base" ? (
             <div className="bg-muted/40 space-y-2 rounded-md p-3 text-sm">
               <p className="font-medium">
@@ -200,6 +301,7 @@ export function ExecutionPolicyForm({
                 }
                 value={readPolicyPath(policy, definition.path)}
                 disabled={disabled}
+                error={issues[definition.path] ? issueMessage(issues[definition.path]) : undefined}
                 onChange={(value) => onChange(writePolicyPath(policy, definition.path, value))}
               />
             ))}

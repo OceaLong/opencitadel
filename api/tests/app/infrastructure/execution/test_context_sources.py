@@ -16,6 +16,7 @@ from app.infrastructure.execution.context_source_reader import ContextSourceRead
 from app.infrastructure.execution.postgres_context_sources import PostgresContextSources
 from app.infrastructure.execution.postgres_event_store import PostgresEventStore
 from app.infrastructure.security.db_authorization import configure_session_authorization
+from tests.app.application.execution.test_context_compiler import identity_handles
 from tests.app.execution_test_support import run_policy_snapshot_json
 from tests.app.infrastructure.execution.test_definition_lifecycle import (
     datasets,
@@ -288,6 +289,7 @@ async def test_original_pages_bind_cursor_and_recheck_authority_without_loading_
             policy=ContextPolicy(),
             candidates=(PROFILE,),
             sources=sources,
+            handles=identity_handles(sources),
         ).manifest
         assert manifest is not None
         service = ContextReadSource(

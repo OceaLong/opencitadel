@@ -28,6 +28,62 @@ export const inferenceProviders = [
   { value: "azure", label: "Azure OpenAI" },
 ] as const;
 
+/** Smallest provider thinking budget the API accepts. */
+export const MIN_THINKING_BUDGET = 1024;
+
+/** A budget that fits the output cap (budget < max), or null when none can. */
+export function defaultThinkingBudget(maxOutputTokens: number): number | null {
+  const budget = Math.min(2048, maxOutputTokens - 1);
+  return budget >= MIN_THINKING_BUDGET ? budget : null;
+}
+
+/** Budget mode needs a budget of at least 1024 that stays below the output cap. */
+export function thinkingBudgetInvalid(settings: {
+  thinking_mode?: string | null;
+  thinking_budget_tokens?: number | null;
+  max_output_tokens: number;
+}): boolean {
+  if (settings.thinking_mode !== "budget") return false;
+  const budget = settings.thinking_budget_tokens;
+  return (
+    budget === null ||
+    budget === undefined ||
+    !Number.isFinite(budget) ||
+    budget < MIN_THINKING_BUDGET ||
+    budget >= settings.max_output_tokens
+  );
+}
+
+/**
+ * The server's thinking-compatibility warning, shown only for Anthropic
+ * endpoints (the only adapter that sends the typed thinking mode).
+ */
+export function thinkingCompatNotice(
+  model: Pick<InferenceModel, "thinking_compatibility">,
+  provider: string | undefined,
+): NonNullable<InferenceModel["thinking_compatibility"]> | null {
+  if (provider !== "anthropic") return null;
+  return model.thinking_compatibility ?? null;
+}
+
+/**
+ * The warning is computed by the server from the saved model. While editing it
+ * is shown only as long as nothing it depends on has changed.
+ */
+export function thinkingSettingsUnchanged(
+  saved: Pick<InferenceModel, "model_name" | "settings">,
+  edited: Pick<InferenceModelInput, "model_name" | "settings">,
+): boolean {
+  if (saved.settings.kind !== "chat" || edited.settings.kind !== "chat") return false;
+  return (
+    saved.model_name === edited.model_name &&
+    (saved.settings.thinking_mode ?? null) === (edited.settings.thinking_mode ?? null) &&
+    (saved.settings.thinking_budget_tokens ?? null) ===
+      (edited.settings.thinking_budget_tokens ?? null) &&
+    saved.settings.max_output_tokens === edited.settings.max_output_tokens
+  );
+}
+
 export const defaultInferenceCapabilities: InferenceCapabilities = {
   vision: false,
   vision_with_tools: true,
@@ -39,6 +95,7 @@ export const defaultInferenceCapabilities: InferenceCapabilities = {
   max_video_frames: 8,
   image_encoding: "data_url",
   structured_output: "auto",
+  reasoning_passthrough: false,
 };
 
 export const emptyEndpointInput: InferenceEndpointInput = {

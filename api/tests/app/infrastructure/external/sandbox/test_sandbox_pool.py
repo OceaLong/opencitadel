@@ -158,3 +158,73 @@ async def test_pool_cancellation_does_not_interrupt_owned_sandbox_drain() -> Non
     assert pool._queue.empty()
     first.destroy.assert_awaited_once()
     second.destroy.assert_awaited_once()
+
+
+def test_fault_backoff_is_exponential_and_capped() -> None:
+    from app.infrastructure.external.sandbox.sandbox_pool import fault_backoff_seconds
+
+    assert [fault_backoff_seconds(n) for n in range(1, 10)] == [
+        1.0,
+        2.0,
+        4.0,
+        8.0,
+        16.0,
+        32.0,
+        60.0,
+        60.0,
+        60.0,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pool_backs_off_on_missing_runtime_class_and_logs_per_state_change(
+    monkeypatch, caplog
+) -> None:
+    import logging
+
+    from app.infrastructure.external.sandbox import sandbox_pool
+    from app.infrastructure.external.sandbox.admission import SandboxAdmissionError
+
+    current = await _settings(SandboxOperationsPolicy(pool_size=1))
+    sandbox = _Sandbox(current)
+    factory = _Factory(sandbox)
+    factory.current_settings = AsyncMock(return_value=current)
+    missing = SandboxAdmissionError("RUNTIME_CLASS_MISSING", "gvisor", diagnostic="no gvisor")
+    forbidden = SandboxAdmissionError("RUNTIME_CLASS_UNVERIFIABLE", "gvisor", diagnostic="403")
+    # 9 missing, 1 forbidden, then recovered.
+    outcomes = [missing] * 9 + [forbidden]
+    calls = 0
+
+    async def create_unpooled(_settings):
+        nonlocal calls
+        calls += 1
+        if outcomes:
+            raise outcomes.pop(0)
+        return sandbox
+
+    factory.create_unpooled = create_unpooled
+    pool = SandboxPool(factory=factory, activity_store=AsyncMock())
+    stopping = asyncio.Event()
+    waits: list[float] = []
+
+    async def record_wait(_stopping, seconds):
+        waits.append(seconds)
+        if len(waits) >= 11:
+            stopping.set()
+
+    monkeypatch.setattr(sandbox_pool, "_wait_or_stop", record_wait)
+    caplog.set_level(logging.INFO, logger=sandbox_pool.__name__)
+
+    await asyncio.wait_for(pool.run(stopping), timeout=2)
+
+    # Exponential backoff capped at 60s; the new fault code continues the streak.
+    assert waits[:10] == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0, 60.0]
+    # After recovery the pool is full and returns to its normal cadence.
+    assert waits[10] <= 5.0
+    assert calls == 11
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    assert "RUNTIME_CLASS_MISSING" in warnings[0]
+    assert "RUNTIME_CLASS_UNVERIFIABLE" in warnings[1]
+    recovered = [r.getMessage() for r in caplog.records if "recovered" in r.getMessage()]
+    assert recovered == ["Sandbox pool warm-up recovered from RUNTIME_CLASS_UNVERIFIABLE"]

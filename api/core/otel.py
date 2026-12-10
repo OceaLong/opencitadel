@@ -8,6 +8,8 @@ from core.config import DeploymentSettings
 
 logger = logging.getLogger(__name__)
 _initialized = False
+_tracer_provider = None
+_logger_provider = None
 
 
 def setup_observability(
@@ -15,7 +17,7 @@ def setup_observability(
     *,
     settings: DeploymentSettings,
 ) -> None:
-    global _initialized
+    global _initialized, _tracer_provider, _logger_provider
     if _initialized:
         return
     if not settings.otel_enabled:
@@ -46,9 +48,33 @@ def setup_observability(
     tracer_provider = TracerProvider(resource=resource)
     if settings.otel_exporter_endpoint:
         tracer_provider.add_span_processor(
-            BatchSpanProcessor(OTLPSpanExporter(endpoint=settings.otel_exporter_endpoint))
+            BatchSpanProcessor(
+                OTLPSpanExporter(endpoint=settings.otel_exporter_endpoint),
+                max_queue_size=8192,
+                # stored by SDK 1.42.1 but not enforced; kept for forward compatibility
+                export_timeout_millis=5000,
+            )
         )
     trace.set_tracer_provider(tracer_provider)
+    _tracer_provider = tracer_provider
+
+    if settings.otel_exporter_endpoint:
+        # Evaluation result events: queued by the batch processor, delivered off-thread.
+        try:
+            from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
+            from opentelemetry.sdk._logs import LoggerProvider
+            from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
+            log_provider = LoggerProvider(resource=resource)
+            log_provider.add_log_record_processor(
+                BatchLogRecordProcessor(
+                    OTLPLogExporter(endpoint=settings.otel_exporter_endpoint),
+                    max_queue_size=8192,
+                )
+            )
+            _logger_provider = log_provider
+        except ImportError:
+            logger.warning("OpenTelemetry log packages not installed; evaluation events disabled")
 
     reader = PeriodicExportingMetricReader(
         OTLPMetricExporter(endpoint=settings.otel_exporter_endpoint)
@@ -67,6 +93,16 @@ def setup_observability(
 
     _initialized = True
     logger.info("OpenTelemetry initialized: service=%s", settings.otel_service_name)
+
+
+def tracer_provider():
+    """Return the provider installed by ``setup_observability`` (None when disabled)."""
+    return _tracer_provider
+
+
+def logger_provider():
+    """Return the log provider installed by ``setup_observability`` (None when disabled)."""
+    return _logger_provider
 
 
 def get_tracer(name: str = "opencitadel"):
@@ -111,63 +147,3 @@ class _NoOpTracer:
     @contextmanager
     def start_as_current_span(self, name: str, **kwargs: object) -> Iterator[_NoOpSpan]:
         yield _NoOpSpan()
-
-
-_agent_step_counter = None
-_llm_token_counter = None
-_llm_cached_token_counter = None
-
-
-def record_agent_step(agent_name: str, step: str) -> None:
-    global _agent_step_counter
-    try:
-        from opentelemetry import metrics
-
-        if _agent_step_counter is None:
-            meter = metrics.get_meter("opencitadel.agent")
-            _agent_step_counter = meter.create_counter("agent_steps_total")
-        _agent_step_counter.add(1, {"agent": agent_name, "step": step})
-    except (OSError, RuntimeError, ValueError):
-        pass
-
-
-def record_llm_tokens(
-    model: str,
-    prompt_tokens: int = 0,
-    completion_tokens: int = 0,
-    cached_tokens: int = 0,
-) -> None:
-    global _llm_token_counter, _llm_cached_token_counter
-    try:
-        from opentelemetry import metrics
-
-        if _llm_token_counter is None:
-            meter = metrics.get_meter("opencitadel.llm")
-            _llm_token_counter = meter.create_counter("llm_tokens_total")
-        if _llm_cached_token_counter is None:
-            meter = metrics.get_meter("opencitadel.llm")
-            _llm_cached_token_counter = meter.create_counter("llm_cached_tokens_total")
-        if prompt_tokens:
-            _llm_token_counter.add(prompt_tokens, {"model": model, "type": "prompt"})
-        if completion_tokens:
-            _llm_token_counter.add(completion_tokens, {"model": model, "type": "completion"})
-        if cached_tokens:
-            _llm_cached_token_counter.add(cached_tokens, {"model": model})
-    except (OSError, RuntimeError, ValueError):
-        pass
-
-
-_agent_cancel_counter = None
-
-
-def record_agent_cancel(session_id: str = "") -> None:
-    global _agent_cancel_counter
-    try:
-        from opentelemetry import metrics
-
-        if _agent_cancel_counter is None:
-            meter = metrics.get_meter("opencitadel.agent")
-            _agent_cancel_counter = meter.create_counter("agent_cancellations_total")
-        _agent_cancel_counter.add(1, {"session_id": session_id or "unknown"})
-    except (OSError, RuntimeError, ValueError):
-        pass

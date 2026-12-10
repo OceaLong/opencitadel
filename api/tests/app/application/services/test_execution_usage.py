@@ -119,7 +119,7 @@ async def test_physical_guard_keeps_first_unknown_and_second_actual_revision():
             self.sent.append(payload.copy())
             return str(len(self.sent))
 
-        async def after_send(self, identity, usage, revision):
+        async def after_send(self, identity, usage, revision, **_evidence):
             self.facts.append((identity, usage, revision))
 
     guard = Guard()
@@ -135,9 +135,15 @@ async def test_physical_guard_keeps_first_unknown_and_second_actual_revision():
             await physical_send(failed, {"model": "alias"}, provider="openai")
         await physical_send(success, {"model": "alias"}, provider="openai")
     assert len(guard.sent) == 2
-    assert guard.facts == [
-        ("2", normalize_usage({"prompt_tokens": 10, "completion_tokens": 2}), "actual-revision")
-    ]
+    [(identity, usage, revision)] = guard.facts
+    latency = usage.pop("latency")
+    assert (identity, usage, revision) == (
+        "2",
+        normalize_usage({"prompt_tokens": 10, "completion_tokens": 2}),
+        "actual-revision",
+    )
+    assert latency["ttft_ms"] == latency["total_ms"]
+    assert latency["stream_ms"] == 0
 
 
 @pytest.mark.asyncio
@@ -177,7 +183,7 @@ async def test_anthropic_internal_cache_fallback_has_two_guarded_sends():
             self.requests.append(payload)
             return str(len(self.requests))
 
-        async def after_send(self, identity, usage, revision):
+        async def after_send(self, identity, usage, revision, **_evidence):
             self.facts.append((identity, usage, revision))
 
     guard = Guard()
@@ -211,7 +217,7 @@ async def test_stream_failure_retains_intent_unknown_without_synthesized_zero():
             self.count += 1
             return str(self.count)
 
-        async def after_send(self, *fact):
+        async def after_send(self, *fact, **_evidence):
             self.facts.append(fact)
 
     async def chunks():
@@ -317,7 +323,7 @@ async def test_openai_multimodal_retry_guard_covers_each_transport_and_denial(al
                 raise RuntimeError("dispatch denied")
             return str(len(self.requests))
 
-        async def after_send(self, *fact):
+        async def after_send(self, *fact, **_evidence):
             self.facts.append(fact)
 
     guard = Guard()

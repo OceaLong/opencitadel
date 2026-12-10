@@ -60,6 +60,7 @@ from app.application.services.inference_endpoint_service import InferenceEndpoin
 from app.application.services.inference_model_service import InferenceModelService
 from app.application.services.integration_server_service import MCPServerService
 from app.application.services.patrol_pack_service import PatrolPackService
+from app.composition.integration_secrets import build_integration_secret_service
 from app.composition.uow import DBUnitOfWorkDependencies, create_uow_factory
 from app.domain.models.authorization import AuthorizationContext
 from app.domain.models.inference import (
@@ -92,8 +93,8 @@ from app.infrastructure.adapters.inference_ports import InfrastructureInferenceP
 from app.infrastructure.adapters.query_ports import SqlAlchemyAuditSummaryQuery
 from app.infrastructure.adapters.reporting_ports import PrometheusGovernanceMetricsAdapter
 from app.infrastructure.adapters.security_ports import (
-    FernetSecretEnvelopeAdapter,
     FernetVersionedSecretCipherAdapter,
+    HeuristicCredentialClassifier,
 )
 from app.infrastructure.security.api_key_cipher import ApiKeyCipher
 from app.infrastructure.storage.postgres import Postgres
@@ -534,9 +535,10 @@ async def run_seed_command(
             )
             mcp_server_service = MCPServerService(
                 uow_factory,
-                FernetSecretEnvelopeAdapter(cipher),
+                HeuristicCredentialClassifier(),
                 outbound_policy,
                 audit_service,
+                secret_service=build_integration_secret_service(uow_factory, settings),
             )
             patrol_pack_service = PatrolPackService(uow_factory, audit_service)
             inference_model_service = InferenceModelService(

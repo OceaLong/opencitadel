@@ -81,3 +81,61 @@ def test_static_metadata_obeys_production_pack_modes():
 
     with pytest.raises(ValueError, match="tool_policy_denied"):
         builtin_contracts(("read_file",), mode="ask", allowed_tools=None)
+
+
+class _Cassettes:
+    def __init__(self, value):
+        self.value = value
+
+    async def cassette(self, scope, cassette_id):
+        return self.value
+
+
+async def _replay_full_check(monkeypatch, *, cassette_id, cassette):
+    from types import SimpleNamespace
+
+    from app.application.evaluation import recording_authority as module
+    from app.domain.evaluation.configuration import SuiteSettings
+
+    recording = uuid4()
+    manifest = SimpleNamespace(id=recording, cassette_id=cassette_id)
+
+    async def validated(uow, scope, principal, ref):
+        return manifest
+
+    monkeypatch.setattr(module, "validate_recording", validated)
+    suite = SimpleNamespace(
+        mode="replay_full",
+        recording_versions=(recording,),
+        settings=SuiteSettings(token_budget=1),
+    )
+    uow = SimpleNamespace(evaluation_recording=_Cassettes(cassette))
+    return await module.RecordingPreflightAuthority().check_in_uow(
+        None, suite, (), for_start=True, uow=uow, principal=None
+    )
+
+
+async def test_preflight_blocks_replay_full_without_cassette(monkeypatch):
+    evidence = await _replay_full_check(monkeypatch, cassette_id=None, cassette=None)
+    assert evidence.errors == ("cassette_missing",)
+    assert not evidence.ready
+
+
+async def test_preflight_blocks_replay_full_with_incomplete_cassette(monkeypatch):
+    from types import SimpleNamespace
+
+    evidence = await _replay_full_check(
+        monkeypatch, cassette_id=uuid4(), cassette=SimpleNamespace(complete=False)
+    )
+    assert evidence.errors == ("cassette_incomplete",)
+    assert not evidence.ready
+
+
+async def test_preflight_allows_replay_full_with_complete_cassette(monkeypatch):
+    from types import SimpleNamespace
+
+    evidence = await _replay_full_check(
+        monkeypatch, cassette_id=uuid4(), cassette=SimpleNamespace(complete=True)
+    )
+    assert evidence.errors == ()
+    assert evidence.ready

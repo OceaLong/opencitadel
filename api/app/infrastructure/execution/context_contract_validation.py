@@ -15,7 +15,9 @@ class ContextContractValidator:
             raise ValueError("CONTEXT_TOOL_CONTRACT_CHANGED")
         try:
             for contract in manifest.tool_contracts:
-                if contract.contract_schema_version != 2:
+                # v2, or v3 (phase 4: explicit preview capability); v1 and
+                # anything unknown never carry execution semantics.
+                if contract.contract_schema_version not in (2, 3):
                     raise ValueError("CONTEXT_TOOL_CONTRACT_INCOMPLETE")
                 for identity, expected in sorted(contract.connector_bindings.items()):
                     actual = await work.evaluation_recording.connector_binding(

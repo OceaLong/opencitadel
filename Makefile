@@ -1,9 +1,9 @@
-.PHONY: configure quickstart build lint quality-check test test-api test-api-strict test-capacity test-ui test-sandbox test-patrol test-patrol-fixtures test-actuator acceptance-e2e
+.PHONY: configure quickstart build lint quality-check test test-api test-api-strict test-capacity test-ui test-sandbox test-mcp-runner test-patrol test-patrol-fixtures test-actuator acceptance-e2e eval-gate
 
 # Single source of truth for first-party Python lint scope (paths relative to
 # api/, where the ruff-carrying venv lives). CI calls `make lint` — extend the
 # scope here, not in .github/workflows/ci.yml.
-PY_LINT_PATHS := . ../ops-actuator ../ops-collector ../sandbox ../scripts ../demo
+PY_LINT_PATHS := . ../ops-actuator ../ops-collector ../sandbox ../mcp-runner ../scripts ../demo
 
 configure:
 	@bash scripts/configure-local.sh
@@ -12,7 +12,7 @@ quickstart:
 	@bash scripts/quickstart.sh
 
 build:
-	docker compose build opencitadel-sandbox opencitadel-api opencitadel-execution-kernel opencitadel-ui
+	docker compose build opencitadel-sandbox opencitadel-mcp-runner opencitadel-api opencitadel-execution-kernel opencitadel-ui
 
 lint:
 	cd api && uv run ruff check --config ../ruff.toml $(PY_LINT_PATHS)
@@ -52,6 +52,9 @@ test-ui:
 test-sandbox:
 	cd sandbox && uv run pytest -q
 
+test-mcp-runner:
+	cd mcp-runner && uv run pytest -q
+
 test-patrol:
 	cd ops-collector && uv run pytest -q
 	cd api && uv run pytest -q tests/app/domain/models/test_patrol_pack.py tests/app/domain/services/test_patrol_assertion_engine.py tests/app/application/services/test_patrol_pack_service.py tests/app/application/services/test_patrol_run_service.py
@@ -72,6 +75,15 @@ test-actuator:
 acceptance-e2e:
 	./scripts/run-acceptance-e2e.sh
 
+# Blocking evaluation gate: replay_full of a versioned bundle, zero provider calls.
+# Paths are relative to the repository root. Exit 0 pass, 1 thresholds not met,
+# 2 replay mismatch / infrastructure / invalid input. Refuses unless ENV=test.
+EVAL_GATE_BUNDLE ?= api/evaluation_gate/bundle
+EVAL_GATE_THRESHOLDS ?= api/evaluation_gate/eval-gate.yaml
+
+eval-gate:
+	cd api && uv run python -m app.eval_gate --bundle $(abspath $(EVAL_GATE_BUNDLE)) --thresholds $(abspath $(EVAL_GATE_THRESHOLDS)) --junit ../tmp/eval-gate/junit.xml --summary ../tmp/eval-gate/summary.md
+
 # Full first-party test surface. quality-check carries the lint/i18n/contract
 # gates; sandbox / ops-collector / ops-actuator suites run via their targets.
-test: quality-check test-api test-ui test-sandbox test-patrol test-actuator
+test: quality-check test-api test-ui test-sandbox test-mcp-runner test-patrol test-actuator

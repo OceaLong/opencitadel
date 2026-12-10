@@ -484,7 +484,7 @@ def test_approval_is_an_explicit_run_command_not_a_chat_message(
 
     assert waiting.status == "waiting"
     assert waiting.wait_reason == "approval"
-    assert waiting.pending_approval_id == approval_id
+    assert [item.approval_id for item in waiting.pending_approvals] == [approval_id]
     decided = decide_and_replay(
         aggregate,
         events,
@@ -501,7 +501,7 @@ def test_approval_is_an_explicit_run_command_not_a_chat_message(
     )
 
     assert decided.status == expected_status
-    assert decided.pending_approval_id is None
+    assert decided.pending_approvals == ()
     assert next((dec, fb) for aid, dec, fb in decided.approval_decisions if aid == approval_id) == (
         decision,
         "reviewed",
@@ -844,16 +844,44 @@ def test_full_replay_equals_every_snapshot_tail_split() -> None:
         ),
     )
     decide_and_replay(aggregate, events, command("StartRun", 1))
+    # WaitRun(approval) requires a pending approval; an in-flight Activity keeps
+    # the Run RUNNING after the request so the explicit wait stays reachable.
+    activity_id = UUID("20000000-0000-0000-0000-0000000000a1")
     decide_and_replay(
         aggregate,
         events,
-        command("WaitRun", 2, {"reason": "approval"}),
+        command(
+            "RequestActivity",
+            2,
+            {
+                "activity_id": str(activity_id),
+                "activity_type": "model.call",
+                "timeout_at": (NOW + timedelta(minutes=5)).isoformat(),
+                "input_ref": "object://request",
+                "input_digest": "a" * 64,
+            },
+        ),
     )
-    decide_and_replay(aggregate, events, command("ResumeRun", 3))
+    decide_and_replay(aggregate, events, command("RequestApproval", 3, REQUEST_APPROVAL_PAYLOAD))
     decide_and_replay(
         aggregate,
         events,
-        command("CompleteRun", 4, {"result_ref": None}),
+        command("WaitRun", 4, {"reason": "approval"}),
+    )
+    decide_and_replay(aggregate, events, command("ResumeRun", 5))
+    decide_and_replay(
+        aggregate,
+        events,
+        command(
+            "CompleteActivity",
+            6,
+            {"activity_id": str(activity_id), "generation": 0, "result_ref": None},
+        ),
+    )
+    decide_and_replay(
+        aggregate,
+        events,
+        command("CompleteRun", 7, {"result_ref": None}),
     )
     full = replay(aggregate, events, stream_id=str(RUN_ID))
 
@@ -918,12 +946,20 @@ def test_request_approval_schedules_a_self_cancelling_timeout() -> None:
     )
 
     assert [event.event_type for event in decision.events] == ["ApprovalRequested"]
-    assert len(decision.scheduled_commands) == 1
-    timeout = decision.scheduled_commands[0]
+    # Phase 4: the expiry timer, then one escalation timer (governance chain).
+    timeout, *escalations = decision.scheduled_commands
+    assert [item.command.command_type for item in escalations] == ["EscalateApproval"]
     assert timeout.command.command_type == "ExpireApproval"
-    assert timeout.command.payload == {"approval_id": str(APPROVAL_ID)}
+    assert timeout.command.payload == {
+        "approval_id": str(APPROVAL_ID),
+        "batch_id": None,
+        "ttl_minutes": 1440,
+        "extended": False,
+    }
     assert timeout.due_at == NOW + timedelta(minutes=1440)
-    assert "ApprovalDecided" in timeout.cancellation_event_types
+    # Only termination cancels it: per-stream event-type matching would let
+    # another approval's decision cancel this timeout.
+    assert "ApprovalDecided" not in timeout.cancellation_event_types
     assert "RunCancelled" in timeout.cancellation_event_types
     assert timeout.cancellation_activity_id is None
 
@@ -938,7 +974,7 @@ def test_expired_approval_advances_a_permanently_waiting_run() -> None:
         command("RequestApproval", 2, REQUEST_APPROVAL_PAYLOAD),
     )
     assert waiting.status == "waiting"
-    assert waiting.pending_approval_id == APPROVAL_ID
+    assert [item.approval_id for item in waiting.pending_approvals] == [APPROVAL_ID]
 
     expired = decide_and_replay(
         aggregate,
@@ -951,7 +987,7 @@ def test_expired_approval_advances_a_permanently_waiting_run() -> None:
         "RunCancelled",
     ]
     assert expired.status == "cancelled"
-    assert expired.pending_approval_id is None
+    assert expired.pending_approvals == ()
     assert (
         next(dec for aid, dec, _ in expired.approval_decisions if aid == APPROVAL_ID) == "expired"
     )

@@ -21,6 +21,7 @@ from app.application.execution.activities.tool_call import ToolCallActivityHandl
 from app.application.execution.activities.tool_intent_refresh import (
     ToolIntentRefreshActivityHandler,
 )
+from app.application.execution.activities.tool_preview import ToolPreviewActivityHandler
 
 __all__ = [
     "ChildRunActivityHandler",
@@ -32,4 +33,5 @@ __all__ = [
     "RetrievalActivityHandler",
     "ToolCallActivityHandler",
     "ToolIntentRefreshActivityHandler",
+    "ToolPreviewActivityHandler",
 ]

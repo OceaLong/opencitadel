@@ -229,6 +229,55 @@
               "type": "object"
             }
           }
+        },
+        "grafanaDashboards": {
+          "type": "object",
+          "required": [
+            "enabled"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "labels": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    "observability": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "otel": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "serviceName": {
+              "type": "string",
+              "minLength": 1
+            },
+            "exporterEndpoint": {
+              "type": "string"
+            },
+            "captureContent": {
+              "type": "string",
+              "enum": [
+                "none",
+                "redacted_preview"
+              ]
+            },
+            "reexportOnRebuild": {
+              "type": "boolean"
+            },
+            "traceUrlTemplate": {
+              "type": "string"
+            }
+          }
         }
       }
     },
@@ -402,6 +451,27 @@
             }
           ],
           "$ref": "#/$defs/noPlaceholder"
+        },
+        "secretsKek": {
+          "type": "string",
+          "description": "Integration-secret KEK: URL-safe base64 of at least 32 random bytes (empty: generated once, never regenerated).",
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "pattern": "^[A-Za-z0-9_-]{43,}={0,2}$"
+            }
+          ],
+          "$ref": "#/$defs/noPlaceholder"
+        },
+        "secretsKekId": {
+          "type": "string",
+          "pattern": "^([a-z0-9][a-z0-9_-]{0,31})?$"
+        },
+        "secretsPreviousKeks": {
+          "type": "string",
+          "description": "JSON object {\"<kek id>\": \"<previous KEK>\"} kept readable until rotation completes."
         }
       }
     },
@@ -437,6 +507,104 @@
         },
         "opsActuator": {
           "type": "string"
+        }
+      }
+    },
+    "evidenceSigning": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keyId": {
+          "type": "string",
+          "pattern": "^([a-z0-9][a-z0-9_.-]{0,63})?$"
+        },
+        "privateKeyB64": {
+          "type": "string",
+          "pattern": "^([A-Za-z0-9+/]{43}=)?$"
+        },
+        "existingSecret": {
+          "type": "string"
+        },
+        "existingSecretKey": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runtimeClassName": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+        },
+        "runtimeClassUserNamespaces": {
+          "type": "boolean"
+        },
+        "chromiumSandbox": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "enabled",
+            "disabled"
+          ]
+        }
+      }
+    },
+    "mcpRunner": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "image": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "runtimeClassName": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+        },
+        "memoryLimit": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*[kKmMgG]$"
+        },
+        "cpuLimit": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 16
+        },
+        "pidsLimit": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 32768
+        },
+        "idleSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 86400
+        },
+        "stdioInProcess": {
+          "type": "boolean"
+        },
+        "maxSessions": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "maxLifetimeSeconds": {
+          "type": "integer",
+          "minimum": 600,
+          "maximum": 604800
+        },
+        "maxRunners": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
         }
       }
     }

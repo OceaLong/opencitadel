@@ -101,7 +101,7 @@ export function useExecutionApprovalDecision({
   }, [key, context, workspaceId]);
   const decide = async (
     approvalId: string,
-    decision: "approved" | "rejected",
+    decision: "approved" | "rejected" | "declined_with_feedback",
     feedback = "",
     expectedSubjectActivityId?: string | null,
   ) => {

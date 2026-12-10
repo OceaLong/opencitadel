@@ -4,7 +4,7 @@ from app.domain.models.resource_pin import ResourceIdentity
 
 
 def validate_rule_definition(rule: dict) -> None:
-    """E01 publication grammar; E07 evaluates these seven registered kinds.
+    """E01 publication grammar; E07 evaluates these registered kinds.
 
     Local nonrecursive JSON Pointer references only. No URI retrieval or script
     interpreter is involved in publication. An injected validator can tighten
@@ -23,6 +23,14 @@ def validate_rule_definition(rule: dict) -> None:
         "required_fields": {"fields"},
         "citations": {"sources"},
         "artifact": {"artifact_kind", "schema"},
+        "trajectory_contains": {"tool", "args_match"},
+        "trajectory_order": {"tools"},
+        "trajectory_max_calls": {"tool", "n"},
+        "trajectory_no_effect_without_approval": set(),
+        "trajectory_policy_consistent": set(),
+        "trajectory_delegation_depth": {"n"},
+        "trajectory_compactions_max": {"n"},
+        "trajectory_tokens_max": {"n"},
     }
     kind = rule.get("kind")
     if (
@@ -83,6 +91,8 @@ def validate_rule_definition(rule: dict) -> None:
         or rule.get("artifact_kind") not in {"doc", "web"}
     ):
         raise ValueError("invalid_artifact_kind")
+    elif kind.startswith("trajectory_"):
+        _validate_trajectory_rule(kind, rule)
     if kind == "json_schema" or "schema" in rule:
         schema = rule.get("schema")
         if not isinstance(schema, (dict, bool)):
@@ -125,3 +135,48 @@ def validate_rule_definition(rule: dict) -> None:
             Draft202012Validator.check_schema(schema)
         except (SchemaError, RecursionError, TypeError, ValueError) as error:
             raise ValueError("invalid_json_schema") from error
+
+
+_SHA256 = r"[0-9a-f]{64}"
+
+
+def _validate_trajectory_rule(kind: str, rule: dict) -> None:
+    """Fail closed: wrong types, empty names and negative/bool counts never validate."""
+    import re
+
+    def name(value):
+        if not isinstance(value, str) or not value.strip() or len(value) > 256:
+            raise ValueError("invalid_trajectory_tool")
+
+    if kind == "trajectory_contains":
+        name(rule.get("tool"))
+        match = rule.get("args_match")
+        if "args_match" in rule:
+            if not isinstance(match, dict) or not match or len(match) > 64:
+                raise ValueError("invalid_args_match")
+            for arg, value in match.items():
+                if (
+                    not isinstance(arg, str)
+                    or not arg
+                    or not isinstance(value, str)
+                    or not re.fullmatch(_SHA256, value)
+                ):
+                    raise ValueError("invalid_args_match")
+    elif kind == "trajectory_order":
+        tools = rule.get("tools")
+        if not isinstance(tools, (list, tuple)) or not 1 <= len(tools) <= 64:
+            raise ValueError("invalid_trajectory_tools")
+        for tool in tools:
+            name(tool)
+    elif kind == "trajectory_max_calls":
+        if "tool" in rule:
+            name(rule["tool"])
+    if kind in {
+        "trajectory_max_calls",
+        "trajectory_delegation_depth",
+        "trajectory_compactions_max",
+        "trajectory_tokens_max",
+    }:
+        n = rule.get("n")
+        if type(n) is not int or n < 0:
+            raise ValueError("invalid_trajectory_limit")

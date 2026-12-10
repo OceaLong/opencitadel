@@ -108,7 +108,7 @@ class SuiteDefinition(ImmutableModel):
     dataset_version: UUID
     config_versions: tuple[UUID, ...] = Field(min_length=1, max_length=5)
     rubric_version: UUID
-    mode: Literal["recorded", "isolated"]
+    mode: Literal["recorded", "isolated", "replay_full"]
     recording_versions: tuple[UUID, ...] = ()
     environment_version: UUID | None = None
     settings: SuiteSettings
@@ -121,6 +121,11 @@ class SuiteDefinition(ImmutableModel):
             raise ValueError("environment_required")
         if self.mode == "recorded" and self.environment_version is not None:
             raise ValueError("recorded_environment_forbidden")
+        if self.mode == "replay_full":
+            if not self.recording_versions:
+                raise ValueError("replay_full_recording_required")
+            if self.environment_version is not None:
+                raise ValueError("replay_full_environment_forbidden")
         return self
 
 

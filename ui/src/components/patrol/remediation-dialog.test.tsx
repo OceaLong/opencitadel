@@ -4,7 +4,12 @@ import { act } from "react";
 import { NextIntlClientProvider } from "next-intl";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
-import type { PatrolFinding, PatrolPack, PatrolRunDetail } from "@/lib/api/types";
+import type {
+  PatrolFinding,
+  PatrolPack,
+  PatrolRemediation,
+  PatrolRunDetail,
+} from "@/lib/api/types";
 
 import { mockNavigation, mockSonner } from "@/test-utils/mocks";
 import { renderComponent } from "@/test-utils/render";
@@ -183,6 +188,35 @@ function submitButton() {
   ) as HTMLButtonElement | undefined;
 }
 
+function buttonWithText(text: string) {
+  return Array.from(document.querySelectorAll("button")).find((button) =>
+    button.textContent?.includes(text),
+  ) as HTMLButtonElement | undefined;
+}
+
+async function proposeWith(plan: PatrolRemediation["plan_preview"]) {
+  mocks.getPack.mockResolvedValue(packFixture());
+  mocks.proposeRemediation.mockResolvedValue({
+    id: "rem-1",
+    session_id: "session-1",
+    plan_preview: plan,
+  });
+  const result = await renderDialog(
+    findingFixture({ allowed_actions: ["scale_workload"] }),
+    runFixture(),
+  );
+  await selectAction(en.patrol.remediation.action.scale_workload);
+  await act(async () => {
+    impactCheckbox()?.click();
+  });
+  await act(async () => {
+    submitButton()?.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  return result;
+}
+
 function impactCheckbox() {
   return document.querySelector("#remediation-impact-confirm") as HTMLButtonElement | null;
 }
@@ -353,6 +387,11 @@ describe("RemediationDialog — canSubmit", () => {
       params: {},
       workload: undefined,
     });
+    // The bound plan is shown first; the session opens on request.
+    expect(mocks.push).not.toHaveBeenCalled();
+    await act(async () => {
+      buttonWithText(en.patrol.remediation.plan.openSession)?.click();
+    });
     expect(mocks.push).toHaveBeenCalledWith("/sessions/session-1");
     await unmount();
   });
@@ -385,6 +424,55 @@ describe("RemediationDialog — canSubmit", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    await unmount();
+  });
+});
+
+describe("RemediationDialog — Actuator plan card", () => {
+  it("renders plan patch and impact summary on remediation card", async () => {
+    const digest = "0123456789abcdef".repeat(4);
+    const { unmount } = await proposeWith({
+      status: "ready",
+      plan_digest: digest,
+      capability_hash: "capability-v1",
+      target: { kind: "deployment", workload: "api", namespace: "opencitadel", uid: "uid-api-1" },
+      planned_patch: { spec: { replicas: 5 } },
+      impact_summary: "Scale deployment/api in opencitadel: replicas 3 -> 5.",
+    });
+
+    const card = document.querySelector('[data-testid="remediation-plan"]');
+    expect(card?.textContent).toContain("Scale deployment/api in opencitadel: replicas 3 -> 5.");
+    expect(card?.textContent).toContain('"replicas": 5');
+    expect(card?.textContent).toContain("deployment/api");
+    expect(card?.textContent).toContain("uid-api-1");
+    expect(card?.textContent).toContain(digest.slice(0, 12));
+    expect(card?.textContent).not.toContain(digest.slice(0, 13));
+    expect(document.querySelector('[data-testid="preview-unavailable"]')).toBeNull();
+    await unmount();
+  });
+
+  it("renders preview_unavailable badge when plan missing", async () => {
+    const { unmount } = await proposeWith({
+      status: "preview_unavailable",
+      reason: "plan_unavailable",
+    });
+
+    const badge = document.querySelector('[data-testid="preview-unavailable"]');
+    expect(badge?.textContent).toBe(en.patrol.remediation.plan.unavailable);
+    // A localized generic message first; the raw code only as secondary detail.
+    expect(document.body.textContent).toContain(en.patrol.remediation.plan.unavailableHint);
+    expect(en.patrol.remediation.plan.unavailableHint).not.toContain("plan_unavailable");
+    expect(document.querySelector('[data-testid="preview-reason"]')?.textContent).toContain(
+      "plan_unavailable",
+    );
+    await unmount();
+  });
+
+  it("treats a response without a plan as preview_unavailable", async () => {
+    const { unmount } = await proposeWith(undefined);
+
+    expect(document.querySelector('[data-testid="preview-unavailable"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="preview-reason"]')).toBeNull();
     await unmount();
   });
 });

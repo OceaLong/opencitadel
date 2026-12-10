@@ -28,8 +28,9 @@ from app.infrastructure.security.db_authorization import configure_session_autho
 
 
 class DBExecutionExportRepository:
-    def __init__(self, session_factory, *, signing_secret):
+    def __init__(self, session_factory, *, signing_secret, accept_timeout_seconds=30):
         self.session_factory, self.secret = session_factory, signing_secret
+        self.accept_timeout_seconds = int(accept_timeout_seconds)
         self.transactions = DBExecutionAnalysisRepository(
             session_factory, signing_secret=signing_secret
         )
@@ -41,7 +42,9 @@ class DBExecutionExportRepository:
 
     async def _operation(self, db, scope, principal, operation, **payload):
         if operation == "accept":
-            await db.execute(text("SET LOCAL statement_timeout = '30s'"))
+            await db.execute(
+                text(f"SET LOCAL statement_timeout = '{self.accept_timeout_seconds}s'")
+            )
         signed = await self._signed(db, scope, principal, operation, **payload)
         if operation == "accept":
             request = payload["request"]

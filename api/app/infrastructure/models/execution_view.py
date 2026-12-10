@@ -410,6 +410,15 @@ execution_usage_facts = sa.Table(
     sa.Column("coverage", JSONB(), nullable=False),
     sa.Column("occurred_at", sa.DateTime(timezone=True), nullable=True),
     sa.Column("revision", sa.BigInteger(), nullable=False),
+    # Phase 5 usage facts: NULL is "not reported/observed", never zero.
+    sa.Column("cache_read_tokens", sa.BigInteger(), nullable=True),
+    sa.Column("cache_write_tokens", sa.BigInteger(), nullable=True),
+    sa.Column("queue_wait_ms", sa.BigInteger(), nullable=True),
+    sa.Column("ttft_ms", sa.BigInteger(), nullable=True),
+    sa.Column("stream_ms", sa.BigInteger(), nullable=True),
+    sa.Column("total_ms", sa.BigInteger(), nullable=True),
+    # Set only by cassette replay; replayed calls never carry provider usage.
+    sa.Column("replayed", sa.Boolean(), server_default=sa.false(), nullable=False),
     sa.Column("owner_user_id", sa.String(255), nullable=True),
     sa.Column("team_id", sa.String(255), nullable=True),
     sa.Column(
@@ -451,6 +460,11 @@ execution_usage_facts = sa.Table(
     sa.CheckConstraint("output_tokens >= 0", name="ck_execution_usage_facts_output_tokens"),
     sa.CheckConstraint("cost_usd >= 0", name="ck_execution_usage_facts_cost_usd"),
     sa.CheckConstraint("revision >= 0", name="ck_execution_usage_facts_revision"),
+    sa.CheckConstraint(
+        "cache_read_tokens >= 0 AND cache_write_tokens >= 0 AND queue_wait_ms >= 0"
+        " AND ttft_ms >= 0 AND stream_ms >= 0 AND total_ms >= 0",
+        name="ck_execution_usage_facts_latency_cache",
+    ),
     sa.UniqueConstraint("scope_key", "call_identity", name="uq_execution_usage_facts_call"),
     sa.Index("ix_execution_usage_facts_run", "run_id", "purpose", "occurred_at"),
 )

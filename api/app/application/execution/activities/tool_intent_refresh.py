@@ -39,6 +39,8 @@ class ToolIntentRefreshActivityHandler:
             # Renewal always gets one new exact approval, never another choice gate.
             call.pop("approval_feedback_param", None)
             call["pure_clarification"] = False
+            # A renewal always needs a new exact approval unless policy denies it.
+            call["renewed"] = True
             if call["subject"]["invocation_id"] == str(previous.invocation_id):
                 raise ValueError("renewal must create a distinct invocation")
             result = {"kind": "tool_intent_refresh", "tool_call": call}

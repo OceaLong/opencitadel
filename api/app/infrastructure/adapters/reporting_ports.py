@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+from collections.abc import Mapping
 from html import escape
 
 from app.application.ports.observability import GovernanceMetricsPort
@@ -15,12 +16,15 @@ from app.infrastructure.external.report.pdf_renderer import (
 )
 from app.infrastructure.observability.governance_metrics import (
     record_chain_verification,
+    record_governance_counter,
     record_remediation_transition,
 )
 from app.infrastructure.observability.patrol_metrics import observe_finalized
 
 
 class HmacEvidenceSigner(EvidenceSignerPort):
+    algorithm = "hmac-sha256"
+
     def __init__(self, *, key_id: str, secret: str) -> None:
         self._key_id = key_id
         self._secret = secret.encode("utf-8")
@@ -53,6 +57,14 @@ class MarkdownPdfRenderer(ReportRendererPort):
 
 
 class PrometheusGovernanceMetricsAdapter(GovernanceMetricsPort):
+    """Governance metrics on the Prometheus registry; also the application's
+    ``GovernanceCounterSink`` (installed by the composition root), so
+    ``GovernanceCounter`` handles in application modules land here with
+    bounded label values."""
+
+    def increment(self, name: str, amount: int, labels: Mapping[str, str]) -> None:
+        record_governance_counter(name, amount, labels)
+
     def record_chain_verification(self, result: str) -> None:
         record_chain_verification(result)
 

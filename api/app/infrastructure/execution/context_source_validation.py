@@ -19,11 +19,24 @@ from app.domain.execution.context_models import (
 from app.domain.models.authorization import AuthorizationContext
 from app.infrastructure.execution.context_activity_sources import ContextActivitySources
 from app.infrastructure.execution.context_authority import ContextRunAuthority
+from app.infrastructure.execution.context_delegated_source import PREFIX as DELEGATED_PREFIX
+from app.infrastructure.execution.context_delegated_source import (
+    parent_ref,
+    validate_delegated_ref,
+)
+from app.infrastructure.execution.context_effect_notes import PREFIX as NOTE_PREFIX
+from app.infrastructure.execution.context_effect_notes import resolve_notes
 from app.infrastructure.execution.context_formal_request import context_activity_request
+from app.infrastructure.execution.context_plan_source import PREFIX as PLAN_PREFIX
+from app.infrastructure.execution.context_plan_source import head_plan_source
+from app.infrastructure.execution.context_reasoning_sources import REASONING_PREFIX, reasoning_ref
 from app.infrastructure.execution.context_resource_authority import (
     validate_input_resources,
     validate_resource_evidence,
 )
+from app.infrastructure.execution.context_round_results import PLACEHOLDER_PREFIX, placeholder_ref
+from app.infrastructure.execution.context_skill_source import PREFIX as SKILL_PREFIX
+from app.infrastructure.execution.context_skill_source import validate_skill_source
 from app.infrastructure.execution.context_source_descriptors import ContextSourceDescriptors
 from app.infrastructure.execution.context_source_reader import ContextSourceReader
 from app.infrastructure.execution.models import ExecutionEventORM
@@ -176,6 +189,7 @@ class PostgresContextSourceValidator:
         )
         states, inputs = {state.run_id: state}, {state.run_id: payload}
         completed_runs = {state.run_id}
+        notes, answers, parents = {}, [], {}
         for source in sources:
             if (
                 source.scope_key != boundary.scope_key
@@ -188,7 +202,7 @@ class PostgresContextSourceValidator:
             # current ownership of a conversation alone cannot authorize a derived answer.
             requires_completion = not (
                 source.kind == "user" and source.source_id.startswith("formal:")
-            ) and not source.source_id.startswith("effects:")
+            ) and not source.source_id.startswith(("effects:", NOTE_PREFIX))
             if source.run_id not in states or (
                 requires_completion and source.run_id not in completed_runs
             ):
@@ -301,6 +315,25 @@ class PostgresContextSourceValidator:
                 obligations = effect_obligations(fixed, scope_key=boundary.scope_key, epoch=epoch)
                 if obligations is None or obligations.ref != source:
                     raise ValueError("CONTEXT_SOURCE_IDENTITY_CONFLICT")
+            elif source.source_id.startswith(NOTE_PREFIX):
+                if source.run_id not in notes:
+                    # One resolution per Run: earlier notes by digest, new ones recomputed.
+                    notes[source.run_id] = await resolve_notes(
+                        work,
+                        self.objects,
+                        scope,
+                        boundary,
+                        owner,
+                        [
+                            item
+                            for item in by_id.values()
+                            if item.run_id == source.run_id
+                            and item.source_id.startswith(NOTE_PREFIX)
+                        ],
+                        epoch=epoch,
+                    )
+                if source.source_id not in notes[source.run_id]:
+                    raise ValueError("CONTEXT_SOURCE_IDENTITY_CONFLICT")
             elif source.source_id.startswith("collection:"):
                 if source.run_id not in inputs:
                     inputs[source.run_id] = await self.objects.load_input_bounded(
@@ -318,11 +351,7 @@ class PostgresContextSourceValidator:
                 if value.ref != source:
                     raise ValueError("CONTEXT_SOURCE_IDENTITY_CONFLICT")
                 if source.kind == "assistant":
-                    for dependency in await self.answer_dependencies(
-                        work, owner, descriptor.object_ref, epoch=epoch
-                    ):
-                        if by_id.get(dependency.source_id) != dependency:
-                            raise ValueError("CONTEXT_DERIVED_SOURCE_UNAVAILABLE")
+                    answers.append((source, owner, descriptor.object_ref))
             elif source.source_id.startswith("activity:"):
                 identity, generation = activities.identity(source)
                 value = await activities.read(
@@ -378,6 +407,127 @@ class PostgresContextSourceValidator:
                         await validate_resource_evidence(
                             work, scope, inputs[source.run_id], evidence
                         )
+            elif source.source_id.startswith(PLACEHOLDER_PREFIX):
+                # Round placeholders carry no stored object: recompute them from
+                # the owner's formal state and the round's model turn.
+                if source.kind != "tool" or source.formal_position != 0:
+                    raise ValueError("CONTEXT_SOURCE_IDENTITY_CONFLICT")
+                actual = await placeholder_ref(
+                    self.objects,
+                    owner,
+                    source,
+                    scope_key=boundary.scope_key,
+                    epoch=epoch,
+                    read_limit=policy.read_bytes,
+                    storage=self.storage,
+                    before_read=live,
+                )
+                if actual != source:
+                    raise ValueError("CONTEXT_SOURCE_IDENTITY_CONFLICT")
+            elif source.source_id.startswith(PLAN_PREFIX):
+                # The plan an answer was produced with is its Run's recorded
+                # head (plans change only between model turns); recomputed from
+                # that one stored version, never the version history.
+                actual = await head_plan_source(
+                    work.db_session, scope, owner, scope_key=boundary.scope_key, epoch=epoch
+                )
+                if actual is None or actual.ref != source:
+                    raise ValueError("CONTEXT_SOURCE_IDENTITY_CONFLICT")
+            elif source.source_id.startswith(SKILL_PREFIX):
+                # A loaded skill (P3-11): listed by its owning Run's frozen
+                # catalog, unchanged since it was loaded (the id carries the
+                # loaded digest); recomputed, never trusted from the manifest.
+                if source.run_id not in inputs:
+                    inputs[source.run_id] = await self.objects.load_input_bounded(
+                        key=owner.semantic_payload["input_ref"],
+                        expected_digest=owner.semantic_payload["input_digest"],
+                        limit=policy.read_bytes,
+                    )
+                await validate_skill_source(
+                    work.db_session,
+                    scope,
+                    inputs[source.run_id],
+                    source,
+                    scope_key=boundary.scope_key,
+                    epoch=epoch,
+                )
+            elif source.source_id.startswith(DELEGATED_PREFIX):
+                # A delegated source (P3-07): recomputed from the owning child's
+                # frozen input, and the parent ref it was frozen from is
+                # re-validated under the parent manifest's boundary.
+                if source.run_id not in inputs:
+                    inputs[source.run_id] = await self.objects.load_input_bounded(
+                        key=owner.semantic_payload["input_ref"],
+                        expected_digest=owner.semantic_payload["input_digest"],
+                        limit=policy.read_bytes,
+                    )
+                validate_delegated_ref(
+                    inputs[source.run_id], source, scope_key=boundary.scope_key, epoch=epoch
+                )
+                parent_boundary, original = parent_ref(inputs[source.run_id], source, epoch=epoch)
+                if (
+                    owner.parent_run_id is None
+                    or parent_boundary.current_run_id != owner.parent_run_id
+                    or parent_boundary.scope_key != boundary.scope_key
+                ):
+                    raise ValueError("CONTEXT_SOURCE_IDENTITY_CONFLICT")
+                # One parent validation per boundary, after this loop.
+                parents.setdefault(parent_boundary, {})[original.source_id] = original
+            elif source.source_id.startswith(REASONING_PREFIX):
+                # Reasoning is round-local state of the consuming Run only; it is
+                # recomputed from that Run's formal model result, never trusted.
+                if (
+                    source.kind != "reasoning"
+                    or source.formal_position != 0
+                    or source.run_id != boundary.current_run_id
+                ):
+                    raise ValueError("CONTEXT_SOURCE_IDENTITY_CONFLICT")
+                actual = await reasoning_ref(
+                    self.objects,
+                    owner,
+                    source,
+                    scope_key=boundary.scope_key,
+                    epoch=epoch,
+                    read_limit=policy.read_bytes,
+                    storage=self.storage,
+                    before_read=live,
+                )
+                if actual != source:
+                    raise ValueError("CONTEXT_SOURCE_IDENTITY_CONFLICT")
             else:
                 raise ValueError("CONTEXT_SOURCE_KIND_UNSUPPORTED")
+
+        async def dependencies(owner, object_ref):
+            return await self.answer_dependencies(work, owner, object_ref, epoch=epoch)
+
+        await require_answer_closures(answers, by_id, dependencies)
+        for parent_boundary, originals in parents.items():
+            await self.validate_in_uow(work, parent_boundary, tuple(originals.values()))
         await live()
+
+
+async def require_answer_closures(answers, by_id, dependencies):
+    """Every formal answer's dependencies are present, exactly, in ``by_id``.
+
+    ``answers`` are (source, owner state, answer object ref) of the formal
+    assistant sources being validated; ``dependencies(owner, object_ref)`` is
+    the answer's manifest closure (one manifest load). A permitted answer's
+    closure is closed under dependencies: that was checked when its own
+    manifest was permitted. So an answer whose exact ref (id and digest, at
+    this epoch) is inside the closure of an answer already verified here needs
+    no manifest load: its dependencies are inside that verified closure, which
+    is inside ``by_id``. Walking newest first, a long conversation loads only
+    the answers no newer verified answer covers, instead of every earlier
+    answer's manifest (each repeating the whole transitive closure).
+    """
+    covered = set()
+    for source, owner, object_ref in sorted(
+        answers, key=lambda item: (item[0].formal_position, item[0].source_id), reverse=True
+    ):
+        if (source.source_id, source.digest) in covered:
+            continue
+        closure = await dependencies(owner, object_ref)
+        for dependency in closure:
+            if by_id.get(dependency.source_id) != dependency:
+                raise ValueError("CONTEXT_DERIVED_SOURCE_UNAVAILABLE")
+        covered.update((dependency.source_id, dependency.digest) for dependency in closure)

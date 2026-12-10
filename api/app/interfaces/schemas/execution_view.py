@@ -62,5 +62,108 @@ READ_RESPONSES = {
 }
 
 
+class ToolCatalogEntry(BaseModel):
+    name: str
+    description: str = Field(
+        description="One line, sanitized; empty when the catalog had more than 40 tools"
+    )
+
+
+class ToolPackCount(BaseModel):
+    pack: str
+    count: int
+
+
+class RunToolsResponse(BaseModel):
+    """The tools a Run exposed to its model (P3-06), current projection, not an as-of cut."""
+
+    core: list[str]
+    deferred_hit: list[str] = Field(description="tool_search hits, in exposure order")
+    deferred_catalog: list[ToolCatalogEntry] = Field(
+        description="Deferred tools not exposed yet (newest plan minus later hits)"
+    )
+    deferred_by_pack: list[ToolPackCount] = Field(
+        description="Deferred tools not exposed at the newest plan, counted by tool pack"
+    )
+    deferred_total: int = Field(description="Deferred tools not exposed at the newest plan")
+    truncated: int = Field(description="Names cut from the lists to bound the published plan")
+    reason: Literal["full", "budget", "threshold", "plan_required", "unrecorded"]
+
+
+DelegationStatus = Literal["started", "completed", "failed", "unknown"]
+
+
+class RunDelegation(BaseModel):
+    """One delegation of a parent Run and its child Run (P3-07). No token counts."""
+
+    delegation_id: UUID
+    root_run_id: UUID
+    parent_run_id: UUID
+    child_run_id: UUID
+    invocation_id: UUID
+    brief: str = Field(description="The delegate call's brief, sanitized")
+    budget_fraction: float = Field(description="Share of the parent's remaining token budget")
+    status: DelegationStatus
+    child_status: str | None = Field(
+        description="The child Run's projected status; null before it is projected or "
+        "when the delegation was refused before admission"
+    )
+    started_at: datetime
+    finished_at: datetime | None
+    failure_code: str | None
+    replayed: bool = Field(
+        default=False,
+        description="Served from an evaluation recording; no child Run exists to open",
+    )
+
+
+class RunDelegationsResponse(BaseModel):
+    items: list[RunDelegation]
+
+
+PlanItemStatus = Literal["pending", "in_progress", "done", "blocked", "skipped"]
+
+
+class RunPlanItem(BaseModel):
+    """One item of the recorded plan; model-authored text, sanitized."""
+
+    item_id: str
+    title: str
+    status: PlanItemStatus
+    note: str | None
+    depends_on: list[str]
+
+
+class RunPlanChange(BaseModel):
+    item_id: str
+    title: str
+    status: PlanItemStatus
+
+
+class RunPlanVersion(BaseModel):
+    """One recorded plan version (``PlanVersionProduced``)."""
+
+    version: int
+    digest: str
+    round_index: int = Field(description="The round whose plan call produced this version")
+    recorded_at: datetime
+    kind: Literal["write", "update"] = Field(
+        description="write: first version or replan; update: one item's status/note"
+    )
+    changes: list[RunPlanChange] = Field(
+        description="Items added, or whose status or note changed, in this version"
+    )
+
+
+class RunPlanResponse(BaseModel):
+    """The Run's recorded plan head and version timeline (P3-08), current projection."""
+
+    plan_id: UUID | None = Field(description="Null before the Run recorded a plan")
+    version: int = Field(description="The recorded head version; 0 without a plan")
+    items: list[RunPlanItem]
+    history: list[RunPlanVersion] = Field(description="Recorded versions, oldest first")
+    truncated: int = Field(description="Older versions omitted from history")
+
+
 class StepDetailResponse(StepView):
     at: str

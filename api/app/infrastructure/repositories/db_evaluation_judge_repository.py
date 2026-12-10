@@ -43,6 +43,7 @@ class DBEvaluationJudgeRepository:
         namespace_id,
         rescore=None,
         authorizer=None,
+        pairing=None,
     ):
         if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 255:
             raise ValueError("invalid_judge_request")
@@ -65,6 +66,9 @@ class DBEvaluationJudgeRepository:
             "rescore": rescore,
             "authorizer": authorizer.model_dump(mode="json") if authorizer else None,
         }
+        if pairing is not None:
+            # Only pairwise intents carry it: pointwise fingerprints stay unchanged.
+            body["pairing"] = pairing
         fp = digest(body)
         prior = await self.get(scope, run)
         if prior:
@@ -86,8 +90,8 @@ class DBEvaluationJudgeRepository:
         ):
             raise ValueError("judge_rescore_revision_conflict")
         await self.db.execute(
-            text("""INSERT INTO evaluation_judge_intents(id,run_id,batch_id,result_id,namespace_id,rubric_id,config_id,protocol,candidate,materials,request_id,fingerprint,rescore,authorizer,owner_user_id,team_id,created_by)
-          VALUES(:id,:run,:batch,:result,:namespace,:rubric,:config,1,CAST(:candidate AS jsonb),CAST(:materials AS jsonb),:request,:fp,CAST(:rescore AS jsonb),CAST(:authorizer AS jsonb),:owner,:team,:actor)"""),
+            text("""INSERT INTO evaluation_judge_intents(id,run_id,batch_id,result_id,namespace_id,rubric_id,config_id,protocol,candidate,materials,request_id,fingerprint,rescore,authorizer,pairing,owner_user_id,team_id,created_by)
+          VALUES(:id,:run,:batch,:result,:namespace,:rubric,:config,1,CAST(:candidate AS jsonb),CAST(:materials AS jsonb),:request,:fp,CAST(:rescore AS jsonb),CAST(:authorizer AS jsonb),CAST(:pairing AS jsonb),:owner,:team,:actor)"""),
             params(
                 scope,
                 id=identity,
@@ -103,6 +107,7 @@ class DBEvaluationJudgeRepository:
                 fp=fp,
                 rescore=json.dumps(rescore) if rescore else None,
                 authorizer=authorizer.model_dump_json() if authorizer else None,
+                pairing=json.dumps(pairing) if pairing is not None else None,
             ),
         )
         await self.db.execute(

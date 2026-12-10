@@ -17,6 +17,10 @@ from app.domain.execution.activity import (
 )
 from app.domain.execution.context_resources import ContextResourceEvidence
 from app.domain.execution.tool_contract import ToolContractChanged
+from app.domain.services.tools.untrusted import (
+    fence_untrusted_result_payload,
+    wrap_untrusted_text,
+)
 
 
 class RetrievalActivityHandler:
@@ -86,7 +90,12 @@ class RetrievalActivityHandler:
             elif getattr(context.run, "source_entity_type", None) == "evaluation_isolated_case":
                 raise ValueError("environment_binding_missing")
             else:
-                if bounded:
+                recall_mode = family_policy.memory.recall_mode
+                recall = recall_mode == "always" or (
+                    recall_mode == "on_demand" and request.input_payload.get("recall") is True
+                )
+                memory_context = None
+                if recall and bounded:
                     memory_evidence = await self._memories.recall_context(
                         str(payload.get("session_id") or ""),
                         query=query,
@@ -94,16 +103,18 @@ class RetrievalActivityHandler:
                         policy=family_policy.memory,
                     )
                     memory_context = memory_evidence.content
-                else:
+                elif recall:
                     memory_context = await self._memories.recall_for_session(
                         str(payload.get("session_id") or ""),
                         owner_scope=context.run.owner_scope,
                         policy=family_policy.memory,
                     )
-                result = await self._tools.retrieve(
-                    payload,
-                    context,
-                    query=query,
+                result = _fence_sources(
+                    await self._tools.retrieve(
+                        payload,
+                        context,
+                        query=query,
+                    )
                 )
         except ReplayMismatch:
             return ActivityOutcome.failed(failure_code=ReplayMismatch.code)
@@ -118,7 +129,9 @@ class RetrievalActivityHandler:
             result.pop("_context_resource_evidence", {"unresolved_sources": bool(sources)})
         )
         if memory_context:
-            sources.insert(0, {"kind": "memory", "content": memory_context})
+            # Live recall only (replay returns its recorded sources): saved
+            # memories quote earlier conversations and tool output.
+            sources.insert(0, {"kind": "memory", "content": wrap_untrusted_text(memory_context)})
         content = json.dumps(result, ensure_ascii=False, sort_keys=True)
         body = {
             "kind": "retrieval",
@@ -143,6 +156,26 @@ class RetrievalActivityHandler:
             result_ref=result_ref,
             result_summary=content[:4096],
         )
+
+
+def _fence_sources(result):
+    """Live retrieval sources are document text: fenced before the model sees them.
+
+    Idempotent (the knowledge-base pack already fences its results). Replayed
+    and isolated results are returned as recorded so a replay sees exactly the
+    context its recording saw.
+    """
+    if not isinstance(result, dict) or not isinstance(result.get("sources"), list):
+        return result
+    return {
+        **result,
+        "sources": [
+            {**source, "result": fence_untrusted_result_payload(source["result"])}
+            if isinstance(source, dict) and isinstance(source.get("result"), dict)
+            else source
+            for source in result["sources"]
+        ],
+    }
 
 
 __all__ = ["RetrievalActivityHandler"]

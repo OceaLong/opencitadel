@@ -69,6 +69,17 @@ export function serializeSelection(
   });
   return params.toString();
 }
+/** Trace kind filter lives beside the selection keys; serializeSelection preserves it. */
+export function parseKindFilter(search: string | URLSearchParams): string | null {
+  const values = new URLSearchParams(search).getAll("kind");
+  return values.length === 1 && values[0].trim() ? values[0] : null;
+}
+export function withKindFilter(search: string | URLSearchParams, kind: string | null): string {
+  const params = new URLSearchParams(search);
+  params.delete("kind");
+  if (kind) params.set("kind", kind);
+  return params.toString();
+}
 /** Remove the consumed bootstrap message only; preserve current location and hash. */
 export function removeInitialMessage(href: string): string {
   const url = new URL(href, "https://workbench.invalid");

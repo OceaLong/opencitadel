@@ -13,6 +13,12 @@ class EffectInvocationResult:
     operation_id: UUID
     result: dict | None = None
     result_ref: str | None = None
+    # ``pending``: the receipt naming the still-running external work (e.g.
+    # ``{"mcp_server": ..., "mcp_task_id": ...}``) the next attempt resumes.
+    pending_task: dict | None = None
+    # ``not_applied`` because the target sandbox could not be provisioned:
+    # ``{"code": ..., "diagnostic": ...}`` of the typed ``SandboxFault``.
+    sandbox_fault: dict | None = None
 
 
 class ExecutionEffectStore(Protocol):

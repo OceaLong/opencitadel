@@ -24,6 +24,9 @@ FORBIDDEN_LEGACY_PATTERNS = (
 )
 
 SETTINGS_ENTRYPOINTS = {
+    "app/eval_gate.py",
+    "app/eval_gate_record.py",
+    "app/evaluation_bundle.py",
     "app/execution_kernel_health.py",
     "app/execution_kernel_main.py",
     "app/infrastructure/external/sandbox/broker.py",

@@ -25,6 +25,10 @@ from app.domain.services.knowledge_base.vector_service import KBVectorService
 from app.domain.services.knowledge_base.zh_tokenizer import segment_query_for_bm25
 
 logger = logging.getLogger(__name__)
+# Graph-expanded chunks inherit a fraction of the score of the seed they were
+# reached from, so they rank below their seed yet stay relevance-ordered.
+_GRAPH_EXPANSION_SCORE_FACTOR = 0.5
+_GRAPH_EXPANSION_LIMIT = 20
 
 
 @dataclass(frozen=True)
@@ -308,24 +312,46 @@ class HybridRetriever:
         version_id: str,
         candidates: list[RetrievedChunk],
     ) -> list[RetrievedChunk]:
-        chunk_ids = [item.chunk.id for item in candidates]
+        # GraphBuilder keys relations by the PARENT chunk it extracted from,
+        # while BM25/vector candidates are child chunks: seed on each
+        # candidate's parent (or the chunk itself for parent-level hits) and
+        # keep the best seed score per parent for attribution.
+        seed_scores: dict[str, float] = {}
+        for item in candidates:
+            seed_id = item.chunk.parent_id or item.chunk.id
+            seed_scores[seed_id] = max(seed_scores.get(seed_id, 0.0), item.score)
+        seed_ids = sorted(seed_scores)
         async with self._uow_factory() as uow:
-            related_ids = await uow.knowledge_base.get_related_chunk_ids_for_version(
+            related_pairs = await uow.knowledge_base.get_related_chunk_seeds_for_version(
                 kb_id,
                 version_id,
-                chunk_ids,
-                limit=20,
+                seed_ids,
+                limit=_GRAPH_EXPANSION_LIMIT,
             )
-            related_chunks = await uow.knowledge_base.get_chunks_by_ids_for_version(
-                kb_id,
-                version_id,
-                related_ids,
-            )
-        existing = {item.chunk.id for item in candidates}
+            expansion_scores: dict[str, float] = {}
+            for related_id, seed_id in related_pairs:
+                related_id = str(related_id or "").strip()
+                if not related_id or related_id in seed_scores or seed_id not in seed_scores:
+                    continue
+                score = seed_scores[seed_id] * _GRAPH_EXPANSION_SCORE_FACTOR
+                if score > expansion_scores.get(related_id, -1.0):
+                    expansion_scores[related_id] = score
+            related_chunks: list[VersionedKnowledgeChunk] = []
+            if expansion_scores:
+                related_chunks = await uow.knowledge_base.get_chunks_by_ids_for_version(
+                    kb_id,
+                    version_id,
+                    sorted(expansion_scores),
+                )
+        existing = {item.chunk.id for item in candidates} | set(seed_scores)
         out = list(candidates)
         for record in related_chunks:
             if (
                 record.chunk.id in existing
+                or record.chunk.id not in expansion_scores
+                # A child whose parent is already a seed would re-emit that
+                # parent's content once parents are attached.
+                or (record.chunk.parent_id or "") in seed_scores
                 or record.chunk.kb_id != kb_id
                 or record.chunk.version_id != version_id
                 or record.document.kb_id != kb_id
@@ -339,7 +365,7 @@ class HybridRetriever:
                     chunk=record.chunk,
                     document=record.document,
                     parent=None,
-                    score=0.0,
+                    score=expansion_scores[record.chunk.id],
                     citation=KnowledgeCitation(
                         knowledge_base_id=kb_id,
                         version_id=version_id,
@@ -351,7 +377,7 @@ class HybridRetriever:
                 )
             )
             existing.add(record.chunk.id)
-        return out
+        return sorted(out, key=lambda item: (-item.score, item.chunk.id))
 
     async def _attach_parents(
         self,

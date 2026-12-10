@@ -1050,7 +1050,7 @@ async def test_recording_external_authority_borrows_current_uow_without_discover
     config = SimpleNamespace(
         selection=ConfigSelection(model_id="metadata-only", external_contract_ref=reference)
     )
-    suite = SimpleNamespace(recording_versions=(manifest.id,))
+    suite = SimpleNamespace(mode="recorded", recording_versions=(manifest.id,))
     async with ds.uow_factory(auth) as work:
         selected = await RecordingExternalContracts(work).contracts(
             scope, principal, (contract.name,), reference=reference

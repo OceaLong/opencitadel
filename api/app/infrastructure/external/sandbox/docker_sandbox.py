@@ -20,6 +20,7 @@ from app.domain.external.llm import LLM
 from app.domain.external.sandbox import Sandbox
 from app.domain.models.tool_result import ToolResult
 from app.infrastructure.external.browser.playwright_browser import PlaywrightBrowser
+from app.infrastructure.external.sandbox import callbacks as sandbox_callbacks
 from app.infrastructure.external.sandbox.admission import SandboxQuota
 from app.infrastructure.external.sandbox.sandbox_container_policy import (
     CreateSandboxRequest,
@@ -146,8 +147,10 @@ class DockerSandbox(Sandbox):
         self._quota = quota
         self._access_token = access_token
         self._base_url = f"http://{ip}:8080"
-        self._vnc_url = f"ws://{ip}:5901"
-        self._cdp_url = f"http://{ip}:9222"
+        # VNC/CDP 均经沙箱 :8080 上受 Bearer token 保护的反代（x11vnc 与 Chromium
+        # 远程调试只监听容器回环地址），连接时必须携带 vnc_headers。
+        self._vnc_url = f"ws://{ip}:8080/vnc"
+        self._cdp_url = f"http://{ip}:8080/cdp"
 
     @property
     def id(self) -> str:
@@ -166,7 +169,8 @@ class DockerSandbox(Sandbox):
 
     @property
     def vnc_headers(self) -> dict[str, str]:
-        """Auth headers the api VNC proxy must forward to the sandbox :8080."""
+        """Bearer header sent on every VNC (``/vnc``) and CDP (``/cdp``) connection
+        to the sandbox :8080 authenticated proxy; the sandbox closes/401s without it."""
         if not self._access_token:
             return {}
         return {"Authorization": f"Bearer {self._access_token}"}
@@ -890,6 +894,28 @@ class DockerSandbox(Sandbox):
             },
         )
         return ToolResult.from_sandbox(**response.json())
+
+    # --- code_execute callback queue (P3-09) ---------------------------------
+
+    async def open_callbacks(self, **session) -> ToolResult:
+        """Open the callback session of one code_execute script."""
+        return await sandbox_callbacks.open_callbacks(self.client, self._base_url, **session)
+
+    async def poll_callbacks(self, wait_s: int, **session) -> ToolResult:
+        """Long-poll the execution's pending callback requests."""
+        return await sandbox_callbacks.poll_callbacks(
+            self.client, self._base_url, wait_s, **session
+        )
+
+    async def put_callback_result(self, callback_id: str, result: dict, **session) -> ToolResult:
+        """Return one callback's result to the waiting script."""
+        return await sandbox_callbacks.put_callback_result(
+            self.client, self._base_url, callback_id, result, **session
+        )
+
+    async def clear_callbacks(self, **session) -> ToolResult:
+        """Close the callback session and remove its spool."""
+        return await sandbox_callbacks.clear_callbacks(self.client, self._base_url, **session)
 
     _CHECKPOINT_SHELL_SESSION = "checkpoint"
 

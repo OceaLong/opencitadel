@@ -17,8 +17,10 @@ spec:
         # egress 到带此 label 的 Pod:3128。改这里必须同步改 networkpolicy。
         {{- include "opencitadel.selectorLabels" (dict "root" $ "component" "egress-proxy") | nindent 8 }}
       annotations:
-        # Roll the pods when the proxy policy changes.
+        # Roll the pods when the proxy policy or entrypoint changes. The
+        # allowlist ConfigMap is hot-reloaded by the entrypoint instead.
         checksum/config: {{ .Files.Get "files/squid/squid.conf" | sha256sum }}
+        checksum/entrypoint: {{ .Files.Get "files/squid/entrypoint.sh" | sha256sum }}
     spec:
       securityContext:
         seccompProfile:
@@ -52,6 +54,16 @@ spec:
         - name: squid
           image: "{{ .Values.egressProxy.image }}"
           imagePullPolicy: {{ .Values.egressProxy.imagePullPolicy }}
+          # Squid in the foreground plus the allowlist include poll loop
+          # (deploy/squid/entrypoint.sh).
+          command: ["/bin/bash", "/opt/opencitadel/entrypoint.sh"]
+          env:
+            - name: EGRESS_CONF_DIR
+              value: /etc/squid/opencitadel.d
+            - name: EGRESS_PROXY_MODE
+              value: {{ .Values.egressProxy.mode | default "denylist" | quote }}
+            - name: EGRESS_CONF_POLL_SECONDS
+              value: {{ (.Values.egressProxy.allowlist | default dict).pollIntervalSeconds | default 5 | int | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -62,9 +74,14 @@ spec:
           ports:
             - name: proxy
               containerPort: 3128
+          # Not ready while an accepted allowlist change could not be applied
+          # (entrypoint status reload_failed); liveness stays a plain TCP check.
           readinessProbe:
-            tcpSocket:
-              port: proxy
+            exec:
+              command:
+                - bash
+                - -c
+                - '[ "$(cat /tmp/opencitadel-egress/status 2>/dev/null)" != reload_failed ] && exec 3<>/dev/tcp/127.0.0.1/3128'
             initialDelaySeconds: 5
             periodSeconds: 15
             timeoutSeconds: 5
@@ -81,6 +98,14 @@ spec:
               mountPath: /etc/squid/squid.conf
               subPath: squid.conf
               readOnly: true
+            - name: squid-config
+              mountPath: /opt/opencitadel/entrypoint.sh
+              subPath: entrypoint.sh
+              readOnly: true
+            # Directory mount (no subPath) so ConfigMap updates propagate.
+            - name: egress-allowlist
+              mountPath: /etc/squid/opencitadel.d
+              readOnly: true
             - name: var-log
               mountPath: /var/log/squid
             - name: var-spool
@@ -91,6 +116,9 @@ spec:
         - name: squid-config
           configMap:
             name: {{ include "opencitadel.fullname" . }}-egress-proxy
+        - name: egress-allowlist
+          configMap:
+            name: {{ include "opencitadel.fullname" . }}-egress-proxy-allowlist
         - name: var-log
           emptyDir: {}
         - name: var-spool

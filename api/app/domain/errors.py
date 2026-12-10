@@ -4,6 +4,7 @@ from typing import Any
 
 __all__ = [
     "AppException",
+    "ApprovalForbidden",
     "BadRequestError",
     "ConflictError",
     "ForbiddenError",
@@ -92,6 +93,18 @@ class ForbiddenError(AppException):
             error_key=error_key,
             error_params=error_params,
         )
+
+
+class ApprovalForbidden(ForbiddenError):
+    """The actor may not decide this approval; ``code`` names the eligibility rule."""
+
+    def __init__(self, code: str, reason: str | None = None):
+        super().__init__(msg=f"无权审批：{code}", error_key=None)
+        # ``AppException.code`` is the response status; the rule travels in data,
+        # with a typed ``reason`` when the code alone is ambiguous (service keys).
+        self.eligibility_code = code
+        self.reason = reason
+        self.data = {"code": code} if reason is None else {"code": code, "reason": reason}
 
 
 class ConflictError(AppException):

@@ -608,13 +608,21 @@ const SETTING_MENUS: Array<{
   icon: typeof Settings;
   labelKey: "common" | "inference" | "skills" | "memory" | "integrations" | "runtime";
   adminOnly?: boolean;
+  /** 审计员也可见（只读）。 */
+  auditorReadable?: boolean;
 }> = [
   { key: "common-setting", icon: Settings, labelKey: "common" },
   { key: "inference-setting", icon: IconModel, labelKey: "inference" },
   { key: "skills-setting", icon: IconSkill, labelKey: "skills" },
   { key: "memory-setting", icon: IconMemory, labelKey: "memory" },
   { key: "integrations-setting", icon: IconIntegration, labelKey: "integrations" },
-  { key: "runtime-setting", icon: LayoutGrid, labelKey: "runtime", adminOnly: true },
+  {
+    key: "runtime-setting",
+    icon: LayoutGrid,
+    labelKey: "runtime",
+    adminOnly: true,
+    auditorReadable: true,
+  },
 ];
 
 function SettingsMenuButtons({
@@ -660,6 +668,7 @@ export function SettingsDialog({
   const t = useTranslations("settings");
   const { user } = useAuth();
   const isAdmin = user?.global_role === "admin";
+  const isAuditor = user?.global_role === "auditor";
   const [activeSetting, setActiveSetting] = useState<SettingTab>(initialTab);
 
   const {
@@ -677,12 +686,16 @@ export function SettingsDialog({
     handleA2AEdit,
   } = useOpenCitadelSettings(open);
   const { isMobile } = useIsMobile();
-  const visibleMenus = SETTING_MENUS.filter((menu) => !menu.adminOnly || isAdmin);
+  const visibleMenus = SETTING_MENUS.filter(
+    (menu) => !menu.adminOnly || isAdmin || (isAuditor && menu.auditorReadable),
+  );
 
   const settingsContent = (
     <>
       {activeSetting === "common-setting" && <GeneralSettings />}
-      {activeSetting === "runtime-setting" && isAdmin && <RuntimePolicySettings />}
+      {activeSetting === "runtime-setting" && (isAdmin || isAuditor) && (
+        <RuntimePolicySettings readOnly={!isAdmin} />
+      )}
       {activeSetting === "inference-setting" && (
         <InferenceSettings embedded isAdmin={isAdmin} userId={user?.id} />
       )}

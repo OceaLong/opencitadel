@@ -135,6 +135,24 @@ async def capture_context_dependencies(session, task, value, *, phase, objects, 
                     "content_digest": evidence.content_digest,
                 }
             )
+        # P3-11: skills this Activity's round had loaded (planner-carried) are
+        # instructions it ran under, exactly like the primary skill.
+        request = getattr(task, "request_payload", None)
+        loaded = request.get("loaded_skills") if isinstance(request, dict) else None
+        if loaded:
+            from app.application.execution.loaded_skills import parse_loaded_skill
+
+            for item in loaded if isinstance(loaded, list) else [None]:
+                entry = parse_loaded_skill(item)
+                if entry is None:
+                    raise ResourceUnavailable("copied skill identity differs")
+                collected.append(
+                    {
+                        "kind": "skill",
+                        "skill_id": entry.skill_id,
+                        "content_digest": entry.content_digest,
+                    }
+                )
         if original.get("_context_files"):
             from app.domain.execution.context_resources import ContextFileEvidence
 

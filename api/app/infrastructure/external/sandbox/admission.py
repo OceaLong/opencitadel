@@ -6,6 +6,7 @@ import asyncio
 from abc import ABC, abstractmethod
 
 from app.application.ports.coordination import SandboxQuotaStorePort
+from app.domain.external.sandbox_fault import SandboxFault
 from app.domain.runtime_policy import SandboxOperationsPolicy
 from app.infrastructure.external.sandbox.memory_probe import memory_meets_threshold
 from app.infrastructure.external.sandbox.node_id import resolve_node_id
@@ -16,6 +17,18 @@ from app.infrastructure.observability.admission_metrics import (
 )
 
 _HOLDER_TTL_SECONDS = 300
+
+
+class SandboxAdmissionError(SandboxFault):
+    """Deterministic refusal to admit a sandbox; nothing was created.
+
+    ``code`` is e.g. ``RUNTIME_CLASS_MISSING``; ``subject`` names what was
+    missing (the RuntimeClass name).
+    """
+
+    def __init__(self, code: str, subject: str, *, diagnostic: str = "") -> None:
+        super().__init__(code, diagnostic or f"{code}: {subject}")
+        self.subject = subject
 
 
 class AdmissionPolicy(ABC):
@@ -139,4 +152,4 @@ class SandboxQuota(AdmissionPolicy):
             await self._publish_quota_metrics()
 
 
-__all__ = ["AdmissionPolicy", "SandboxQuota"]
+__all__ = ["AdmissionPolicy", "SandboxAdmissionError", "SandboxQuota"]

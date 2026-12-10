@@ -1,15 +1,23 @@
+import hashlib
+import logging
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from starlette.responses import Response, StreamingResponse
 
 from app.application.services.audit_service import AuditService
 from app.application.services.compliance_service import ComplianceService
-from app.application.services.evidence_service import EvidenceService
+from app.application.services.evidence_service import (
+    EvidenceService,
+    EvidenceSessionNotFoundError,
+)
 from app.application.services.governance_overview_service import GovernanceOverviewService
 from app.application.services.governance_profile_service import GovernanceProfileService
 from app.domain.errors import AppException, NotFoundError
-from app.interfaces.auth_dependencies import require_auditor_or_admin
+from app.domain.models.audit_log import AuditLog
+from app.domain.models.scope import Principal
+from app.interfaces.auth_dependencies import get_current_principal, require_auditor_or_admin
+from app.interfaces.client_ip import get_client_ip
 from app.interfaces.schemas import Response as ApiResponse
 from app.interfaces.schemas.compliance import (
     ChainVerifyResponse,
@@ -17,6 +25,8 @@ from app.interfaces.schemas.compliance import (
     EvidenceSessionItem,
     EvidenceSessionListResponse,
     GovernanceOverviewResponse,
+    SigningKeyItem,
+    SigningKeysResponse,
 )
 from app.interfaces.service_dependencies import (
     get_audit_service,
@@ -26,7 +36,48 @@ from app.interfaces.service_dependencies import (
     get_governance_profile_service,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/admin", tags=["合规证据"])
+# Published evidence-verification material: any authenticated principal.
+signing_keys_router = APIRouter(prefix="/compliance", tags=["合规证据"])
+# Always revalidate (a rotation must be visible at once); the ETag makes it cheap.
+_SIGNING_KEYS_CACHE_CONTROL = "no-cache"
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """RFC 9110 weak comparison over an If-None-Match list (``*`` matches)."""
+    if not if_none_match:
+        return False
+    for candidate in if_none_match.split(","):
+        candidate = candidate.strip()
+        if candidate == "*":
+            return True
+        candidate = candidate.removeprefix("W/")
+        if candidate == etag:
+            return True
+    return False
+
+
+@signing_keys_router.get(
+    "/signing-keys",
+    response_model=ApiResponse[SigningKeysResponse],
+    dependencies=[Depends(get_current_principal)],
+)
+async def list_signing_keys(
+    request: Request,
+    response: Response,
+    service: EvidenceService = Depends(get_evidence_service),
+):
+    """Evidence manifest signing public keys (active and retired), never private keys."""
+    keys = await service.signing_public_keys()
+    body = SigningKeysResponse(keys=[SigningKeyItem(**key) for key in keys])
+    etag = '"' + hashlib.sha256(body.model_dump_json().encode()).hexdigest() + '"'
+    headers = {"Cache-Control": _SIGNING_KEYS_CACHE_CONTROL, "ETag": etag}
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    response.headers.update(headers)
+    return ApiResponse.success(data=body)
 
 
 @router.get(
@@ -70,20 +121,59 @@ async def list_evidence_sessions(
     )
 
 
-@router.get(
-    "/evidence/sessions/{session_id}/package",
-    dependencies=[Depends(require_auditor_or_admin)],
-)
+async def _record_attempt(audit_service: AuditService, log: AuditLog) -> None:
+    """Audit a failed export attempt; never masks the original error."""
+    try:
+        await audit_service.record(log)
+    except Exception:  # the export failure is what the caller sees
+        logger.warning("evidence export attempt could not be audited", exc_info=True)
+
+
+@router.get("/evidence/sessions/{session_id}/package")
 async def download_evidence_package(
     session_id: str,
+    request: Request,
+    include_content: bool = Query(
+        False,
+        description="附带脱敏后的 prompt/响应/工具 IO 原文（受 EVIDENCE_MAX_CONTENT_BYTES 限制）",
+    ),
+    anchor: bool = Query(False, description="请求对 manifest 做时间戳锚定"),
+    principal: Principal = Depends(require_auditor_or_admin),
     service: EvidenceService = Depends(get_evidence_service),
+    audit_service: AuditService = Depends(get_audit_service),
 ):
+    def _audit(outcome: str, **details) -> AuditLog:
+        return AuditLog(
+            actor_user_id=principal.user_id,
+            actor_ip=get_client_ip(request),
+            action="evidence.package.export",
+            resource_type="session",
+            resource_id=session_id,
+            session_id=session_id,
+            request_id=request.headers.get("x-request-id") or "",
+            metadata={
+                "outcome": outcome,
+                "include_content": include_content,
+                "anchor": anchor,
+                **details,
+            },
+        )
+
     try:
-        data = await service.build_session_evidence_package(session_id)
-    except ValueError as exc:
+        data, summary = await service.build_session_evidence_package_with_summary(
+            session_id, include_content=include_content, anchor=anchor
+        )
+    except EvidenceSessionNotFoundError as exc:
+        await _record_attempt(audit_service, _audit("not_found"))
         raise NotFoundError(
-            str(exc), error_key="apiErrors.compliance.evidencePackageNotFound"
+            "会话不存在", error_key="apiErrors.compliance.evidencePackageNotFound"
         ) from exc
+    except Exception:
+        await _record_attempt(audit_service, _audit("failed"))
+        raise
+    # Recorded before any byte is returned: an export that cannot be audited
+    # (content or not) is not served.
+    await audit_service.record(_audit("exported", **summary))
     return StreamingResponse(
         iter([data]),
         media_type="application/zip",

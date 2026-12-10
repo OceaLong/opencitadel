@@ -127,13 +127,18 @@ class ModelResponses:
         return message
 
 
-async def activate_iterations(policies, principal, scope, iterations):
+async def activate_iterations(policies, principal, scope, iterations, *, agent=None, safety=None):
+    """Activate ``max_iterations`` (and any other ``agent`` policy fields).
+
+    ``safety`` (a ``SafetyExecutionPolicy``) replaces ``policy.safety`` when given.
+    """
     pair = await policies.load_active_pair()
     policy = pair.execution.revision.policy.model_copy(
         update={
             "agent": pair.execution.revision.policy.agent.model_copy(
-                update={"max_iterations": iterations}
+                update={"max_iterations": iterations, **(agent or {})}
             ),
+            **({"safety": safety} if safety is not None else {}),
         }
     )
 

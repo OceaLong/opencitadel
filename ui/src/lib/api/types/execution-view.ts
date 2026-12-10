@@ -2,6 +2,11 @@ import type { components, paths } from "../generated/schema";
 
 export type RunView = components["schemas"]["RunView"];
 export type DefinitionAvailability = components["schemas"]["DefinitionAvailabilityView"];
+export type RunTools = components["schemas"]["RunToolsResponse"];
+export type RunDelegation = components["schemas"]["RunDelegation"];
+export type RunDelegations = components["schemas"]["RunDelegationsResponse"];
+export type RunPlan = components["schemas"]["RunPlanResponse"];
+export type RunPlanVersion = components["schemas"]["RunPlanVersion"];
 export type ViewPage = components["schemas"]["ViewPage"];
 export type RunViewPage = components["schemas"]["RunViewPage"];
 export type StepView = components["schemas"]["StepView"];

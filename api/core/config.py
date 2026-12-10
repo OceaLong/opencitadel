@@ -1,8 +1,10 @@
+import base64
 import ipaddress
+import re
 from typing import Literal
 from urllib.parse import quote_plus, urlsplit
 
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -19,6 +21,65 @@ _PLACEHOLDER_MARKERS = (
 def _looks_like_placeholder(value: str) -> bool:
     normalized = value.strip().lower()
     return any(marker in normalized for marker in _PLACEHOLDER_MARKERS)
+
+
+# Integration-secret KEKs go through a single SHA-256 into a Fernet key (no
+# stretching), so they must already be high-entropy key material: URL-safe
+# base64 of at least 32 random bytes. Generate one with
+#   python -c "import secrets; print(secrets.token_urlsafe(48))"
+KEK_GENERATION_HINT = 'python -c "import secrets; print(secrets.token_urlsafe(48))"'
+_KEK_MATERIAL = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
+# KEK ids: lowercase letters, digits, '-' and '_', starting alphanumeric, at most
+# 32 characters. A KEK (>= 43 characters, mixed case) can never pass as an id,
+# so a swapped {key: id} map is rejected without the key ever being printed.
+KEK_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
+_KEK_ID = re.compile(KEK_ID_PATTERN)
+
+
+# Evidence signing key ids (the evidence_signing_keys check constraint).
+EVIDENCE_SIGNING_KEY_ID_PATTERN = r"^[a-z0-9][a-z0-9_.-]{0,63}$"
+_EVIDENCE_SIGNING_KEY_ID = re.compile(EVIDENCE_SIGNING_KEY_ID_PATTERN)
+EVIDENCE_SIGNING_KEY_BYTES = 32
+
+
+def evidence_signing_private_key(value: str) -> bytearray | None:
+    """The raw Ed25519 private key of a base64 value; None when malformed.
+
+    Never echoes the value. Returned as a ``bytearray`` so the caller can clear
+    it once a signer is built (best effort, see ``evidence_signing_keyring``)."""
+    try:
+        raw = bytearray(base64.b64decode(value.strip(), validate=True))
+    except ValueError:
+        return None
+    if len(raw) != EVIDENCE_SIGNING_KEY_BYTES:
+        raw[:] = bytes(len(raw))
+        return None
+    return raw
+
+
+def is_valid_kek_id(value: str) -> bool:
+    return bool(_KEK_ID.fullmatch(value))
+
+
+def kek_material_problem(value: str) -> str | None:
+    """Why ``value`` is not acceptable KEK material (never echoes the value)."""
+    if _looks_like_placeholder(value) or not _KEK_MATERIAL.fullmatch(value):
+        return "must be URL-safe base64"
+    body = value.rstrip("=")
+    if len(body) % 4 == 1:
+        return "must be URL-safe base64"
+    raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+    if len(raw) < 32:
+        return "must encode at least 32 random bytes"
+    classes = sum(
+        any(test(char) for char in body) for test in (str.isupper, str.islower, str.isdigit)
+    )
+    # Encoded random bytes mix upper/lower/digits and spread over the alphabet;
+    # words, repeated characters and hex strings do not. (A 48-byte key misses
+    # a digit with probability ~2e-5; regenerate if rejected.)
+    if classes < 3 or len(set(body)) < 20 or len(set(raw)) < 16:
+        return "looks like a passphrase or pattern, not random bytes"
+    return None
 
 
 # RFC1918 private IPv4 ranges. The sandbox / Kubernetes pod network shares these
@@ -58,6 +119,18 @@ class DeploymentSettings(BaseSettings):
     evaluation_execution_global_limit: int | None = Field(default=None, gt=0)
     evaluation_execution_user_limit: int | None = Field(default=None, gt=0)
     physical_budget_policy_revision: int = Field(default=1, gt=0)
+    # Upper bound for one export acceptance transaction (capture of up to 100k runs).
+    execution_export_accept_timeout_seconds: int = Field(default=30, gt=0)
+    # Evidence package include_content: total bytes of sanitized bodies under
+    # execution/content/; bodies beyond it are referenced only (content_truncated).
+    evidence_max_content_bytes: int = Field(default=1_048_576, ge=0, le=64 * 1024 * 1024)
+    # Evidence package anchoring (``anchor=true`` exports): a receipt over
+    # sha256(manifest.json) from an RFC 3161 TSA or a transparency log. Failure
+    # never blocks an export (manifest anchor status ``anchor_unavailable``).
+    # ``rfc3161`` needs the optional ``anchor`` dependency group (fail-fast).
+    evidence_anchor: Literal["none", "rfc3161", "transparency_log"] = "none"
+    evidence_anchor_url: str = ""
+    evidence_anchor_timeout_seconds: float = Field(default=10, gt=0, le=120)
     physical_global_concurrency: int | None = Field(default=None, gt=0)
     physical_user_concurrency: int | None = Field(default=None, gt=0)
     physical_provider_concurrency: int | None = Field(default=None, gt=0)
@@ -68,6 +141,8 @@ class DeploymentSettings(BaseSettings):
     evaluation_acceptance_enabled: bool = False
     evaluation_budget_inventory_path: str = ""
     evaluation_test_inventory_path: str = ""
+    # Versioned eval-gate thresholds (relative to api/), written before any run.
+    eval_gate_thresholds_path: str = "evaluation_gate/eval-gate.yaml"
     evaluation_local_docker_enabled: bool = False
     evaluation_broker_journal_path: str = "/var/lib/opencitadel-evaluation/operations.sqlite"
 
@@ -82,6 +157,12 @@ class DeploymentSettings(BaseSettings):
     otel_enabled: bool = False
     otel_service_name: str = "opencitadel-api"
     otel_exporter_endpoint: str = ""
+    # 内核 GenAI span 导出：是否在 execute_tool span 上携带脱敏预览。
+    otel_capture_content: Literal["none", "redacted_preview"] = "none"
+    # 投影重建时是否强制重新导出已导出过的 span（默认幂等跳过）。
+    otel_reexport_on_rebuild: bool = False
+    # Trace 查看器 URL 模板（如 https://jaeger/trace/{trace_id}），空串表示不提供链接。
+    otel_trace_url_template: str = ""
     api_key_secret: str = "opencitadel-api-key-secret-change-in-production"
     api_key_secret_id: str = "primary"
     api_key_previous_secrets: dict[str, str] = Field(default_factory=dict)
@@ -95,6 +176,13 @@ class DeploymentSettings(BaseSettings):
     audit_previous_signing_keys: dict[str, str] = Field(default_factory=dict)
     jwt_secret: str = "opencitadel-jwt-secret-change-in-production"
     jwt_previous_secrets: dict[str, str] = Field(default_factory=dict)
+    # 集成凭据（integration_secrets）的部署级 KEK。production 必须配置（缺失即拒绝
+    # 启动）；development/test 可留空，首次加解密集成凭据时报明确错误。轮换：
+    # 新 KEK 设为 SECRETS_KEK/SECRETS_KEK_ID，旧 KEK 放入 SECRETS_PREVIOUS_KEKS
+    # 直到 rotate_kek 完成全部重加密。
+    secrets_kek: str = ""
+    secrets_kek_id: str = "primary"
+    secrets_previous_keks: dict[str, str] = Field(default_factory=dict)
     session_secret: str = "opencitadel-session-secret-change-in-production"
     # Signing secret for the database authorization context HMAC (the
     # `app.auth_signature` GUC validated by the RLS policies). Defaults to
@@ -135,6 +223,44 @@ class DeploymentSettings(BaseSettings):
     sandbox_no_proxy: str = ""
     sandbox_k8s_namespace: str = "default"
     sandbox_k8s_pod_label: str = "app=opencitadel-sandbox"
+    # Docker driver container runtime (runc / sysbox-runc / runsc); empty keeps
+    # the Docker daemon default. Restart-bound topology.
+    sandbox_runtime: str = ""
+    # Seed defaults for the Operations Policy sandbox runtime fields: used only
+    # when the migration seeds the first policy head; the live policy rules after.
+    sandbox_runtime_class_name: str = ""
+    sandbox_runtime_class_user_namespaces: bool = False
+    sandbox_chromium_sandbox: Literal["auto", "enabled", "disabled"] = "auto"
+    # stdio MCP servers (P4 mcp-runner): by default each stdio integration runs
+    # in its own hardened mcp-runner container (sandbox driver: Docker through
+    # the sandbox broker, or a Kubernetes Pod) and the kernel connects over
+    # streamable HTTP. true spawns the server inside the kernel process
+    # instead: development only, logged as a warning on every connection.
+    mcp_stdio_in_process: bool = False
+    # Empty image = no runner launcher: stdio integrations then fail with
+    # MCP_RUNNER_NOT_CONFIGURED (never silently in-process).
+    mcp_runner_image: str = ""
+    mcp_runner_name_prefix: str = "opencitadel-mcp-runner"
+    # Docker network for runners (empty = SANDBOX_NETWORK); egress only via
+    # the sandbox egress proxy (SANDBOX_HTTP(S)_PROXY).
+    mcp_runner_network: str = ""
+    # Docker runtime (runc / runsc / sysbox-runc) and Kubernetes RuntimeClass;
+    # empty = SANDBOX_RUNTIME / SANDBOX_RUNTIME_CLASS_NAME.
+    mcp_runner_runtime: str = ""
+    mcp_runner_runtime_class_name: str = ""
+    mcp_runner_memory_limit: str = Field(default="512m", pattern=r"^[1-9][0-9]*[kKmMgG]$")
+    mcp_runner_cpu_limit: float = Field(default=0.5, ge=0.1, le=16)
+    mcp_runner_pids_limit: int = Field(default=256, ge=16, le=32_768)
+    # A runner no kernel session holds is stopped after this long (the runner
+    # also exits by itself after this long without a client connection).
+    mcp_runner_idle_seconds: int = Field(default=600, ge=30, le=86_400)
+    mcp_runner_ready_timeout_seconds: float = Field(default=60.0, gt=0, le=600)
+    # Concurrent HTTP sessions per runner (each kernel manager has its own runner).
+    mcp_runner_max_sessions: int = Field(default=4, ge=1, le=64)
+    # Kubernetes runner Pods: activeDeadlineSeconds backstop.
+    mcp_runner_max_lifetime_seconds: int = Field(default=86_400, ge=600, le=604_800)
+    # Runners one kernel process may hold at once; more → MCP_RUNNER_LIMIT_REACHED.
+    mcp_runner_max_runners: int = Field(default=32, ge=1, le=1024)
     policy_head_refresh_interval_seconds: float = 5.0
     policy_max_staleness_seconds: float = 30.0
     # 三段式优雅关停的排水窗口（K2-3）：先停新 claim，再等在途 handler 自然完成
@@ -275,9 +401,11 @@ class DeploymentSettings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # Validation errors must never echo secrets (KEKs, signing keys).
+        hide_input_in_errors=True,
     )
 
-    @field_validator("env", "storage_provider", "sandbox_driver", mode="before")
+    @field_validator("env", "storage_provider", "sandbox_driver", "evidence_anchor", mode="before")
     @classmethod
     def normalize_choice(cls, value: object) -> object:
         return value.strip().lower() if isinstance(value, str) else value
@@ -310,6 +438,54 @@ class DeploymentSettings(BaseSettings):
         ):
             raise ValueError("frontend_base_url must be an HTTP(S) origin without a path")
         return origin
+
+    @field_validator("secrets_kek")
+    @classmethod
+    def validate_secrets_kek(cls, value: str) -> str:
+        # Empty is allowed outside production (clear error at first use).
+        if value and (problem := kek_material_problem(value)):
+            raise ValueError(
+                f"secrets_kek (SECRETS_KEK) {problem}; generate it with {KEK_GENERATION_HINT}"
+            )
+        return value
+
+    @field_validator("secrets_previous_keks")
+    @classmethod
+    def validate_secrets_previous_keks(cls, value: dict[str, str]) -> dict[str, str]:
+        # Ids are checked before any is interpolated: a swapped map (key as id)
+        # must never put a key into an error message.
+        if not all(is_valid_kek_id(kek_id) for kek_id in value):
+            raise ValueError(
+                "secrets_previous_keks (SECRETS_PREVIOUS_KEKS) has an invalid kek id; ids are "
+                "1-32 lowercase letters, digits, '-' or '_' (map {\"<id>\": \"<key>\"})"
+            )
+        for kek_id, kek in value.items():
+            if problem := kek_material_problem(kek):
+                raise ValueError(f"secrets_previous_keks[{kek_id}] {problem}")
+        return value
+
+    @field_validator("secrets_kek_id")
+    @classmethod
+    def validate_secrets_kek_id(cls, value: str) -> str:
+        if not is_valid_kek_id(value):
+            raise ValueError(
+                "secrets_kek_id (SECRETS_KEK_ID) is an invalid kek id; ids are 1-32 lowercase "
+                "letters, digits, '-' or '_'"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def validate_evidence_anchor(self) -> "DeploymentSettings":
+        url = self.evidence_anchor_url.strip()
+        object.__setattr__(self, "evidence_anchor_url", url)
+        if self.evidence_anchor != "none":
+            parts = urlsplit(url)
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                raise ValueError(
+                    "evidence_anchor_url (EVIDENCE_ANCHOR_URL) must be an absolute http(s) URL "
+                    f"when EVIDENCE_ANCHOR={self.evidence_anchor}"
+                )
+        return self
 
     @model_validator(mode="after")
     def derive_sqlalchemy_database_uri(self) -> "DeploymentSettings":
@@ -396,6 +572,17 @@ class DeploymentSettings(BaseSettings):
                 raise ValueError("api_key_secret_id must be set in production")
             if not self.audit_signing_key_id.strip():
                 raise ValueError("audit_signing_key_id must be set in production")
+            if not self.secrets_kek:
+                raise ValueError(
+                    f"secrets_kek (SECRETS_KEK) is required in production; generate it with "
+                    f"{KEK_GENERATION_HINT}"
+                )
+            if self.secrets_kek in set(secret_values):
+                raise ValueError(
+                    "secrets_kek must be distinct from the other secrets in production"
+                )
+            if not self.secrets_kek_id.strip():
+                raise ValueError("secrets_kek_id must be set in production")
             if self.sandbox_broker_url and len(self.sandbox_broker_token) < 32:
                 raise ValueError(
                     "sandbox_broker_token must contain at least 32 characters "
@@ -531,6 +718,58 @@ def sqlalchemy_sync_migration_database_uri(
     if settings.env.lower() == "production":
         raise ValueError("migration database credentials are required in production")
     return sqlalchemy_sync_database_uri(settings)
+
+
+class EvidenceSigningSettings(BaseSettings):
+    """API-only preset of the evidence manifest Ed25519 key (optional).
+
+    Deliberately not part of ``DeploymentSettings``: only the API composition
+    loads it, so kernel, evaluation and migration processes never read or decode
+    the private key. Deploy it to the API alone (Helm ``evidenceSigning``; an
+    API-only env file in compose). Both values or neither; the key is the
+    standard base64 of a raw 32-byte Ed25519 private key. Without a preset the
+    API generates the key and stores it encrypted under ``SECRETS_KEK``.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    evidence_signing_private_key_b64: SecretStr = SecretStr("")
+    evidence_signing_key_id: str = ""
+
+    @model_validator(mode="after")
+    def validate_preset(self) -> "EvidenceSigningSettings":
+        # Messages never carry the key (hide_input_in_errors covers the rest).
+        private_key = self.evidence_signing_private_key_b64.get_secret_value()
+        key_id = self.evidence_signing_key_id
+        if bool(private_key) != bool(key_id):
+            raise ValueError(
+                "evidence_signing_private_key_b64 (EVIDENCE_SIGNING_PRIVATE_KEY_B64) and "
+                "evidence_signing_key_id (EVIDENCE_SIGNING_KEY_ID) must be set together"
+            )
+        if key_id and not _EVIDENCE_SIGNING_KEY_ID.fullmatch(key_id):
+            raise ValueError(
+                "evidence_signing_key_id (EVIDENCE_SIGNING_KEY_ID) must be 1-64 lowercase "
+                "letters, digits, '.', '-' or '_'"
+            )
+        if private_key:
+            raw = evidence_signing_private_key(private_key)
+            if raw is None:
+                raise ValueError(
+                    "evidence_signing_private_key_b64 (EVIDENCE_SIGNING_PRIVATE_KEY_B64) must be "
+                    "the standard base64 of a 32-byte Ed25519 private key"
+                )
+            raw[:] = bytes(len(raw))
+        return self
+
+
+def load_evidence_signing_settings() -> EvidenceSigningSettings:
+    """API composition only (see ``EvidenceSigningSettings``)."""
+    return EvidenceSigningSettings()
 
 
 def load_deployment_settings() -> DeploymentSettings:

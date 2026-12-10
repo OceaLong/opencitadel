@@ -11,6 +11,7 @@ import { ToolUse } from "@/components/tool-use";
 
 import type { ToolEvent } from "@/lib/api/types";
 import { type AttachmentFile, type TimelineItem } from "@/lib/session-events";
+import type { StreamingText } from "@/lib/session-events/streaming-text";
 import { cn } from "@/lib/utils";
 
 export type ChatMessageProps = {
@@ -144,6 +145,31 @@ function itemSignature(item: TimelineItem): string {
     return `${item.kind}:${item.id}:${item.files.map((file) => file.id).join("|")}`;
   }
   return `${item.kind}:${item.id}:${item.error}:${item.repeatCount ?? 1}`;
+}
+
+/** Display-only live text; the formal assistant message replaces it when it arrives. */
+export function StreamingMessage({ streamingText }: { streamingText: StreamingText }) {
+  const t = useTranslations("stream");
+  return (
+    <div className="group mt-3 flex w-full flex-col gap-2" aria-live="polite">
+      <div className="flex h-7 items-center gap-2">
+        <OpenCitadelIcon variant="icon" />
+        <span className="text-muted-foreground text-xs">
+          {streamingText.incomplete ? t("incomplete") : t("streaming")}
+        </span>
+      </div>
+      {streamingText.text ? (
+        <div className="text-foreground m-0 max-w-none p-0">
+          <MarkdownContent content={streamingText.text} />
+        </div>
+      ) : null}
+      {streamingText.toolCalls ? (
+        <div className="text-muted-foreground text-xs">
+          {t("toolCallsStarted", { names: streamingText.toolCalls })}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export const ChatMessage = memo(

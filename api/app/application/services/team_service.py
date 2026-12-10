@@ -456,6 +456,10 @@ class TeamService:
         strategy: str,
         transfer_target_user_id: str | None,
     ) -> TeamDeletionResult:
+        # First, before touching any resource: a send holding a member's row
+        # (P4-05) makes deletion fail as busy (409) after a bounded wait,
+        # instead of waiting while holding resource and approver locks.
+        await uow.team.lock_members_against_sends(team_id)
         if strategy == TEAM_DELETE_CASCADE:
             affected = await uow.team.delete_resources(team_id)
             transferred_to: str | None = None

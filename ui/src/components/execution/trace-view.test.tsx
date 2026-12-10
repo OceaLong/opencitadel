@@ -263,3 +263,60 @@ test.each(["none", "selected", "focused"])(
     await r.unmount();
   },
 );
+
+test("kind filter from the URL shows only model steps", async () => {
+  const mixed = steps(4).map((s, i) => ({ ...s, kind: i % 2 ? "model" : "tool" }) as StepView);
+  const r = await renderComponent(
+    <TraceView
+      steps={mixed}
+      selection={null}
+      onSelectStep={vi.fn()}
+      asOf="2026-01-01T00:00:05Z"
+      kindFilter="model"
+    />,
+  );
+  const shown = [...r.container.querySelectorAll("[data-step]")].map((n) =>
+    n.getAttribute("data-step"),
+  );
+  expect(shown).toEqual(["s1", "s3"]);
+  await r.unmount();
+});
+
+test("shows live tool names only on the row of the streaming activity", async () => {
+  const [first, second] = steps(2).map((step, index) => ({ ...step, activity_id: `A${index}` }));
+  const render = (activityId: string) =>
+    renderComponent(
+      <TraceView
+        steps={[first, second]}
+        selection={null}
+        onSelectStep={() => {}}
+        asOf={null}
+        liveToolCalls={{ activityId, names: "search" }}
+      />,
+    );
+  const matching = await render("A1");
+  const rows = matching.container.querySelectorAll("[data-trace-row]");
+  expect(rows[0].textContent).not.toContain("toolCallsStarted");
+  expect(rows[1].textContent).toContain("toolCallsStarted");
+  await matching.unmount();
+  const unrelated = await render("other");
+  expect(unrelated.container.textContent).not.toContain("toolCallsStarted");
+  await unrelated.unmount();
+});
+
+test("hides live tool names once the matching step is terminal", async () => {
+  for (const status of ["completed", "failed"] as const) {
+    const [step] = steps(1).map((item) => ({ ...item, activity_id: "A0", status }));
+    const r = await renderComponent(
+      <TraceView
+        steps={[step]}
+        selection={null}
+        onSelectStep={() => {}}
+        asOf={null}
+        liveToolCalls={{ activityId: "A0", names: "search" }}
+      />,
+    );
+    expect(r.container.textContent).not.toContain("toolCallsStarted");
+    await r.unmount();
+  }
+});

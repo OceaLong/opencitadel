@@ -32,6 +32,8 @@ from app.domain.models.scope import OwnerScope, Principal
 from app.domain.runtime_policy.snapshot import derive_run_policy_snapshot
 
 KERNEL = AuthorizationContext.system("execution-kernel")
+# Suite modes whose Runs replay a published recording (replay_full adds the cassette).
+_RECORDED_MODES = frozenset({"recorded", "replay_full"})
 
 
 @dataclass(frozen=True)
@@ -240,7 +242,12 @@ class Scheduler:
                 suite_version_id=suite.id,
                 policy_pair=pair,
             )
-            availability = await repo.budget_availability(claim["id"], config)
+            # replay_full sends are served from the cassette: no budget is reserved.
+            availability = (
+                "ready"
+                if suite.mode == "replay_full"
+                else await repo.budget_availability(claim["id"], config)
+            )
             if availability != "ready":
                 await repo.update_result(
                     scope,
@@ -380,7 +387,7 @@ class Scheduler:
                     )
                     if await repo.unknown_effect(scope, row["run_id"], include_unresolved=True):
                         raise ValueError("retry_effect_unresolved")
-                    if suite.mode == "recorded":
+                    if suite.mode in _RECORDED_MODES:
                         await prepare_replay_binding(
                             work,
                             scheduler.suites,
@@ -392,6 +399,7 @@ class Scheduler:
                             recording_version_id=recording_for_configuration(suite, config),
                             policy_pair=pair,
                             policy_snapshot=snapshot,
+                            replay_full=suite.mode == "replay_full",
                         )
                     else:
                         from app.application.evaluation.environment_admission import (
@@ -453,7 +461,7 @@ class Scheduler:
         await self.admission.admit(
             family=RunFamily(config.selection.mode),
             source_entity_type="evaluation_recorded_case"
-            if suite.mode == "recorded"
+            if suite.mode in _RECORDED_MODES
             else "evaluation_isolated_case",
             source_entity_id=str(row["id"]) + ":" + str(row["attempt"]),
             owner_scope=scope,
@@ -637,8 +645,14 @@ class Scheduler:
                         and str(row["config_version_id"]) == lease["case_slot"]["config_version"]
                         and row["repetition"] + 1 == lease["case_slot"]["repeat"]
                     ]
-                    if matching and all(
-                        row["execution_status"] in TERMINAL_EXECUTION for row in matching
+                    if (
+                        matching
+                        and all(row["execution_status"] in TERMINAL_EXECUTION for row in matching)
+                        # Decision 13: a delegated child shares the case's lease;
+                        # cleanup waits until every Run bound to it is done.
+                        and not await work.evaluation_environment.lease_runs_active(
+                            scope, lease["id"]
+                        )
                     ):
                         cleaned = await self.environments.cleanup_in_uow(work, scope, lease["id"])
                         states.append(cleaned.state)

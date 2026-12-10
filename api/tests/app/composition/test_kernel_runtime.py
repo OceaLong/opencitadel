@@ -33,6 +33,32 @@ async def test_kernel_runtime_contains_execution_services_only(
     monkeypatch.setattr(cookie_module, "AuthCookieManager", reject_api_security)
     monkeypatch.setattr(csrf_module, "CsrfService", reject_api_security)
     monkeypatch.setattr(oauth_module, "OAuthClients", reject_api_security)
+    # The evidence signing key (and its preset) exists in the API process only:
+    # even with a preset in the environment the kernel never loads or decodes it.
+    import core.config as config_module
+
+    monkeypatch.setenv("EVIDENCE_SIGNING_PRIVATE_KEY_B64", "AAAA" * 11)
+    monkeypatch.setenv("EVIDENCE_SIGNING_KEY_ID", "kernel-must-not-read")
+
+    def reject_signing_key(*_args, **_kwargs):
+        raise AssertionError("kernel touched the evidence signing key")
+
+    monkeypatch.setattr(config_module, "load_evidence_signing_settings", reject_signing_key)
+    monkeypatch.setattr(config_module, "evidence_signing_private_key", reject_signing_key)
+    monkeypatch.setattr(config_module, "EvidenceSigningSettings", reject_signing_key)
+    monkeypatch.setattr(
+        "app.composition.evidence_signing.build_evidence_signing_keyring", reject_signing_key
+    )
+    import app.composition.kernel as kernel_module
+
+    built_shared = []
+    original_build_shared = kernel_module.build_shared_services
+
+    def record_shared(*args, **kwargs):
+        built_shared.append(original_build_shared(*args, **kwargs))
+        return built_shared[-1]
+
+    monkeypatch.setattr(kernel_module, "build_shared_services", record_shared)
 
     async def fake_execution_guard(**kwargs):
         return object()
@@ -114,6 +140,7 @@ async def test_kernel_runtime_contains_execution_services_only(
         assert physical_starts == [settings]
         assert environment_starts == [settings]
         assert isinstance(runtime.execution, ExecutionKernelRuntime)
+        assert [shared.evidence_signing_keyring for shared in built_shared] == [None]
         assert len(capability_starts) == 1
         publisher = capability_starts[0]
         assert runtime.execution._activities._definitions is publisher.definitions
@@ -126,6 +153,10 @@ async def test_kernel_runtime_contains_execution_services_only(
         assert maintenance[0][1] is runtime.execution
         assert callable(maintenance[0][1].handle)
         assert runtime.execution._activities._content_writer is not None
+        # Claims and lease heartbeats use their own pool, sized to the concurrency.
+        lease_pool = runtime.execution._activities._store._session_factory.kw["bind"].pool
+        assert lease_pool.size() == activity_concurrency + 1
+        assert lease_pool._recycle == settings.postgres_pool_recycle_seconds
         assert isinstance(runtime.sandbox_factory, SandboxFactory)
         assert runtime.resources.role is ProcessRole.EXECUTION_KERNEL
         assert runtime.scheduler_service._policy_reader is runtime.policy_reader
@@ -139,8 +170,10 @@ async def test_kernel_runtime_contains_execution_services_only(
             "patrol.validate",
             "remediation.execute",
             "retrieval.search",
+            "safety.classify",
             "tool.call",
             "tool.intent_refresh",
+            "tool.preview",
         )
         model_handler = runtime.execution.activity_registry.resolve("model.call")
         compact_handler = runtime.execution.activity_registry.resolve("context.compact")
@@ -267,3 +300,19 @@ def test_inbox_keeps_stable_cancellation_when_no_planner_definition_is_available
     assert schemas[0].name == "CancelRun"
     assert schemas[0].minimum == 1
     assert schemas[0].maximum == RunAggregate().command_registry.latest_version("CancelRun")
+
+
+def test_model_call_handler_receives_the_replay_runtime(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import app.composition.kernel as kernel
+    from app.application.execution.activities.model_call import ModelCallActivityHandler
+
+    handlers = []
+    monkeypatch.setattr(kernel, "create_activity_registry", lambda *items: handlers.extend(items))
+    shared = MagicMock()
+    shared.context_runtime.handlers.return_value = ()
+    replay = object()
+    kernel._build_activity_registry(shared, replay=replay)
+    [model_call] = [item for item in handlers if isinstance(item, ModelCallActivityHandler)]
+    assert model_call._replay_runtime is replay

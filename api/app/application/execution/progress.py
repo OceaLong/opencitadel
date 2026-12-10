@@ -25,11 +25,14 @@ class ActivityProgressRecord(BaseModel):
     generation: int = Field(ge=0)
     claim_generation: int = Field(ge=1)
     sequence: int = Field(ge=1)
-    kind: Literal["step", "message"]
+    kind: Literal["step", "message", "text_delta", "stream_reset", "tool_calls_started"]
     phase: Annotated[str, Field(min_length=1, max_length=64)] | None = None
     status: Literal["started", "completed"] | None = None
     progress: int = Field(ge=0, le=100)
     message: Annotated[str, Field(max_length=1024)] = ""
+    # Streamed model text (``text_delta`` only): per-Activity order and one bounded slice.
+    seq: int | None = Field(default=None, ge=0)
+    text: str | None = Field(default=None, max_length=4096)
     owner_user_id: str | None
     team_id: str | None
     source_entity_type: str | None = None
@@ -40,6 +43,9 @@ class ActivityProgressRecord(BaseModel):
     def _exactly_one_owner_scope(self) -> ActivityProgressRecord:
         if (self.owner_user_id is None) == (self.team_id is None):
             raise ValueError("exactly one of owner_user_id or team_id is required")
+        streamed = (self.seq is not None, self.text is not None)
+        if streamed != ((True, True) if self.kind == "text_delta" else (False, False)):
+            raise ValueError("text_delta requires seq and text; other kinds carry neither")
         return self
 
     @property

@@ -64,6 +64,10 @@ jobs:
             context: sandbox
             file: sandbox/Dockerfile
             target: ""
+          - name: mcp-runner
+            context: mcp-runner
+            file: mcp-runner/Dockerfile
+            target: ""
           - name: ops-collector
             context: ops-collector
             file: ops-collector/Dockerfile
@@ -136,6 +140,10 @@ jobs:
           - name: sandbox
             context: sandbox
             file: sandbox/Dockerfile
+            target: ""
+          - name: mcp-runner
+            context: mcp-runner
+            file: mcp-runner/Dockerfile
             target: ""
           - name: ops-collector
             context: ops-collector

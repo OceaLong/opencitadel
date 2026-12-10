@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from sqlalchemy import case, func, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.application.execution.content_sanitization import sanitize_content
 from app.application.execution.progress import ActivityProgressRecord
 from app.application.execution.view_facts import safe_text
 from app.domain.models.authorization import AuthorizationContext
@@ -22,6 +24,38 @@ from app.infrastructure.security.db_authorization import configure_session_autho
 logger = logging.getLogger(__name__)
 
 _TERMINAL_BUILD_STATUSES = ("completed", "failed", "cancelled")
+# Streamed model text may echo provider API keys, which the shared free-text
+# scrub (bearer / k=v / JWT shapes) does not recognise on their own.
+_PROVIDER_KEY = re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{8,}|\bAIza[0-9A-Za-z_-]{20,}")
+# Stream kinds share the step progress projection; their text never enters it.
+_STREAM_KINDS = frozenset({"text_delta", "stream_reset", "tool_calls_started"})
+
+
+def _public_text(text: str | None) -> str | None:
+    if text is None:
+        return None
+    return _PROVIDER_KEY.sub("***REDACTED***", sanitize_content(text))
+
+
+def progress_payload(record: ActivityProgressRecord) -> dict:
+    """Public feed body for one progress report; free text is sanitized here."""
+    payload = {
+        "event_id": str(record.event_id),
+        "created_at": int(record.occurred_at.timestamp()),
+        "schema_version": 1,
+        "visibility": "user",
+        "channel": "ui",
+        "persist": True,
+        "activity_id": str(record.activity_id),
+        "kind": record.kind,
+        "phase": safe_text(record.phase, 64),
+        "status": record.status,
+        "progress": record.progress,
+        "message": safe_text(record.message),
+    }
+    if record.kind == "text_delta":
+        payload.update(seq=record.seq, text=_public_text(record.text))
+    return payload
 
 
 class PostgresActivityProgressSink:
@@ -43,24 +77,14 @@ class PostgresActivityProgressSink:
         self._authorization = authorization
 
     async def record(self, record: ActivityProgressRecord) -> bool:
-        payload = {
-            "event_id": str(record.event_id),
-            "created_at": int(record.occurred_at.timestamp()),
-            "schema_version": 1,
-            "visibility": "user",
-            "channel": "ui",
-            "persist": True,
-            "activity_id": str(record.activity_id),
-            "kind": record.kind,
-            "phase": safe_text(record.phase, 64),
-            "status": record.status,
-            "progress": record.progress,
-            "message": safe_text(record.message),
-        }
+        streamed = record.kind in _STREAM_KINDS
         try:
+            payload = progress_payload(record)
             async with self._session_factory() as session:
                 await configure_session_authorization(session, self._authorization)
-                observation = await observe_progress(session, record)
+                observation = await observe_progress(
+                    session, record.model_copy(update={"kind": "step"}) if streamed else record
+                )
                 if not observation.new_source:
                     await session.commit()
                     return True
@@ -83,7 +107,7 @@ class PostgresActivityProgressSink:
                     )
                     .on_conflict_do_nothing(index_elements=["event_id"])
                 )
-                if observation.public_payload.get("applied", True):
+                if not streamed and observation.public_payload.get("applied", True):
                     await self._update_build(session, record)
                 await session.commit()
             return True
@@ -126,4 +150,4 @@ class PostgresActivityProgressSink:
         )
 
 
-__all__ = ["PostgresActivityProgressSink"]
+__all__ = ["PostgresActivityProgressSink", "progress_payload"]

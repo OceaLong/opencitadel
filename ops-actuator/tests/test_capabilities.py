@@ -1,6 +1,6 @@
 """Mirrors ops-collector/tests/test_capabilities.py, adapted for the
-actuator's 6-tool surface (capabilities, recovery + 3 registered write
-actions) and its non-read-only annotations.
+actuator's 7-tool surface (capabilities, recovery, read-only plan + 3
+registered write actions) and its non-read-only annotations.
 """
 
 import asyncio
@@ -13,11 +13,11 @@ from opencitadel_ops_actuator.capabilities import (
 from opencitadel_ops_actuator.server import create_server
 
 
-def test_manifest_has_six_tools_and_deterministic_hash():
+def test_manifest_has_seven_tools_and_deterministic_hash():
     first = capability_manifest("demo")
     second = capability_manifest("demo")
     assert first == second
-    assert len(first["enabled_tools"]) == 6
+    assert len(first["enabled_tools"]) == 7
     assert set(first["enabled_tools"]) == set(TOOL_INPUT_MODELS)
     assert first["overall_capability_hash"] == second["overall_capability_hash"]
 

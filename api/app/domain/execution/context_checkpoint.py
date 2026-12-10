@@ -41,6 +41,9 @@ class ContextCheckpoint(DefinitionValue):
             raise ValueError("CONTEXT_CHECKPOINT_SOURCE_MISMATCH")
         if any(item.scope_key != self.boundary.scope_key for item in self.original_closure):
             raise ValueError("CONTEXT_CHECKPOINT_SCOPE_MISMATCH")
+        # Provider reasoning is round-local; a checkpoint outlives its round.
+        if any(item.kind == "reasoning" for item in self.original_closure):
+            raise ValueError("CONTEXT_CHECKPOINT_SOURCE_MISMATCH")
         closure = {item.source_id: item for item in self.original_closure}
         nested = {
             item.source_id: item for summary in self.summaries for item in summary.original_closure

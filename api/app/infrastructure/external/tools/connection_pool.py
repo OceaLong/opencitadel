@@ -15,6 +15,12 @@ import time
 from datetime import timedelta
 
 from app.application.ports.crypto import OutboundNetworkPolicy
+from app.application.ports.mcp_ports import (
+    McpInputRequestPort,
+    McpNegotiationStore,
+    current_mcp_invocation,
+)
+from app.application.ports.mcp_runner import McpRunnerLauncher
 from app.domain.models.integration_runtime import A2ARuntime, MCPRuntime
 from app.domain.runtime_policy import ActivityExecutionPolicy
 from app.domain.utils.integration_filter import (
@@ -22,7 +28,7 @@ from app.domain.utils.integration_filter import (
     filter_enabled_mcp_runtime,
 )
 from app.infrastructure.external.tools.a2a_client import A2AClientManager
-from app.infrastructure.external.tools.mcp_client import MCPClientManager
+from app.infrastructure.external.tools.mcp_client import MCPClientManager, MCPCredentialResolver
 from app.infrastructure.security.outbound_http import DEFAULT_OUTBOUND_NETWORK_POLICY
 
 logger = logging.getLogger(__name__)
@@ -67,13 +73,16 @@ class _BaseConnectionPool:
     def _filter(self, runtime):
         raise NotImplementedError
 
+    def _fingerprint(self, filtered, policy: ActivityExecutionPolicy) -> str:
+        return _config_fingerprint(filtered, policy)
+
     def _create_manager(self, filtered, policy: ActivityExecutionPolicy):
         raise NotImplementedError
 
     def try_get_cached(self, runtime, *, policy: ActivityExecutionPolicy):
         """Return a warm pool manager without connecting."""
         filtered = self._filter(runtime)
-        fingerprint = _config_fingerprint(filtered, policy)
+        fingerprint = self._fingerprint(filtered, policy)
         entry = self._entries.get(fingerprint)
         if entry and entry.manager is not None:
             entry.last_used = time.monotonic()
@@ -89,7 +98,7 @@ class _BaseConnectionPool:
 
     async def acquire(self, runtime, *, policy: ActivityExecutionPolicy):
         filtered = self._filter(runtime)
-        fingerprint = _config_fingerprint(filtered, policy)
+        fingerprint = self._fingerprint(filtered, policy)
         async with self._lock:
             entry = self._entries.get(fingerprint)
             if entry is None:
@@ -163,6 +172,58 @@ class MCPConnectionPool(_BaseConnectionPool):
 
     _kind = "MCP"
 
+    def __init__(
+        self,
+        *,
+        outbound_policy: OutboundNetworkPolicy = DEFAULT_OUTBOUND_NETWORK_POLICY,
+        credential_resolver: MCPCredentialResolver | None = None,
+        stdio_in_process: bool = False,
+        runner_launcher: McpRunnerLauncher | None = None,
+    ) -> None:
+        super().__init__(outbound_policy=outbound_policy)
+        # stdio servers: mcp-runner launcher, or in-process (development only).
+        self._stdio_in_process = stdio_in_process
+        self._runner_launcher = runner_launcher
+        # Fingerprints hash the runtime (references only); credentials are
+        # resolved by each manager at connection time.
+        self._credential_resolver = credential_resolver
+        # Kernel only (P3-10): where server-initiated input requests go.
+        self._input_requests: McpInputRequestPort | None = None
+        # Kernel only (P3-10): where each session's negotiation is recorded.
+        self._negotiation_store: McpNegotiationStore | None = None
+
+    def bind_negotiation_store(self, store: McpNegotiationStore) -> None:
+        """Record the negotiation of sessions opened from now on in ``store``."""
+        self._negotiation_store = store
+
+    def bind_input_requests(self, port: McpInputRequestPort) -> None:
+        """Route elicitation of managers created from now on to ``port``."""
+        if self._entries:
+            # A manager created before the binding would offer no elicitation
+            # while later ones do: bind once, before any connection.
+            raise RuntimeError("MCP input requests must be bound before any manager is created")
+        self._input_requests = port
+
+    @property
+    def input_requests_bound(self) -> bool:
+        return self._input_requests is not None
+
+    def _fingerprint(self, filtered, policy: ActivityExecutionPolicy) -> str:
+        """With elicitation, sessions are per owner scope (team or user).
+
+        One session serves one call at a time, so a shared global integration
+        must not let one tenant's pending request block another tenant's calls.
+        Acquires with no bound invocation (catalog listing, previews, patrol)
+        share one ``-`` bucket: a request raised there has no invocation to
+        bind to and is always declined, so nobody waits on a requester there.
+        """
+        base = _config_fingerprint(filtered, policy)
+        if self._input_requests is None:
+            return base
+        invocation = current_mcp_invocation()
+        scope = invocation.scope_key if invocation is not None else None
+        return hashlib.sha256(f"{base}:{scope or '-'}".encode()).hexdigest()
+
     def _filter(self, runtime: MCPRuntime) -> MCPRuntime:
         return filter_enabled_mcp_runtime(runtime)
 
@@ -176,7 +237,21 @@ class MCPConnectionPool(_BaseConnectionPool):
             connect_timeout=timedelta(seconds=policy.mcp_connect_timeout_seconds),
             tool_timeout=timedelta(seconds=policy.tool_timeout_seconds),
             outbound_policy=self._outbound_policy,
+            credential_resolver=self._credential_resolver,
+            input_requests=self._input_requests,
+            negotiation_store=self._negotiation_store,
+            stdio_in_process=self._stdio_in_process,
+            runner_launcher=self._runner_launcher,
         )
+
+    async def release_stale(self, max_idle_seconds: float = _POOL_TTL_SECONDS) -> None:
+        await super().release_stale(max_idle_seconds)
+        if self._runner_launcher is not None:
+            # Runners released by the managers just cleaned up, idle long enough.
+            try:
+                await self._runner_launcher.reap_idle()
+            except Exception as exc:  # noqa: BLE001 - runners also exit when idle
+                logger.warning("mcp-runner reap failed: %s", type(exc).__name__)
 
 
 class A2AConnectionPool(_BaseConnectionPool):

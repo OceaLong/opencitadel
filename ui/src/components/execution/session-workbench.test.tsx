@@ -246,6 +246,37 @@ test("actual session composition exposes workbench and independent existing appr
   await unmount();
 });
 
+test("the conversation approval bar declines with feedback by default", async () => {
+  mocks.selection = parseSelection("run=r").selection;
+  const { container, unmount } = await renderComponent(<SessionDetailView sessionId="s" />);
+  const decline = [...container.querySelectorAll("button")].find(
+    (b) => b.textContent === "declineWithFeedback",
+  );
+  expect(decline).toBeDefined();
+  await act(async () => decline!.click());
+  const feedback = container.querySelector(
+    'textarea[aria-label="feedbackLabel"]',
+  ) as HTMLTextAreaElement;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set?.call(
+      feedback,
+      "Use staging",
+    );
+    feedback.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const submit = [...container.querySelectorAll("form button[type=submit]")].find(
+    (b) => b.textContent === "declineSubmit",
+  ) as HTMLButtonElement;
+  await act(async () => submit.click());
+  expect(mocks.command).toHaveBeenCalledWith(
+    "a",
+    "declined_with_feedback",
+    "Use staging",
+    expect.anything(),
+  );
+  await unmount();
+});
+
 test("desktop context is reachable and auditor and old-run commands remain read only", async () => {
   mocks.context = true;
   mocks.role = "auditor";

@@ -1,6 +1,8 @@
 """One caller UoW joins C1/C2 authority, F07 receipt and physical budget intent."""
 
+import logging
 from dataclasses import dataclass
+from decimal import Decimal
 
 from sqlalchemy import text
 
@@ -27,6 +29,43 @@ from app.infrastructure.repositories.db_evaluation_execution_repository import (
     DBEvaluationExecutionRepository,
 )
 from app.infrastructure.repositories.db_execution_usage_repository import DBExecutionUsageRepository
+
+# Only evaluation sends keep a response body (cassette source); production never.
+_CAPTURED_PURPOSES = frozenset({"evaluation_subject", "evaluation_judge"})
+_logger = logging.getLogger(__name__)
+
+
+async def _capture_response(work, scope, identity, response):
+    """Derived cassette evidence: its failure never fails the settlement."""
+    try:
+        async with work.db_session.begin_nested():
+            await work.evaluation_recording.capture_response(scope, identity, response)
+    except Exception as exc:  # noqa: BLE001 - settlement stays authoritative
+        # Statement errors carry bound parameters (the body); log the type only.
+        _logger.warning("evaluation response capture failed: %s", type(exc).__name__)
+
+
+async def _replayed_send(work, scope, run_id, request):
+    """True only for a send the cassette serves; fails closed before any real send.
+
+    A replay_full Run promises zero provider sends. Only a MODEL_CALL send with an
+    active ReplayTransport (installed by ModelCallActivityHandler) is served from
+    the cassette; every other physical send of such a Run (context summaries,
+    auxiliary calls, a model call without transport) is rejected here, in
+    before_send, so the provider is never contacted. A transport outside a
+    replay_full Run is equally refused: its usage would be booked as replayed.
+    """
+    from app.application.ports.inference_dispatch import current_replay_transport
+    from app.domain.evaluation.errors import ReplayMismatch
+
+    replay = await work.evaluation_recording.binding(scope, run_id)
+    replay_full = bool(replay) and (replay.get("admission") or {}).get("replay_full") is True
+    transport = current_replay_transport.get() is not None
+    if replay_full != transport or (
+        replay_full and request.activity_type != activity_types.MODEL_CALL
+    ):
+        raise ReplayMismatch("replay_send_not_replayable")
+    return replay_full
 
 
 @dataclass(frozen=True)
@@ -186,7 +225,14 @@ class DurableBudgetDispatchService:
         repo = DBEvaluationExecutionRepository(work.db_session)
         binding = await repo.controls.binding(scope, context.run.run_id)
         if binding is None:
+            from app.application.ports.inference_dispatch import current_replay_transport
             from app.infrastructure.execution.ordinary_budget_dispatch import reserve_ordinary
+
+            if current_replay_transport.get() is not None:
+                from app.domain.evaluation.errors import ReplayMismatch
+
+                # Cassette sends exist only for budget-bound replay_full Runs.
+                raise ReplayMismatch("replay_send_not_replayable")
 
             return await reserve_ordinary(
                 work,
@@ -201,6 +247,7 @@ class DurableBudgetDispatchService:
                 summary_validator=self.summary_validator,
                 model_validator=self.model_validator,
             )
+        replayed = await _replayed_send(work, scope, context.run.run_id, request)
         scope = (
             OwnerScope.team(binding.requester["user_id"], scope.team_id) if scope.team_id else scope
         )
@@ -232,6 +279,10 @@ class DurableBudgetDispatchService:
         lineage = await work.evaluation_lineage.assert_current(scope, binding.run_id)
         if lineage is None:
             raise ValueError("budget_logical_lineage_unavailable")
+        # Logical model rounds are keyed by the lineage root so a replacement Run
+        # continues its predecessor's attempt count. A delegated child shares its
+        # parent's root but runs its own rounds: it keys them by its own Run.
+        logical_root = binding.run_id if binding.delegated else lineage["root_run_id"]
         judge = None
         compact = request.activity_type == activity_types.CONTEXT_COMPACT
         if binding.purpose == "evaluation_judge" and not compact:
@@ -241,13 +292,13 @@ class DurableBudgetDispatchService:
             if payload.get("tools") or payload.get("functions"):
                 raise ValueError("judge_tools_forbidden")
         logical_id = (
-            require_summary_lineage(state, request, root_run_id=lineage["root_run_id"])
+            require_summary_lineage(state, request, root_run_id=logical_root)
             if compact
             else logical_model_invocation(
                 state,
                 request.activity_id,
                 request.generation,
-                root_run_id=lineage["root_run_id"],
+                root_run_id=logical_root,
                 judge_protocol=judge["protocol"] if judge else None,
             )
         )
@@ -314,7 +365,12 @@ class DurableBudgetDispatchService:
             )
             resolved = {**(resolved or {}), "context_manifest": detail}
         profile = BudgetProfile.model_validate(candidate["profile"])
-        bound = profile.bound(payload, output=candidate["output"])
+        bound = profile.bound(
+            payload,
+            output=candidate["output"],
+            reasoning_passthrough=(candidate.get("capabilities") or {}).get("reasoning_passthrough")
+            is True,
+        )
         principal = Principal.model_validate(binding.requester)
         demand = BudgetDemandFactory(
             policy,
@@ -347,12 +403,14 @@ class DurableBudgetDispatchService:
             }
         )
         # Lock physical pools before the F07 activity/claim and allocation locks.
-        await work.evaluation_budget.lock_capacity(str(request.activity_id), demand)
+        # A replay_full send is served from the cassette: it occupies no pool.
+        if not replayed:
+            await work.evaluation_budget.lock_capacity(str(request.activity_id), demand)
         await work.db_session.execute(
             text(
                 "INSERT INTO evaluation_model_logical_calls(id,run_id,scope_key) VALUES(:id,:run,:scope) ON CONFLICT DO NOTHING"
             ),
-            {"id": logical_id, "run": lineage["root_run_id"], "scope": demand.scope},
+            {"id": logical_id, "run": logical_root, "scope": demand.scope},
         )
         sends = await work.db_session.scalar(
             text("SELECT sends FROM evaluation_model_logical_calls WHERE id=:id FOR UPDATE"),
@@ -382,8 +440,12 @@ class DurableBudgetDispatchService:
             configuration_id=config,
             request_snapshot=request_snapshot(payload),
             activity_type=request.activity_type,
+            replayed=replayed,
         )
-        result = await work.evaluation_budget.reserve(identity, demand)
+        # replay_full: recorded usage only, never an evaluation budget reservation.
+        result = (
+            {"fresh": True} if replayed else await work.evaluation_budget.reserve(identity, demand)
+        )
         await work.db_session.execute(
             text("UPDATE evaluation_model_logical_calls SET sends=sends+1 WHERE id=:id"),
             {"id": logical_id},
@@ -394,11 +456,12 @@ class DurableBudgetDispatchService:
         from app.domain.evaluation.budget import BudgetDemand
         from app.infrastructure.repositories.db_resource_pin_repository import scope_params
 
+        # A replayed dispatch has no reservation: its demand is None.
         evidence = (
             (
                 await work.db_session.execute(
                     text(
-                        "SELECT r.demand,d.configuration_id,c.body FROM evaluation_budget_reservations r JOIN execution_model_dispatches d ON d.call_identity=CAST(r.call_identity AS text) AND d.scope_key=r.scope_key JOIN execution_configurations c ON c.id=d.configuration_id AND c.scope_key=d.scope_key WHERE r.scope_key=:scope AND r.call_identity=:id"
+                        "SELECT r.demand,d.configuration_id,d.replayed,c.body,c.purpose FROM execution_model_dispatches d JOIN execution_configurations c ON c.id=d.configuration_id AND c.scope_key=d.scope_key LEFT JOIN evaluation_budget_reservations r ON CAST(r.call_identity AS text)=d.call_identity AND r.scope_key=d.scope_key WHERE d.scope_key=:scope AND d.call_identity=:id"
                     ),
                     {**scope_params(scope), "id": identity},
                 )
@@ -406,30 +469,40 @@ class DurableBudgetDispatchService:
             .mappings()
             .one_or_none()
         )
-        if evidence is None:
+        if evidence is None or (evidence["demand"] is None) != evidence["replayed"]:
             raise ValueError("budget_dispatch_unavailable")
+        if evidence["replayed"]:
+            return None, evidence
         return BudgetDemand.model_validate(evidence["demand"]), evidence
 
     async def mark_unknown(self, scope, identity):
         async with self.uow_factory(self.authorization) as work:
             demand, _ = await self._evidence(work, scope, identity)
+            if demand is None:
+                return None  # a cassette send has no provider effect to leave unknown
             result = await work.evaluation_budget.mark_unknown(identity, demand)
             await work.commit()
             return result
 
-    async def after_completion(self, scope, identity, revision):
+    async def after_completion(self, scope, identity, revision, *, response=None, rejection=None):
         from app.infrastructure.external.llm.base_llm import normalize_usage
 
-        return await self.after_send(scope, identity, normalize_usage(None), revision)
+        if rejection is not None:
+            response = {"rejection": rejection}
+        return await self.after_send(
+            scope, identity, normalize_usage(None), revision, response=response
+        )
 
-    async def after_send(self, scope, identity, usage, revision):
+    async def after_send(self, scope, identity, usage, revision, *, response=None):
         from app.domain.evaluation.budget import BudgetSettlement
         from app.domain.models.execution_usage import content_revision
 
         async with self.uow_factory(self.authorization) as work:
             demand, evidence = await self._evidence(work, scope, identity)
             price = PriceSnapshot.model_validate(evidence["body"]["price"])
-            cost = price.cost(usage)
+            replayed = evidence["replayed"]
+            # Replay keeps the recorded usage but charges nothing: cost is zero.
+            cost = Decimal(0) if replayed else price.cost(usage)
             fact = {
                 "call_identity": identity,
                 "usage": usage,
@@ -439,6 +512,8 @@ class DurableBudgetDispatchService:
                 "configuration_id": evidence["configuration_id"],
                 "cost_usd": str(cost) if cost is not None else None,
             }
+            if replayed:
+                fact["replayed"] = True
             counts = [
                 usage.get(key) for key in ("prompt_tokens", "completion_tokens", "total_tokens")
             ]
@@ -453,11 +528,14 @@ class DurableBudgetDispatchService:
             )
             # Late original evidence is authorized as kernel settlement, not a
             # new user action. Unknown categories retain their original holds.
-            await work.evaluation_budget.settle(
-                identity,
-                demand,
-                BudgetSettlement(tokens=tokens, money=cost, evidence=content_revision(fact)),
-            )
+            if not replayed:
+                await work.evaluation_budget.settle(
+                    identity,
+                    demand,
+                    BudgetSettlement(tokens=tokens, money=cost, evidence=content_revision(fact)),
+                )
             await DBExecutionUsageRepository(work.db_session).record(scope, identity, fact)
+            if response is not None and evidence["purpose"] in _CAPTURED_PURPOSES:
+                await _capture_response(work, scope, identity, response)
             await work.commit()
             return fact

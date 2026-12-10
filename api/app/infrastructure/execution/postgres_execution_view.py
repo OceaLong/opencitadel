@@ -305,6 +305,21 @@ class PostgresExecutionView:
             raise ViewNotFound("run does not exist")
         return dict(row)
 
+    async def tool_exposure(self, session, scope, run_id):
+        from app.infrastructure.execution.postgres_tool_exposure import read_tool_exposure
+
+        return await read_tool_exposure(session, run_id)
+
+    async def delegations(self, session, scope, run_id):
+        from app.infrastructure.execution.postgres_delegations import read_delegations
+
+        return await read_delegations(session, run_id)
+
+    async def run_plan(self, session, scope, run_id):
+        from app.infrastructure.execution.postgres_run_plans import read_run_plan
+
+        return await read_run_plan(session, run_id)
+
     async def production_observation(self, session, scope, boundary, event_id, formal_position):
         row = (
             await session.execute(
@@ -868,6 +883,19 @@ class PostgresExecutionView:
             ],
             selected,
             [StoredKeyEvent(r.boundary, r.kinds) for r in reversed(key_events)],
+        )
+
+    async def root_run_id(self, session, scope, run_id):
+        """Trace root over the Run projection (same bounded walk as the projector)."""
+        from app.infrastructure.execution.root_run_resolver import (
+            follow_parent_chain,
+            projected_parent,
+        )
+
+        return await follow_parent_chain(
+            run_id,
+            await projected_parent(session, run_id),
+            parent_of=lambda parent: projected_parent(session, parent),
         )
 
     async def first_replayable(self, session, scope, boundary):

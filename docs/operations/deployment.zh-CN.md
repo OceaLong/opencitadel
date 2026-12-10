@@ -135,9 +135,51 @@ Marker，并在关闭时删除。Readiness 还会校验 Runtime Policy、Schema 
 Compose 将 Docker 访问隔离在 `opencitadel-sandbox-broker`。API 和内核只拿到窄化、
 Token 认证的 HTTP 端点，不接触 Docker Socket。Quickstart 自动检测原生 Linux 的
 Socket Group；特殊 Daemon 可显式覆盖 `DOCKER_SOCK_GID`。Kubernetes 使用执行内核专用 ServiceAccount 与受限 Sandbox Pod RBAC。
-保持 Squid 沙箱 Egress Proxy 开启；当前静态配置使用私网/元数据黑名单与 Safe_ports，并没有域名 Allowlist。每个沙箱的数据面 Token 在 API 与内核两侧派生为
+保持 Squid 沙箱 Egress Proxy 开启。每个沙箱的数据面 Token 在 API 与内核两侧派生为
 `HMAC(SANDBOX_TOKEN_SEED, sandbox_id)`；Seed 绝不进入沙箱容器，任何副本都能无共享 Token 状态
 地重新附着并认证。
+
+### 沙箱出站允许清单
+
+代理始终先拒绝不安全端口、443/8443 以外的 CONNECT、本地与元数据域名，以及私网、链路本地、
+基准测试段（`198.18.0.0/15`）与元数据地址段（解析到这些地址段的域名同样拒绝）。其余由部署全局
+Operations Policy `egress_proxy.mode` 决定：
+
+- `denylist`（默认，与原行为一致）：其他目的地放行。
+- `allowlist`：只放行 `source_access.url_allowlist` 中的域名及其子域，其余拒绝；列表为空即全部
+  拒绝。此时每一项必须是普通 DNS 名（IDNA 转 punycode；IP 字面量、端口、URL 以及除前缀
+  `*.`/`.` 之外的通配在发布策略时即被拒绝）。同一列表也约束知识库网页来源。
+
+允许清单条目必须是普通 DNS 名。发布策略时拒绝：IP 字面量及形似 IP 的名字（末级 label 为纯数字或
+`0x…`）、端口、URL、除前缀 `*.`/`.` 之外的通配、IDNA 映射会改变原输入的名字（`ß`、全角或兼容字符）、
+以及本身是公共后缀的条目。公共后缀检查只用内置的常见多级后缀小表（`co.uk`、`com.cn`、`com.au`、
+`github.io` 等），不是完整 Public Suffix List：其他共享后缀下的条目需人工审核。
+
+API 把该模式渲染为 `allowlist.conf` 并发布到 `/etc/squid/opencitadel.d`：Compose 通过
+`squid-conf-d` 卷共享（API 设 `EGRESS_POLICY_PUBLISHER=file`、`EGRESS_POLICY_CONF_DIR`）；Helm 使用
+`<release>-egress-proxy-allowlist` ConfigMap（见 Chart README；kubelet 传播延迟约 1 分钟）。API 在启动、
+每次发布 Operations Policy 以及每约 5 分钟（带抖动）原子写入，使 Helm 回滚、手工修改或 GitOps 同步造成的
+漂移自动恢复；渲染结果不变则不写。已存文件来自比本 API 更高的策略版本时，仅当数据库 head 不低于该版本才保留；
+数据库恢复后以 head 为准。拒绝、写入与失败均记日志并审计为 `runtime_policy.egress_proxy.publish`
+（trigger、模式、原模式、结果、版本）。
+
+Squid 不直接读取发布文件。代理入口脚本（`deploy/squid/entrypoint.sh`）每 `EGRESS_CONF_POLL_SECONDS`
+秒（默认 5）检查它：复制、逐行按严格语法校验（注释、`http_access allow|deny all`、允许清单 `acl`/`allow`
+行且域名为 LDH；仅可打印 ASCII，禁止反斜杠）、执行 `squid -k parse`，通过后才安装为
+`/tmp/opencitadel-egress/allowlist.conf`（`squid.conf` include 的路径）并发送 SIGHUP。被拒绝的文件记
+`ERROR` 日志，原配置继续生效。启动时若尚无有效发布（无文件，或文件未通过校验——否则会让 Squid 崩溃循环），
+生效的是 `EGRESS_PROXY_MODE` 种子（Compose 环境变量，默认 `denylist`；Helm 为 `egressProxy.mode`）：
+`allowlist` 种子为 `deny all`（fail-closed），只有 `denylist` 种子为 `allow all`。应与 Operations Policy
+模式保持一致。若无法向 Squid 发信号，入口脚本记 `ERROR` 并在 `/tmp/opencitadel-egress/status` 写入
+`reload_failed`，使 Compose healthcheck 与 Kubernetes readiness 探针失败。
+
+模式切换或允许清单变更作用于新请求。已建立的 CONNECT 隧道（HTTPS、WebSocket）不会因 reconfigure 断开，
+会持续到任一端关闭；需立即切断时重启 egress 代理。
+
+`scripts/tests/egress_allowlist_check.sh` 针对运行中、含固定沙箱的 Compose 栈
+（`COMPOSE_PROFILES=local,fixed-sandbox`）验证：仅允许 `example.com` 时 `https://example.com`
+放行，`https://httpbin.org`、`http://10.0.0.1` 与元数据地址返回 403。若本机 DNS 把公网域名解析为
+`198.18.0.0/15` 的 fake IP（部分 VPN/TUN 工具），`example.com` 也会被拒绝；该网段按设计保持阻断。
 
 ## 配置与 Secret
 
@@ -145,12 +187,14 @@ Migration 在空库中 Seed 类型化 Execution/Operations Policy Revision 及�
 Admin 通过 **设置 → 运行时策略** 或 `/api/runtime-policies` 管理后续不可变 Revision。
 环境变量只承载部署拓扑、身份、Credential、Endpoint 与 Bootstrap，不覆盖 Policy Field。
 
-推理 Endpoint 与集成凭据只存为版本化 `fernet_v2` 信封。密钥轮换步骤：
+推理 Endpoint 凭据只以 `API_KEY_SECRET` 存为版本化 `fernet_v2` 信封。集成凭据（MCP url/headers/env）
+不在此列：它们存于 `integration_secrets`，以 `SECRETS_KEK` 加密（轮换见下文治理配置）。`API_KEY_SECRET`
+轮换步骤：
 
 1. 按旧 Key ID 把旧密钥加入 `API_KEY_PREVIOUS_SECRETS`。
 2. 设置新的 `API_KEY_SECRET_ID` 与 `API_KEY_SECRET`。
 3. 重启 API 与执行内核副本。
-4. 轮换 Provider 凭据并保存受影响的 Endpoint/Integration；新写入使用当前 Key。
+4. 轮换 Provider 凭据并保存受影响的推理 Endpoint；新写入使用当前 Key。
 5. 确认没有存量信封使用旧 ID 后，再删除旧 Key。
 
 审计签名密钥通过 `AUDIT_PREVIOUS_SIGNING_KEYS` 同样轮换，Session JWT 通过
@@ -159,6 +203,47 @@ Admin 通过 **设置 → 运行时策略** 或 `/api/runtime-policies` 管理�
 `DATABASE_AUTHORIZATION_SIGNING_SECRET`；未设置时仍回退 `SESSION_SECRET`，兼容已有部署
 及其 Seed 的 RLS `app.rls_signing_secret` 值。数据库在首次迁移时记录该 Secret；已有数据库的值发生变化时，先执行 `python -m app.rotate_db_signing_secret`（可重复执行，同一事务内更新并校验签名探针），再重启 API 与执行内核。不得
 记录明文 Secret，也不得把它们写进 Runtime Policy。
+
+证据包 Ed25519 签名密钥（`evidence_signing_keys`）：
+
+- 默认由 API 首次启动自动生成，私钥以 `SECRETS_KEK` 加密入库；多副本同时启动也只产生一个
+  有效密钥。签名密钥只存在于 API 进程：执行内核、评测等进程不构建密钥环、不读取预置私钥。
+- `SECRETS_KEK` 轮换后，旧 KEK 须保留在 `SECRETS_PREVIOUS_KEKS` 中，直到签名私钥已在当前 KEK 下：
+  下文的 KEK 轮换端点会重加密它，每次 API 启动也会。提前删除旧 KEK 会导致 API 启动失败（Fail Closed）。
+- 预置密钥：`EVIDENCE_SIGNING_PRIVATE_KEY_B64` 与 `EVIDENCE_SIGNING_KEY_ID` 只提供给 API——
+  Compose 写入 API 专用 env 文件（`OPENCITADEL_API_ENV_FILE`，默认 `.env.api`，不要写进共享
+  `.env`），Helm 使用 `evidenceSigning.*`。所有 API 副本配置一致，库中只登记公钥。轮换预置
+  密钥须换新的 key id（同一 id 换 Key 会被拒绝）。预置密钥生效后若移除这两项，API 拒绝启动
+  （Fail Closed），不会自动切回库内生成的密钥；请恢复配置或改用新的预置 key id。
+- 退役密钥的私钥被清除、公钥保留以验证旧证据包；数据库降级在仍有签名密钥时拒绝执行。
+
+证据包信任模型（离线校验器按此实现）：
+
+- 可信公钥来自 `GET /api/compliance/signing-keys`（或其归档副本），不能只信任包内文件；包内
+  `signing-keys.json` 列出的每个密钥都必须与可信集合一致。
+- `manifest.json` 的 `file_hashes` 覆盖包内其他所有成员（含 `signing-keys.json`）。只有
+  `signatures.json` 与历史兼容的 `chain-signature.txt` 刻意不在其中（它们签的就是 manifest）；
+  其余任何未列出的成员或哈希不符的成员都应判为校验失败。
+- `signatures.json` 中每条签名按 `(algorithm, key_id)` 匹配，`signed` 指明所签成员
+  （`manifest.json`）；同时包含 Ed25519 与兼容的 HMAC-SHA256 签名。会话与巡检证据包相同。
+- 导出过程中若其他副本轮换了密钥，导出会用新的有效密钥重新签名（有限次重试）。
+- 锚定（`anchor=true`，`EVIDENCE_ANCHOR=rfc3161|transparency_log`）：回执覆盖
+  `sha256(manifest.json)`，原样写入 `anchor/receipt.bin`，摘要写入 `anchor/receipt.json`。
+  这两个成员与签名一样不在 `file_hashes` 中，只有 manifest 锚定状态为 `anchored` 时才被接受。
+  锚定失败不阻断导出，manifest 标 `anchor_unavailable`，每次尝试都记入 `evidence_anchors`。
+
+离线校验：
+`python scripts/verify_evidence_package.py pkg.zip --public-keys keys.json [--tsa-root tsa-root.pem]`。
+`keys.json` 是 `GET /api/compliance/signing-keys` 的归档；也可用 `--keys-url` 拉取（仅 https，http 只允许回环地址；拒绝重定向），Cookie 取自
+`OPENCITADEL_COOKIE`。设置 `AUDIT_SIGNING_KEY` 时会同时校验 HMAC，旧包只有这一种签名。报告依次为
+`signature`、`chain`、`anchor` 三段，最后一行是 `result`。
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 校验通过：签名可信、哈希全部一致，且无锚定或 RFC 3161 证书链已用 `--tsa-root` 校验。 |
+| 1 | 有检查项失败（含畸形或恶意的压缩包与 JSON）。 |
+| 2 | 参数错误，或可信公钥 / TSA 根证书 / `--keys-url` 不可用。 |
+| 3 | 未完全可信：只用包内密钥验了签，或锚定无法离线完整校验（未提供 `--tsa-root` 时 RFC 3161 报 `OK (UNVERIFIED CHAIN)`、缺少 `rfc3161-client`、透明日志回执）。 |
 
 Bootstrap 后，通过 **设置 → 推理** 或 `/api/inference` 配置 Endpoint、类型化 Model 与用途
 Binding。Chat、Embedding、Rerank 消费者不存在环境变量 Key 回退；Binding 无法解析时通过
@@ -171,6 +256,46 @@ Compose 与 Helm 共用相同初始策略 Seed。新数据库的知识库默认�
 字段。升级保留已有策略 Head 与历史；开启增强或重建已有知识库前参阅
 [知识库教程](../tutorials/02-internal-knowledge-base.zh-CN.md)。
 
+### 治理平面配置（第四阶段）
+
+第四阶段的全部部署配置集中在此。策略行为（层级、法定人数、kill switch、出站模式、沙箱 RuntimeClass、
+安全扫描）属于 Runtime Policy，不在这里；见[运行时策略](../architecture/runtime-policy-control-plane.zh-CN.md#第四阶段治理字段)。
+所有键（含默认值，注释形式）列在 `deploy/config/.env.reference`；Helm 中没有专用 value 的键经 `env.*` 传入。
+
+| 配置 | 默认 | 读取方 | 说明 |
+| --- | --- | --- | --- |
+| `SECRETS_KEK` | 空（production 必填） | API、内核 | ≥32 字节随机数的 URL-safe base64，弱值启动即拒绝。加密 `integration_secrets` 与证据签名私钥。不得原地修改。Helm：`secrets.secretsKek`（只生成一次、永不重新生成；升级时丢失则失败）。 |
+| `SECRETS_KEK_ID` | `primary` | API、内核 | 小写 id（≤32 字符）。轮换须换新 id；已存 id 下换成不同密钥会使 key check value 校验失败并停止启动。Helm：`secrets.secretsKekId`。 |
+| `SECRETS_PREVIOUS_KEKS` | `{}` | API、内核 | 轮换期间为 `{"<旧 id>": "<旧密钥>"}`，旧密文经它继续可读。Helm：`secrets.secretsPreviousKeks`。 |
+| `EVIDENCE_SIGNING_PRIVATE_KEY_B64`、`EVIDENCE_SIGNING_KEY_ID` | 空（由 API 生成密钥） | 仅 API | 可选 Ed25519 预置；只放 API 专用 env 文件（`.env.api`）或 Helm `evidenceSigning.*`，不得放共享文件/Secret。轮换换新 key id。 |
+| `EVIDENCE_MAX_CONTENT_BYTES` | `1048576`（上限 64 MiB） | API | `include_content` 导出中脱敏原文的总预算；超出部分只保留引用。 |
+| `EVIDENCE_ANCHOR` | `none` | API | `rfc3161`（需可选依赖组 `anchor`，缺失则启动即报错）或 `transparency_log`。失败从不阻断导出。 |
+| `EVIDENCE_ANCHOR_URL` | 空 | API | 绝对 http(s) URL，`EVIDENCE_ANCHOR` 非 `none` 时必填。 |
+| `EVIDENCE_ANCHOR_TIMEOUT_SECONDS` | `10`（上限 120） | API | 单次锚定请求时限。 |
+| `SANDBOX_RUNTIME` | 空（Docker daemon 默认） | 沙箱 broker 调用方（Docker 驱动） | `runc`、`sysbox-runc` 或 `runsc`；重启生效。Kubernetes 改用 Operations Policy `sandbox.runtime_class_name`。 |
+| `SANDBOX_RUNTIME_CLASS_NAME`、`SANDBOX_RUNTIME_CLASS_USER_NAMESPACES`、`SANDBOX_CHROMIUM_SANDBOX` | 空、`false`、`auto` | 迁移种子 | 只作为首个 Operations Policy 头的种子，之后改策略。Helm：`sandbox.runtimeClassName`、`runtimeClassUserNamespaces`、`chromiumSandbox`。 |
+| `EGRESS_PROXY_MODE` | `denylist` | 出站代理 | 空 include 卷的种子；与 Operations Policy `egress_proxy.mode` 保持一致（`allowlist` 种子为全部拒绝）。Helm：`egressProxy.mode`。 |
+| `MCP_STDIO_IN_PROCESS` | `false` | 内核 | `true` 在内核进程内启动 stdio MCP：仅限开发，每次连接打警告。Helm：`mcpRunner.stdioInProcess`。 |
+| `MCP_RUNNER_IMAGE` | 空 | 内核 | runner 镜像；留空则不启用启动器，stdio 集成报 `MCP_RUNNER_NOT_CONFIGURED`（绝不静默回退到进程内）。 |
+| `MCP_RUNNER_NAME_PREFIX`、`MCP_RUNNER_NETWORK`、`MCP_RUNNER_RUNTIME`、`MCP_RUNNER_RUNTIME_CLASS_NAME` | `opencitadel-mcp-runner`、`SANDBOX_NETWORK`、`SANDBOX_RUNTIME`、`SANDBOX_RUNTIME_CLASS_NAME` | 内核 | runner 放置；出站只经沙箱代理。 |
+| `MCP_RUNNER_MEMORY_LIMIT`、`MCP_RUNNER_CPU_LIMIT`、`MCP_RUNNER_PIDS_LIMIT` | `512m`、`0.5`、`256` | 内核 | 单个 runner 的资源上限。 |
+| `MCP_RUNNER_IDLE_SECONDS`、`MCP_RUNNER_READY_TIMEOUT_SECONDS`、`MCP_RUNNER_MAX_SESSIONS`、`MCP_RUNNER_MAX_LIFETIME_SECONDS`、`MCP_RUNNER_MAX_RUNNERS` | `600`、`60`、`4`、`86400`、`32` | 内核 | 空闲停止、启动时限、单 runner 会话数、Pod `activeDeadlineSeconds`、单内核进程 runner 数（超出报 `MCP_RUNNER_LIMIT_REACHED`）。 |
+
+KEK 轮换（平台管理员）：
+
+1. 设置新的 `SECRETS_KEK` 并配**新的** `SECRETS_KEK_ID`，把旧的一对移入 `SECRETS_PREVIOUS_KEKS`，
+   下发到**所有** API 与内核进程。新写入使用新密钥，既有密文经 previous 映射继续可读。
+2. `GET /api/admin/secrets/kek` 返回 `integration_secrets` 与已存证据签名私钥按 kek id 的行数、
+   `remaining_by_kek_id`、`unconfigured_kek_ids`（任何已配置 KEK 都读不了的数据）以及是否有轮换在 `running`。
+3. `POST /api/admin/secrets/kek/rotate`，请求体 `{"confirm_kek_id": "<新 id>"}`，把两者重加密到当前 KEK。
+   `confirm_kek_id` 必须等于处理该请求的副本当前的 `SECRETS_KEK_ID`，否则返回 400
+   `KEK_ROTATION_CONFIRMATION_MISMATCH`（例如某副本仍是旧配置）。全集群同时只跑一个轮换（数据库 advisory lock，
+   第二个调用返回 409 `KEK_ROTATION_IN_PROGRESS`）。按批提交（`batch_size`，默认 200），单次调用最多处理
+   `max_rows` 行（默认 10000）：重复调用直到 `complete` 为 true。失败或未完成的调用由下一次接着做；被其他事务
+   锁住的行计入 `remaining_by_kek_id`，不会被当成已完成。每次调用写审计 `admin.kek_rotation`（只含 kek id 与计数，
+   不含任何密钥材料）。某 kek id 的密钥与登记不符时返回 409 `KEK_KEY_MISMATCH`。
+4. 只有状态显示 `complete`（任何旧 id 下都没有数据）后，才从 `SECRETS_PREVIOUS_KEKS` 删除旧的一对，再重启 API 与内核。
+
 ## 可观测性
 
 本地初始化自动生成 `METRICS_TOKEN`，供需认证的 API 指标使用；外部部署可显式提供。设置
@@ -182,8 +307,17 @@ Compose 与 Helm 共用相同初始策略 Seed。新数据库的知识库默认�
 - Projector Lag 与哈希/完整性失败；
 - PostgreSQL 连接、容量、锁与强制 RLS 错误；
 - 沙箱配额、Provider 延迟与对象存储失败。
+- 治理计数器：`policy_decisions_total`、`policy_drift_total`、`approval_escalations_total`、
+  `credential_leak_blocked_total`、`secret_redactions_total`、`credential_redactions_total`、
+  `injection_classifier_fallbacks_total`、`evidence_anchor_unavailable_total`、`sandbox_chromium_sandbox_fallback_total` 与
+  `execution_approval_audit_parked_rows` 仪表。开启 `monitoring.prometheusRule.enabled` 后，Chart 对策略漂移、
+  凭据外泄拦截、证据锚定失败与审批审计搁置告警。其中多数在内核记录：须同时抓取内核指标端口（`9108`），
+  否则这些告警没有数据；见[可观测性运维手册](observability.zh-CN.md#治理计数器第四阶段)。
 
 完整性或 OwnerScope 错误会关闭失败，必须调查；不得修改事件行绕过。
+
+OpenTelemetry GenAI Trace 导出、Compose `observability` profile、Helm
+`observability.otel.*` 与 Grafana 面板见[可观测性运维手册](observability.zh-CN.md)。
 
 ## Helm
 
@@ -206,7 +340,7 @@ Secret。升级复用已有 Secret；备份数据库和对象存储时也保留�
 Actuator 只允许 API/Kernel 到达，且仍要求持久审批。其 RBAC 是按允许 Namespace 渲染的
 Namespaced `Role`/`RoleBinding`，而非集群级 `ClusterRole`。
 
-Chart 提供这些模板，但并非全部默认开启：`networkPolicy.enabled=true` 与 `egressProxy.enabled=true` 默认启用；`pdb.enabled`、`backup.enabled`、`monitoring.serviceMonitor.enabled`、`monitoring.prometheusRule.enabled` 默认关闭。备份 CronJob 还要求 Chart 托管 PostgreSQL。Squid 仅使用当前静态地址/端口 ACL，`egressProxy.allowedDomains` 尚未消费。Prometheus Operator CRD、Selector 与实际抓取必须配置后才有告警数据；启用 ServiceMonitor 时自动生成 API 抓取强 Token，或显式覆盖 `secrets.metricsToken`。Compose Nginx 模板设置 CSP/nosniff 与 HTTPS HSTS；Helm 只在启用 Ingress 时通过 ingress-nginx Annotation 提供安全响应头，Controller 必须允许该配置。
+Chart 提供这些模板，但并非全部默认开启：`networkPolicy.enabled=true` 与 `egressProxy.enabled=true` 默认启用；`pdb.enabled`、`backup.enabled`、`monitoring.serviceMonitor.enabled`、`monitoring.prometheusRule.enabled` 默认关闭。备份 CronJob 还要求 Chart 托管 PostgreSQL。Squid 先执行静态地址/端口 ACL，再执行部署全局出站 include（Operations Policy `egress_proxy.mode`，默认 `denylist`；Helm 见 Chart README 的 `egressProxy.mode` 与 `egressProxy.allowlist.*`，Compose 见下文出站一节）。Prometheus Operator CRD、Selector 与实际抓取必须配置后才有告警数据；启用 ServiceMonitor 时自动生成 API 抓取强 Token，或显式覆盖 `secrets.metricsToken`。Compose Nginx 模板设置 CSP/nosniff 与 HTTPS HSTS；Helm 只在启用 Ingress 时通过 ingress-nginx Annotation 提供安全响应头，Controller 必须允许该配置。
 
 Chart 托管 PostgreSQL 时，`files/postgres/init-app-role.sh` 会在绿地迁移前创建互相独立的
 Migration、API 与 Kernel 角色。外部数据库必须在安装前配置等价角色。验证运行时角色的

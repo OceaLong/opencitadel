@@ -142,12 +142,12 @@ async def prepare_budget_binding(
     if purpose == "evaluation_subject":
         source = await (
             uow.evaluation_recording.binding(scope, selection.run_id)
-            if namespace.mode == "recorded"
+            if namespace.mode in {"recorded", "replay_full"}
             else uow.evaluation_environment.binding(scope, selection.run_id)
         )
         source_type = (
             "evaluation_recorded_case"
-            if namespace.mode == "recorded"
+            if namespace.mode in {"recorded", "replay_full"}
             else "evaluation_isolated_case"
         )
         expected = {
@@ -164,7 +164,7 @@ async def prepare_budget_binding(
             or any(source["admission"].get(key) != value for key, value in expected.items())
         ):
             raise ValueError("budget_source_binding_mismatch")
-        if namespace.mode == "recorded":
+        if namespace.mode in {"recorded", "replay_full"}:
             if source["version_id"] not in namespace.recording_versions:
                 raise ValueError("budget_recording_membership_invalid")
         else:

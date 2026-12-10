@@ -198,3 +198,142 @@ def test_configured_fixture_prices_survive_candidate_freezing_and_reject_drift()
     model.model.output_price_per_million = 3
     with pytest.raises(ValueError, match="budget_candidate_changed"):
         frozen.primary(model)
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    ("passthrough", "mode", "budget", "admitted"),
+    [
+        (True, "budget", 2048, True),
+        (True, "adaptive", None, True),
+        (False, "budget", 2048, False),
+        (False, "adaptive", None, False),
+        (True, None, None, False),
+    ],
+)
+def test_p3_frozen_candidates_admit_thinking_only_when_all_declare_passthrough(
+    passthrough, mode, budget, admitted
+):
+    import asyncio
+
+    from app.application.evaluation.budget_candidates import FrozenBudgetCandidates
+    from app.application.evaluation.budget_service import BudgetAuthority
+    from app.domain.evaluation.budget_capabilities import BudgetInventory
+    from app.domain.evaluation.configuration import digest
+    from app.domain.models.inference import InferenceCapabilities, InferenceProvider
+    from tests.app.infrastructure.external.llm.inference_model_factory import resolved_chat_model
+
+    model = resolved_chat_model(
+        provider=InferenceProvider.ANTHROPIC,
+        model_name="claude-haiku-4-5-20251001",
+        base_url="https://api.anthropic.com",
+        capabilities=InferenceCapabilities(reasoning_passthrough=passthrough),
+        max_output_tokens=4096,
+    )
+    model.model.id = "fixed"
+    model.model.settings = model.model.settings.model_copy(
+        update={"thinking_mode": mode, "thinking_budget_tokens": budget}
+    )
+    inventory = BudgetInventory.model_validate(
+        {
+            "revision": "test",
+            "endpoints": {
+                model.endpoint.id: {"provider": "anthropic", "origin": model.base_url, "pool": "a"}
+            },
+            "profiles": [
+                {
+                    "endpoint_id": model.endpoint.id,
+                    "model": model.model_name,
+                    "profile": "anthropic-haiku45-messages-v1",
+                }
+            ],
+        }
+    )
+    metadata = {
+        "identity": {
+            "model_id": model.id,
+            "endpoint_id": model.endpoint.id,
+            "configured_model": model.model_name,
+            "provider": "anthropic",
+            "endpoint_digest": digest(model.base_url),
+        },
+        "settings": model.model.settings.model_dump(mode="json"),
+        "base_settings": model.model.settings.model_dump(mode="json"),
+        "capabilities": model.capabilities.model_dump(mode="json"),
+        "credential_configured": True,
+    }
+    metadata.update(BudgetAuthority(inventory).configuration(metadata))
+    authority = FrozenBudgetCandidates(
+        inventory, {"inventory": inventory.fingerprint, "candidates": [metadata]}
+    )
+
+    class Resolver:
+        async def resolve_chat(self, model_id, *, scope):
+            return model
+
+    def resolve():
+        return asyncio.run(
+            authority.resolve(Resolver(), None, model, require_vision=False, thinking_enabled=True)
+        )
+
+    if admitted:
+        assert [item.id for item in resolve()] == ["fixed"]
+        # Summaries never think; a model call keeps budget mode only while it fits,
+        # and adaptive mode always.
+        summary = authority.for_context_summary(output_tokens=1024)
+        assert "thinking_mode" not in summary.proof["candidates"][0]["settings"]
+        assert "thinking_budget_tokens" not in summary.proof["candidates"][0]["settings"]
+        smaller = authority.for_context_model(output_tokens=2048)
+        kept = smaller.proof["candidates"][0]["settings"]
+        assert kept.get("thinking_mode") == ("adaptive" if mode == "adaptive" else None)
+        assert "thinking_budget_tokens" not in kept
+        larger = authority.for_context_model(output_tokens=8192)
+        assert larger.proof["candidates"][0]["settings"].get("thinking_budget_tokens") == budget
+        assert larger.proof["candidates"][0]["settings"]["thinking_mode"] == mode
+    else:
+        with pytest.raises(ValueError, match="budget_input_mode_unsupported"):
+            resolve()
+
+
+def test_p3_thinking_budget_setting_is_bounded_and_digest_neutral_when_unset():
+    from app.domain.evaluation.configuration import digest
+    from app.domain.models.inference import ChatModelSettings, fit_thinking_budget
+
+    plain = ChatModelSettings(max_output_tokens=4096)
+    assert plain.model_dump(mode="json") == {
+        "kind": "chat",
+        "temperature": 0.7,
+        "max_output_tokens": 4096,
+    }
+    assert digest(plain.model_dump(mode="json")) == digest(
+        {"kind": "chat", "temperature": 0.7, "max_output_tokens": 4096}
+    )
+    assert ChatModelSettings(
+        max_output_tokens=4096, thinking_mode="budget", thinking_budget_tokens=2048
+    )
+    assert ChatModelSettings(thinking_mode="adaptive").model_dump(mode="json")["thinking_mode"] == (
+        "adaptive"
+    )
+    for budget in (1023, 4096, 5000):
+        with pytest.raises(ValueError, match="thinking_budget_tokens"):
+            ChatModelSettings(
+                max_output_tokens=4096, thinking_mode="budget", thinking_budget_tokens=budget
+            )
+    for invalid in (
+        {"thinking_mode": "budget"},
+        {"thinking_budget_tokens": 2048},
+        {"thinking_mode": "adaptive", "thinking_budget_tokens": 2048},
+    ):
+        with pytest.raises(ValueError, match="thinking_mode budget"):
+            ChatModelSettings(max_output_tokens=4096, **invalid)
+    with pytest.raises(ValueError, match="thinking_mode"):
+        ChatModelSettings(thinking_mode="enabled")
+    fitted = {"max_output_tokens": 4096, "thinking_mode": "budget", "thinking_budget_tokens": 2048}
+    assert fit_thinking_budget(fitted) == fitted
+    assert fit_thinking_budget({**fitted, "max_output_tokens": 2048}) == {"max_output_tokens": 2048}
+    assert fit_thinking_budget(fitted, keep=False) == {"max_output_tokens": 4096}
+    adaptive = {"max_output_tokens": 1024, "thinking_mode": "adaptive"}
+    assert fit_thinking_budget(adaptive) == adaptive
+    assert fit_thinking_budget(adaptive, keep=False) == {"max_output_tokens": 1024}

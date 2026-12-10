@@ -1,9 +1,11 @@
 from fastapi import APIRouter, Depends, Query
+from fastapi import Response as HttpResponse
 
 from app.application.services.skill_service import SkillService
 from app.domain.errors import ForbiddenError
 from app.domain.models.scope import WorkspaceContext
 from app.domain.models.skill import ResourceVisibility, Skill
+from app.domain.services.skills.skill_export import render_skill_md
 from app.interfaces.auth_dependencies import get_workspace_context
 from app.interfaces.schemas.base import Response
 from app.interfaces.schemas.skill import (
@@ -55,6 +57,26 @@ async def get_skill(
 ) -> Response[SkillResponse]:
     skill = await skill_service.get_skill(skill_id, scope=ctx.scope)
     return Response.success(data=_to_response(skill))
+
+
+@router.get(
+    "/{skill_id}/export",
+    response_class=HttpResponse,
+    responses={200: {"content": {"text/markdown": {"schema": {"type": "string"}}}}},
+    summary="导出 SKILL.md（agentskills.io）",
+)
+async def export_skill(
+    skill_id: str,
+    ctx: WorkspaceContext = Depends(get_workspace_context),
+    skill_service: SkillService = Depends(get_skill_service),
+) -> HttpResponse:
+    """The skill as an agentskills.io ``SKILL.md`` (visible skills only, P3-11)."""
+    skill = await skill_service.get_skill(skill_id, scope=ctx.scope)
+    return HttpResponse(
+        content=render_skill_md(skill),
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="SKILL.md"'},
+    )
 
 
 @router.post("", response_model=Response[SkillResponse])

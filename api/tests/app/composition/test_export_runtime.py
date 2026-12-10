@@ -12,7 +12,10 @@ from app.infrastructure.external.scheduler.job_scheduler import run_maintenance_
 @pytest.mark.asyncio
 async def test_export_worker_lifecycle_is_owned_by_real_supervisor():
     worker, _cleanup = build_export_worker(
-        settings=SimpleNamespace(database_authorization_signing_secret="secret"),
+        settings=SimpleNamespace(
+            database_authorization_signing_secret="secret",
+            execution_export_accept_timeout_seconds=30,
+        ),
         resources=SimpleNamespace(postgres=SimpleNamespace(session_factory=None)),
         shared=SimpleNamespace(object_storage=object()),
     )

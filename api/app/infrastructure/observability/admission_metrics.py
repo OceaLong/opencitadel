@@ -28,11 +28,17 @@ if Counter is not None:
         "Sandboxes reclaimed by maintenance",
         ["reason"],
     )
+    SANDBOX_CHROMIUM_SANDBOX_FALLBACK = Counter(
+        "sandbox_chromium_sandbox_fallback_total",
+        "Sandboxes whose chromium_sandbox=auto resolved to --no-sandbox",
+        ["reason"],
+    )
 else:
     SANDBOX_QUOTA_INUSE = None
     SANDBOX_ADMISSION_REJECTED = None
     TASK_LEASE_CONFLICTS = None
     SANDBOX_RECLAIMED = None
+    SANDBOX_CHROMIUM_SANDBOX_FALLBACK = None
 
 
 def record_admission_rejected(reason: str) -> None:
@@ -48,6 +54,11 @@ def record_task_lease_conflict() -> None:
 def record_sandbox_reclaimed(reason: str, count: int = 1) -> None:
     if SANDBOX_RECLAIMED is not None and count > 0:
         SANDBOX_RECLAIMED.labels(reason=reason).inc(count)
+
+
+def record_chromium_sandbox_fallback(reason: str) -> None:
+    if SANDBOX_CHROMIUM_SANDBOX_FALLBACK is not None:
+        SANDBOX_CHROMIUM_SANDBOX_FALLBACK.labels(reason=reason).inc()
 
 
 def set_quota_inuse(node_id: str, value: int) -> None:

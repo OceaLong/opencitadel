@@ -34,9 +34,10 @@ class RecordingService:
         async with self.uow_factory(self.auth(scope, principal)) as uow:
             await uow.evaluation_dataset.authorize(scope, principal, write=False)
             rows = await uow.evaluation_recording.list_jobs(scope, after=after, limit=limit + 1)
+            for row in rows[:limit]:
+                await self._visible_source(uow, scope, row)
         items = []
         for row in rows[:limit]:
-            await self.source.views.get_view(scope, row["source_run_id"])
             if row["status"] == "ready":
                 await self.result(scope, principal, row["id"])
             items.append(public_job(row))
@@ -58,7 +59,6 @@ class RecordingService:
         from app.domain.evaluation.errors import ReplayMismatch
         from app.domain.evaluation.recording import (
             MAX_RECORDING_TOTAL_BYTES,
-            RecordedContract,
             canonical,
         )
         from app.domain.models.tool_result import ToolResult
@@ -77,7 +77,7 @@ class RecordingService:
         at, steps = await self.source.steps(scope, run_id, at=position["at"] if position else None)
         if any(step.activity_id is not None and step.status != "completed" for step in steps):
             raise ReplayMismatch("source_activity_incomplete")
-        evidence, contracts, size = [], {}, 0
+        evidence, model_activities, size = [], [], 0
         for step in steps:
             if step.activity_id is None or step.status != "completed":
                 continue
@@ -87,17 +87,13 @@ class RecordingService:
             if size > MAX_RECORDING_TOTAL_BYTES:
                 raise ReplayMismatch("recording_total_size_limit")
             if out.get("kind") == "model":
-                async with self.uow_factory(self.auth(scope, principal)) as uow:
-                    await uow.evaluation_dataset.authorize(scope, principal, write=True)
-                    captured = await uow.evaluation_recording.captured(
-                        scope, run_id, step.activity_id
-                    )
-                for raw in captured["contracts"]:
-                    contract = RecordedContract.model_validate(raw)
-                    if contract.name in contracts and contracts[contract.name] != contract:
-                        raise ReplayMismatch("source_contract_changed")
-                    contracts[contract.name] = contract
+                model_activities.append(step.activity_id)
             evidence.append((step, inp, out, redacted))
+        async with self.uow_factory(self.auth(scope, principal)) as uow:
+            await uow.evaluation_dataset.authorize(scope, principal, write=True)
+            contracts = await uow.evaluation_recording.captured_contracts(
+                scope, run_id, model_activities, strict=True
+            )
 
         def fields(schema):
             result = []
@@ -220,11 +216,130 @@ class RecordingService:
             await uow.commit()
             return result
 
+    async def rerecord(self, scope, principal, job_id: UUID, *, request_id):
+        """Re-record a recording's source case as a one-slot ``retry_failed`` sub-batch.
+
+        The source Run must be a slot of a ``recorded`` suite batch; the sub-batch runs
+        it again through the ordinary scheduler (real model calls, budgeted and billed).
+        The new job reuses the original selections and is bound to the sub-batch's
+        predicted attempt-0 Run; the recording worker waits for that Run. Child batch,
+        job, receipt and both audit rows commit in one transaction. The original
+        recording version is immutable and stays as it was.
+        """
+        from app.application.execution.admission import run_id_for_idempotency_key
+        from app.domain.evaluation.batch import admission_key
+        from app.domain.evaluation.configuration import SuiteVersion
+        from app.domain.evaluation.errors import DatasetConflict
+
+        if not request_id.strip() or len(request_id) > 255:
+            raise ValueError("request_id_required")
+        digest = fingerprint("recording.rerecord", [str(job_id)])
+        auth = self.auth(scope, principal, request_id)
+        async with self.uow_factory(auth) as uow:
+            receipts = uow.evaluation_dataset
+            await receipts.authorize(scope, principal, write=True)
+            await receipts.lock_request(scope, request_id)
+            previous = await receipts.receipt(scope, request_id, digest)
+            if previous:
+                return public_job(previous)
+            original = await uow.evaluation_recording.job(scope, job_id)
+            if original["status"] not in {"ready", "failed"}:
+                raise DatasetConflict("recording_busy")
+            batches = uow.evaluation_batch
+            slot = await batches.attempt_for_run(scope, original["source_run_id"])
+            if slot is None:
+                raise DatasetConflict("rerecord_source_not_batch")
+            parent = await batches.get(scope, slot["batch_id"])
+            suite = SuiteVersion.model_validate(
+                await uow.evaluation_configuration.get_version(
+                    scope, "suite", parent["suite_version"]
+                )
+            )
+            if suite.mode != "recorded":
+                # replay_full serves calls from a cassette: re-running it records nothing new.
+                raise DatasetConflict("rerecord_requires_recorded_suite")
+            child_id = uuid4()
+            run_id = run_id_for_idempotency_key(
+                admission_key(
+                    str(child_id),
+                    str(slot["case_revision_id"]),
+                    str(slot["config_version_id"]),
+                    slot["repetition"],
+                    0,
+                )
+            )
+            result = RecordingJob(id=uuid4(), source_run_id=run_id)
+            await batches.submit(
+                scope,
+                principal,
+                "retry_failed",
+                request_id,
+                {
+                    "suite_version": str(parent["suite_version"]),
+                    "parent_batch": str(parent["id"]),
+                    "selected_slots": [str(slot["result_id"])],
+                    "request_payload": {
+                        "rerecord_job_id": str(result.id),
+                        "source_job_id": str(job_id),
+                    },
+                },
+                child_id,
+            )
+            command_id = batches.new_command
+            await uow.evaluation_recording.create(scope, result, original["selection"], principal)
+            value = result.model_dump(mode="json") | {
+                "operation": "recording.rerecord",
+                "audit_resource_id": str(result.id),
+                "source_job_id": str(job_id),
+                "batch_id": str(child_id),
+            }
+            await receipts.save_receipt(scope, request_id, digest, value)
+            await uow.audit.add_evaluation(
+                AuditLog(
+                    actor_user_id=principal.user_id,
+                    team_id=scope.team_id,
+                    action="evaluation.recording.rerecord",
+                    resource_type="evaluation_recording",
+                    resource_id=str(result.id),
+                    request_id=request_id,
+                    metadata={"revision": 1},
+                ),
+                authorization=auth,
+            )
+            await uow.audit.add_batch(
+                AuditLog(
+                    actor_user_id=principal.user_id,
+                    team_id=scope.team_id,
+                    action="evaluation.batch.retry_failed",
+                    resource_type="evaluation_batch",
+                    resource_id=str(child_id),
+                    request_id=request_id,
+                    metadata={"command_id": str(command_id)},
+                ),
+                authorization=auth,
+            )
+            await receipts.authorize(scope, principal, write=True)
+            await uow.commit()
+            return result
+
+    async def _visible_source(self, uow, scope, row):
+        """Authorize the job's source Run; a pending rerecord source may not exist yet."""
+        from app.application.ports.execution_view import ViewNotFound, ViewRebuilding
+
+        try:
+            await self.source.views.get_view(scope, row["source_run_id"])
+        except (ViewNotFound, ViewRebuilding):
+            if row["status"] not in {"queued", "running"}:
+                raise
+            source = await uow.evaluation_batch.rerecord_source(scope, row["id"])
+            if source is None or source["run_id"] not in {None, row["source_run_id"]}:
+                raise
+
     async def status(self, scope, principal, job_id):
         async with self.uow_factory(self.auth(scope, principal)) as uow:
             await uow.evaluation_dataset.authorize(scope, principal, write=False)
             row = await uow.evaluation_recording.job(scope, job_id)
-        await self.source.views.get_view(scope, row["source_run_id"])
+            await self._visible_source(uow, scope, row)
         return public_job(row)
 
     async def result(self, scope, principal, job_id):
@@ -236,10 +351,30 @@ class RecordingService:
             raise DatasetConflict("recording_not_ready")
         async with self.uow_factory(self.auth(scope, principal)) as uow:
             manifest = await validate_recording(uow, scope, principal, status.result_version)
+            trajectory = None
+            if manifest.trajectory_id is not None:
+                value = await uow.evaluation_recording.trajectory(scope, manifest.trajectory_id)
+                trajectory = {
+                    "id": str(manifest.trajectory_id),
+                    "digest": manifest.trajectory_digest,
+                    "step_count": len(value.steps),
+                }
+            cassette = {"id": None, "digest": None, "entry_count": 0, "status": "missing"}
+            if manifest.cassette_id is not None:
+                value = await uow.evaluation_recording.cassette(scope, manifest.cassette_id)
+                cassette = {
+                    "id": str(manifest.cassette_id),
+                    "digest": manifest.cassette_digest,
+                    "entry_count": len(value.entries),
+                    # An incomplete cassette (capture gap, reasoning) cannot be replayed.
+                    "status": "ready" if value.complete else "missing",
+                }
             # Explicit metadata-only result. Bodies, storage keys, args, pins remain private.
             return {
                 "version_id": str(manifest.id),
                 "revision": manifest.revision,
                 "slot_count": len(manifest.slots),
                 "tool_names": [c.name for c in manifest.contracts],
+                "trajectory": trajectory,
+                "cassette": cassette,
             }

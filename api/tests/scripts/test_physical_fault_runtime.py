@@ -191,7 +191,7 @@ async def test_original_replay_adapter_translates_exact_read_fault_without_consu
                 uow=NS(commit=self.commit),
             )
 
-        async def approve(self, *args):
+        async def approve(self, *args, **kwargs):
             events.append("approved")
 
         async def commit(self):

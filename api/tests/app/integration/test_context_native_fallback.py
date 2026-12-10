@@ -88,8 +88,12 @@ async def test_c02_smaller_native_fallback_consumes_same_compacted_manifest(comp
             == fallback["max_tokens"]
             == (1024 if summary_fallback else 4096)
         )
-        # Native Anthropic lifts system out; evidence remains the same frozen text.
-        assert primary["messages"][-1]["content"] == fallback["messages"][-1]["content"]
+        # Native Anthropic lifts system out and merges consecutive user turns;
+        # evidence remains the same frozen text, as the final text block.
+        last = fallback["messages"][-1]["content"]
+        assert primary["messages"][-1]["content"] == (
+            last if isinstance(last, str) else last[-1]["text"]
+        )
     prepare_ids = {
         identity for identity, kind, _ in state.requested_activities if kind == "context.prepare"
     }

@@ -192,7 +192,9 @@ async def test_indexed_tool_excerpt_is_complete_json_with_original_protocol_iden
     )
     body = json.loads(value.message.content)
     assert set(body) == {"_context_excerpt"}
-    assert body["_context_excerpt"]["source_id"] == value.ref.source_id
+    # The model reads the rest by this Run's logical handle, not the Run-derived id.
+    assert body["_context_excerpt"]["source_id"] == "tool:0"
+    assert str(activity) not in value.message.content
     assert body["_context_excerpt"]["total_bytes"] == index.content_bytes
     assert value.message.tool_call_id == "exact-call-id"
     assert value.ref.local_sequence == 1

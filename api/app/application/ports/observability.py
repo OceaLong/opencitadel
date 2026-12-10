@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol, runtime_checkable
@@ -67,3 +68,40 @@ class GovernanceMetricsPort(Protocol):
         results: list[PatrolCheckResult],
         findings: list[PatrolFinding],
     ) -> None: ...
+
+
+@runtime_checkable
+class GovernanceCounterSink(Protocol):
+    """Receives application-side governance counter increments by metric name."""
+
+    def increment(self, name: str, amount: int, labels: Mapping[str, str]) -> None: ...
+
+
+_governance_sink: GovernanceCounterSink | None = None
+
+
+def install_governance_counter_sink(sink: GovernanceCounterSink | None) -> None:
+    """Install the process-wide sink (composition root; ``None`` uninstalls)."""
+    global _governance_sink
+    _governance_sink = sink
+
+
+class GovernanceCounter:
+    """Application-side handle for one governance counter (P4-10).
+
+    Application modules cannot import the Prometheus adapters, so they hold a
+    named handle and the composition root installs the sink that owns the
+    registered counters and bounds their label values. Until a sink is
+    installed (unit tests, scripts) every ``add`` is a no-op. Labels carry
+    kinds and surfaces only, never identifiers or secret material.
+    """
+
+    __slots__ = ("name",)
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def add(self, amount: int = 1, attributes: Mapping[str, str] | None = None) -> None:
+        sink = _governance_sink
+        if sink is not None and amount > 0:
+            sink.increment(self.name, amount, dict(attributes or {}))

@@ -6,6 +6,7 @@ from uuid import UUID
 from app.domain.runtime_policy import (
     ActiveExecutionPolicy,
     ActiveOperationsPolicy,
+    CedarPolicyRevision,
     ExecutionPolicy,
     ExecutionPolicyRevision,
     OperationsPolicy,
@@ -74,6 +75,23 @@ class RuntimePolicyRepository(Protocol):
         note: str,
         restored_from_id: UUID | None = None,
     ) -> ActiveOperationsPolicy: ...
+
+    async def load_cedar_revision(self, digest: str) -> CedarPolicyRevision: ...
+
+    async def publish_cedar_and_activate_execution(
+        self,
+        *,
+        text: str,
+        schema_digest: str,
+        cedar_digest: str,
+        policy: ExecutionPolicy,
+        expected_head_version: int,
+        expected_active_revision_id: UUID,
+        actor: str,
+        note: str,
+    ) -> tuple[CedarPolicyRevision, ActiveExecutionPolicy]:
+        """Store (or reuse) the Cedar revision and activate ``policy`` in one transaction."""
+        ...
 
 
 __all__ = ["RuntimePolicyRepository"]

@@ -6,6 +6,10 @@ from app.application.execution import activity_types
 from app.domain.execution.context_models import ContextCompilation
 from app.domain.execution.tool_contract import ToolApprovalSubject
 from app.domain.models.authorization import AuthorizationContext
+from app.infrastructure.execution.context_delegated_source import (
+    DELEGABLE_KINDS,
+    DELEGABLE_PREFIXES,
+)
 from app.infrastructure.execution.verified_run_loader import PostgresVerifiedRunLoader
 
 
@@ -14,6 +18,51 @@ class ContextReadService:
         self.uow_factory, self.objects, self.pages = uow_factory, objects, pages
 
     async def read_for_activity(self, context, *, source_id, cursor=None, limit=8192):
+        manifest = await self._originating_manifest(
+            context, activity_types.TOOL_CALL, tool_name="context_read_source"
+        )
+        return await self.pages.read(manifest, source_id=source_id, cursor=cursor, limit=limit)
+
+    async def delegated_sources(self, context, handles, *, limit):
+        """Freeze delegated handles against the originating model turn's manifest (P3-07).
+
+        For a ``child_run.start`` (delegation) Activity: the manifest the
+        delegating model turn was prepared from, bound by the same lineage as
+        ``read_for_activity``. Each handle must name a source of its closure
+        (``CONTEXT_SOURCE_NOT_IN_CLOSURE``) of a delegable kind
+        (``DELEGATION_SOURCE_UNSUPPORTED``); its first ``limit`` bytes are read
+        under one validation of the whole closure, as read_source reads them.
+        """
+        manifest = await self._originating_manifest(context, activity_types.CHILD_RUN_START)
+        refs = []
+        for handle in handles:
+            ref = manifest.resolve_handle(handle) if isinstance(handle, str) else None
+            if ref is None or ref.scope_key != manifest.boundary.scope_key:
+                raise ValueError("CONTEXT_SOURCE_NOT_IN_CLOSURE")
+            if ref.kind not in DELEGABLE_KINDS or not ref.source_id.startswith(DELEGABLE_PREFIXES):
+                raise ValueError("DELEGATION_SOURCE_UNSUPPORTED")
+            refs.append(ref)
+        values = []
+        async with self.uow_factory(AuthorizationContext.system("execution-kernel")) as work:
+            read = await self.pages.reader.bind_in_uow(work, manifest)
+            for ref in refs:
+                try:
+                    text_value, _following, total = await read(ref, offset=0, limit=limit)
+                except ValueError as error:
+                    if str(error) == "CONTEXT_SOURCE_KIND_UNSUPPORTED":
+                        raise ValueError("DELEGATION_SOURCE_UNSUPPORTED") from error
+                    raise
+                values.append(
+                    {
+                        "kind": ref.kind,
+                        "parent_ref": ref.model_dump(mode="json"),
+                        "text": text_value,
+                        "total_bytes": total,
+                    }
+                )
+        return {"boundary": manifest.boundary.model_dump(mode="json"), "sources": values}
+
+    async def _originating_manifest(self, context, activity_type, *, tool_name=None):
         scope = context.run.owner_scope
         async with self.uow_factory(AuthorizationContext.system("execution-kernel")) as work:
             state = (
@@ -25,7 +74,7 @@ class ContextReadService:
             ).replay.state
             if (
                 context.activity_id,
-                activity_types.TOOL_CALL,
+                activity_type,
                 context.generation,
             ) not in state.requested_activities:
                 raise ValueError("CONTEXT_SOURCE_READ_LINEAGE_INVALID")
@@ -43,10 +92,8 @@ class ContextReadService:
             if not isinstance(body, dict) or not isinstance(body.get("subject"), dict):
                 raise ValueError("CONTEXT_SOURCE_READ_LINEAGE_INVALID")  # noqa: TRY004 - stable failure code
             subject = ToolApprovalSubject.model_validate(body["subject"])
-            if (
-                subject.tool_name != "context_read_source"
-                or body.get("tool_call", {}).get("call_id") != subject.tool_call_id
-            ):
+            call_id = body.get("tool_call", {}).get("call_id")
+            if call_id != subject.tool_call_id or tool_name not in {None, subject.tool_name}:
                 raise ValueError("CONTEXT_SOURCE_READ_LINEAGE_INVALID")
             model_id = subject.originating_activity_id
             if (
@@ -84,4 +131,4 @@ class ContextReadService:
                 )
             ):
                 raise ValueError("CONTEXT_SOURCE_READ_LINEAGE_INVALID")
-        return await self.pages.read(manifest, source_id=source_id, cursor=cursor, limit=limit)
+        return manifest

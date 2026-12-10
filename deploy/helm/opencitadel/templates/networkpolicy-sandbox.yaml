@@ -19,13 +19,11 @@ spec:
               - key: app.kubernetes.io/component
                 operator: In
                 values: ["api", "execution-kernel"]
+      # Only the token-authenticated data plane. VNC and CDP are proxied by the
+      # sandbox app on 8080 (/vnc, /cdp); x11vnc and Chromium bind to loopback.
       ports:
         - protocol: TCP
           port: 8080
-        - protocol: TCP
-          port: 5901
-        - protocol: TCP
-          port: 9222
   egress:
     # DNS is the only cluster-internal dependency available to an untrusted
     # sandbox. Application, database, cache and metadata ranges stay blocked.

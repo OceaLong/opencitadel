@@ -24,6 +24,7 @@
 | [README.zh-CN.md](../README.zh-CN.md)                    | 项目概览与文档地图                                    |
 | [生产部署](operations/deployment.zh-CN.md)               | Docker Compose 生产部署、cloud/local 模式、备份与调优 |
 | [Ops Patrol 运维](operations/ops-patrol.zh-CN.md)        | Collector 安全边界、部署、恢复、证据与排障            |
+| [可观测性](operations/observability.zh-CN.md)            | OTLP Trace 导出、本地 Collector、Grafana 面板、管理状态页 |
 | [域名与 HTTPS](operations/https-domain-setup.zh-CN.md)   | 域名绑定与 HTTPS                                      |
 | [Helm Chart](../deploy/helm/opencitadel/README.zh-CN.md) | Kubernetes / Helm 安装与 Values                       |
 

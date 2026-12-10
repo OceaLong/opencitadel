@@ -316,6 +316,43 @@ class DBEvaluationBatchRepository:
             if callable(forget_result):
                 forget_result(result)
 
+    async def attempt_for_run(self, scope, run_id):
+        """The batch slot whose attempt admitted ``run_id`` (run_id is UNIQUE), or None."""
+        row = (
+            (
+                await self.db.execute(
+                    text(
+                        "SELECT r.id AS result_id,r.batch_id,r.case_revision_id,r.config_version_id,r.repetition,a.attempt FROM evaluation_batch_attempts a JOIN evaluation_batch_results r ON r.scope_key=a.scope_key AND r.id=a.result_id WHERE a.scope_key=:scope AND a.run_id=:run"
+                    ),
+                    params(scope, run=run_id),
+                )
+            )
+            .mappings()
+            .first()
+        )
+        return dict(row) if row else None
+
+    async def rerecord_source(self, scope, recording_job_id):
+        """The rerecord sub-batch producing a recording job's source Run, or None.
+
+        A rerecord is a ``retry_failed`` command whose ``request_payload`` names the
+        recording job; its single result's current attempt is the source Run (absent
+        until the scheduler materializes the sub-batch).
+        """
+        row = (
+            (
+                await self.db.execute(
+                    text(
+                        "SELECT b.id AS batch_id,b.status AS batch_status,r.execution_status,a.run_id FROM evaluation_batch_commands c JOIN evaluation_batches b ON b.scope_key=c.scope_key AND b.id=c.batch_id LEFT JOIN evaluation_batch_results r ON r.scope_key=b.scope_key AND r.batch_id=b.id LEFT JOIN evaluation_batch_attempts a ON a.scope_key=r.scope_key AND a.result_id=r.id AND a.attempt=r.attempt WHERE c.scope_key=:scope AND c.kind='retry_failed' AND c.payload->'request_payload'->>'rerecord_job_id'=:job"
+                    ),
+                    params(scope, job=str(recording_job_id)),
+                )
+            )
+            .mappings()
+            .first()
+        )
+        return dict(row) if row else None
+
     async def dispatch_candidates(self, claim, now, *, limit):
         from app.domain.models.scope import OwnerScope
 

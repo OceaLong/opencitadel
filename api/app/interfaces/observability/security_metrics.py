@@ -37,7 +37,10 @@ if Counter is not None:
     )
     SERVICE_KEY_AUTH_FAILURES = Counter(
         "service_key_auth_failures_total",
-        "Rejected service API key authentication attempts",
+        "Rejected service API key authentication attempts, by reason "
+        "(invalid: missing/unknown key or unavailable owner; "
+        "refused: a valid key used outside its team or owned by an auditor)",
+        ["reason"],
     )
 else:
     AUTH_LOGIN_FAILURES = None
@@ -70,6 +73,7 @@ def record_rate_limit_rejected(bucket: str) -> None:
         RATE_LIMIT_REJECTED.labels(bucket=bucket).inc()
 
 
-def record_service_key_auth_failure() -> None:
+def record_service_key_auth_failure(reason: str = "invalid") -> None:
+    """reason: invalid (missing/unknown key, unavailable owner) | refused (valid key, not here)"""
     if SERVICE_KEY_AUTH_FAILURES is not None:
-        SERVICE_KEY_AUTH_FAILURES.inc()
+        SERVICE_KEY_AUTH_FAILURES.labels(reason=reason).inc()

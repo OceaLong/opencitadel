@@ -8,6 +8,7 @@ import time
 from typing import TYPE_CHECKING, Protocol
 
 from app.application.ports.coordination import SandboxActivityStorePort
+from app.domain.external.sandbox_fault import SandboxFault
 from app.infrastructure.external.sandbox.settings import SandboxEffectiveSettings
 
 if TYPE_CHECKING:
@@ -17,6 +18,14 @@ logger = logging.getLogger(__name__)
 
 _SANDBOX_ACTIVITY_PREFIX = "sandbox:last_active:"
 _SANDBOX_ACTIVITY_TTL_SECONDS = 86400
+# Warm-up backoff while sandbox provisioning keeps failing with a typed
+# configuration fault (e.g. a missing RuntimeClass): 1, 2, 4, ... capped.
+_FAULT_BACKOFF_CAP_SECONDS = 60.0
+
+
+def fault_backoff_seconds(consecutive_faults: int) -> float:
+    """Delay before the next warm-up after ``consecutive_faults`` typed faults."""
+    return min(_FAULT_BACKOFF_CAP_SECONDS, 2.0 ** max(0, consecutive_faults - 1))
 
 
 class _PoolFactory(Protocol):
@@ -60,6 +69,8 @@ class SandboxPool:
         """Reconcile and warm the pool until the owning supervisor stops it."""
 
         logger.info("Sandbox pool policy reconciler started")
+        consecutive_faults = 0
+        fault_code: str | None = None
         try:
             while not stopping.is_set():
                 wait_seconds = 1.0
@@ -70,6 +81,7 @@ class SandboxPool:
                     async with self._lock:
                         if self._queue.qsize() < target:
                             sandbox = await self._factory.create_unpooled(settings)
+                            consecutive_faults, fault_code = _fault_cleared(fault_code)
                             await self.touch_activity(sandbox.id)
                             await self._queue.put(sandbox)
                             logger.info(
@@ -80,12 +92,27 @@ class SandboxPool:
                                 target,
                             )
                             continue
+                    consecutive_faults, fault_code = _fault_cleared(fault_code)
                     wait_seconds = min(
                         5.0,
                         float(settings.policy.cleanup_interval_seconds),
                     )
                 except asyncio.CancelledError:
                     raise
+                except SandboxFault as fault:
+                    # Deterministic until an operator fixes it: back off
+                    # exponentially and log only when the fault changes.
+                    consecutive_faults += 1
+                    wait_seconds = fault_backoff_seconds(consecutive_faults)
+                    if fault.code != fault_code:
+                        fault_code = fault.code
+                        logger.warning(
+                            "Sandbox pool warm-up blocked code=%s: %s (retrying with backoff "
+                            "up to %.0fs)",
+                            fault.code,
+                            fault.diagnostic,
+                            _FAULT_BACKOFF_CAP_SECONDS,
+                        )
                 except (OSError, RuntimeError, ValueError) as exc:
                     logger.warning("Sandbox pool reconciliation failed: %s", exc)
                 await _wait_or_stop(stopping, wait_seconds)
@@ -209,6 +236,12 @@ class SandboxPool:
         )
         if not recorded:
             logger.debug("Failed to record sandbox activity for %s", container_name)
+
+
+def _fault_cleared(fault_code: str | None) -> tuple[int, None]:
+    if fault_code is not None:
+        logger.info("Sandbox pool warm-up recovered from %s", fault_code)
+    return 0, None
 
 
 async def _wait_or_stop(stopping: asyncio.Event, seconds: float) -> None:

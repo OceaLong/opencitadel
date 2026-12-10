@@ -89,7 +89,7 @@ async def test_approval_precedes_body_and_ledger_then_exact_retry():
         async def commit(self):
             events.append("commit")
 
-        async def approve(self, *args):
+        async def approve(self, *args, **kwargs):
             events.append("approve")
             if not self.approved:
                 raise ReplayMismatch("approval_required")
@@ -462,7 +462,7 @@ async def test_same_arguments_same_ordinal_have_isolated_round_and_branch_slots(
                 uow=self,
             )
 
-        async def approve(self, *args):
+        async def approve(self, *args, **kwargs):
             pass
 
         async def commit(self):

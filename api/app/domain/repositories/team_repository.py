@@ -29,6 +29,15 @@ class TeamRepository(ABC):
     async def delete_by_id(self, team_id: str) -> None: ...
 
     @abstractmethod
+    async def lock_members_against_sends(self, team_id: str) -> None:
+        """Lock every membership row of the team before deleting it.
+
+        A tool send for a Run of a team member holds that member's row
+        (P4-05 grant guard) until the send returns; deletion waits a bounded
+        time and then fails as busy, holding nothing.
+        """
+
+    @abstractmethod
     async def transfer_resources_to_owner(self, team_id: str, owner_user_id: str) -> int:
         """Move team-owned resources into a single owner's personal space.
 

@@ -8,11 +8,28 @@ here; execution accounting retains that unknown coverage independently.
 
 import logging
 from collections.abc import Callable
+from contextvars import ContextVar, Token
 
 from app.domain.models.llm_token_usage import LLMTokenUsage, SessionTokenUsageSummary
 from app.domain.repositories.uow import IUnitOfWork
 
 logger = logging.getLogger(__name__)
+
+# Set by UsageDispatchGuard once a send was served by a replay_full cassette:
+# no provider call happened, so this sink must not count it. The mark is
+# per-send: record() consumes it, and the guard resets its token before the
+# next send (fallback) of the same Activity. It relies on the activity worker
+# running each Activity in its own asyncio task (activity_worker create_task),
+# so a mark can never outlive the Activity that set it.
+_replayed_dispatch: ContextVar[bool] = ContextVar("llm_token_usage_replayed", default=False)
+
+
+def mark_replayed_dispatch() -> Token[bool]:
+    return _replayed_dispatch.set(True)
+
+
+def reset_replayed_dispatch(token: Token[bool]) -> None:
+    _replayed_dispatch.reset(token)
 
 
 class LLMTokenUsageService:
@@ -34,7 +51,10 @@ class LLMTokenUsageService:
         cache_metric_source: str = "",
         owner_user_id: str | None = None,
         team_id: str | None = None,
-    ) -> LLMTokenUsage:
+    ) -> LLMTokenUsage | None:
+        if _replayed_dispatch.get():
+            _replayed_dispatch.set(False)  # consumed by the replayed send's usage
+            return None
         usage = LLMTokenUsage(
             session_id=session_id,
             agent=agent,

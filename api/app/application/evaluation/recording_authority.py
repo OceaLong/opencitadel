@@ -8,6 +8,7 @@ from app.application.evaluation.preflight import DependencyEvidence
 from app.domain.evaluation.errors import ReplayMismatch
 from app.domain.models.authorization import AuthorizationContext
 from app.domain.models.scope import OwnerScope, Principal
+from app.domain.services.policy.model import RiskTier
 
 
 @dataclass(frozen=True)
@@ -123,8 +124,19 @@ class RecordingAuthority:
                 raise ReplayMismatch("replay_configuration_changed")
             yield RecordingAccess(scope, manifest, uow.evaluation_recording, uow, auth, admission)
 
-    async def approve(self, access, context, policy):
-        if policy.requires_approval() and not await access.repo.approved(
+    async def approve(self, access, context, policy, *, tool=None):
+        # v2 manifests carry a decision on every slot and it is authoritative;
+        # v1 recordings have none and keep the declared-policy bool.
+        manifest = access.manifest
+        if manifest.schema_version >= 2:
+            needs = any(
+                slot.policy_decision.tier != RiskTier.T0
+                for slot in manifest.slots
+                if slot.tool == tool
+            )
+        else:
+            needs = policy.requires_approval()
+        if needs and not await access.repo.approved(
             access.scope, context.run.run_id, context.activity_id
         ):
             raise ReplayMismatch("current_approval_required")
@@ -177,6 +189,22 @@ class RecordingPreflightAuthority:
             ]
         except (ReplayMismatch, PermissionError):
             return DependencyEvidence(errors=("recording_unavailable",))
+        if suite.mode == "replay_full":
+            # A batch must never start replay against a cassette that is absent or has gaps.
+            errors = set()
+            for manifest in manifests:
+                if manifest.cassette_id is None:
+                    errors.add("cassette_missing")
+                    continue
+                try:
+                    cassette = await uow.evaluation_recording.cassette(scope, manifest.cassette_id)
+                except (ReplayMismatch, LookupError):
+                    errors.add("cassette_missing")
+                    continue
+                if not cassette.complete:
+                    errors.add("cassette_incomplete")
+            if errors:
+                return DependencyEvidence(errors=tuple(sorted(errors)))
         return DependencyEvidence(
             ready=True, revision=",".join(str(manifest.id) for manifest in manifests)
         )

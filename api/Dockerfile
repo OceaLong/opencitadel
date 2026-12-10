@@ -7,12 +7,14 @@ ARG PIP_TRUSTED_HOST=mirrors.aliyun.com
 ARG PIP_DEFAULT_TIMEOUT=300
 ARG PIP_RETRIES=5
 ARG UV_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
-ARG UV_VERSION=0.11.33
+ARG UV_VERSION=0.13.6
 ARG UV_HTTP_TIMEOUT=300
 ARG PYPI_FILES_MIRROR=https://mirrors.aliyun.com/pypi/packages/
 # 是否安装 kubernetes SDK(k8s extra)。发布/CI 镜像默认 1(全功能,Helm/K8s 部署可用);
 # 本地 docker-compose 构建传 0(本地用 docker 驱动,不需要 kubernetes 包)。
 ARG WITH_K8S=1
+# 是否安装证据包 RFC 3161 锚定依赖(anchor extra,EVIDENCE_ANCHOR=rfc3161 必需,仅 API 使用)。
+ARG WITH_ANCHOR=1
 
 ENV UV_INDEX_URL=${UV_INDEX_URL}
 ENV UV_HTTP_TIMEOUT=${UV_HTTP_TIMEOUT}
@@ -21,14 +23,14 @@ ENV UV_HTTP_TIMEOUT=${UV_HTTP_TIMEOUT}
 WORKDIR /app
 
 # 2.1 weasyprint PDF 依赖（合规证据 PDF）
-# libexpat1 升级到 trixie-security 修复版(CVE-2025-59375/CVE-2026-25210/45186/56131/56408)
+# 基础镜像落后于 trixie-security 时(如 libexpat1/libc/openssl/libzstd),整体升级到已发布修复版
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpango-1.0-0 \
     libpangocairo-1.0-0 \
     libgdk-pixbuf-2.0-0 \
     libcairo2 \
     fonts-noto-cjk \
-    && apt-get install -y --only-upgrade libexpat1 \
+    && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # 3.安装curl(docker-compose.yml 中 opencitadel-api 的 healthcheck 依赖容器内 curl 探活 /api/health/ready,
@@ -50,7 +52,7 @@ RUN if [ -n "${PYPI_FILES_MIRROR}" ]; then \
     fi
 ENV UV_LINK_MODE=copy
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-install-project $([ "$WITH_K8S" = "1" ] && echo "--extra k8s")
+    uv sync --frozen --no-dev --no-install-project $([ "$WITH_K8S" = "1" ] && echo "--extra k8s") $([ "$WITH_ANCHOR" = "1" ] && echo "--extra anchor")
 
 # 6.拷贝项目文件(忽略开发环境的库)
 COPY . .
@@ -105,7 +107,7 @@ CMD ["./execution-kernel.sh"]
 
 # The socket-owning broker alone needs the Docker CLI for fixed E04 lifecycle
 # implementations. Kernel and HTTP targets do not contain this executable.
-FROM docker:29.8.2-cli AS evaluation-docker-cli
+FROM docker:29.9.2-cli AS evaluation-docker-cli
 FROM api AS sandbox-broker
 USER root
 RUN mkdir -p /var/lib/opencitadel-evaluation && chown appuser:appuser /var/lib/opencitadel-evaluation

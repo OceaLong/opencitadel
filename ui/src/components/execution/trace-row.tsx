@@ -21,6 +21,8 @@ type Props = {
   baseline: number;
   range: number;
   complete: boolean;
+  /** Tool names announced mid-stream, shown until the formal step arrives. */
+  toolCallsStarted?: string;
   work: number | null;
   onToggle: () => void;
   onSelect: () => void;
@@ -39,6 +41,7 @@ export function TraceRow({
   baseline,
   range,
   complete,
+  toolCallsStarted,
   work,
   onToggle,
   onSelect,
@@ -48,6 +51,7 @@ export function TraceRow({
   const t = useTranslations("executionTrace");
   const status = useTranslations("executionWorkbench");
   const context = useTranslations("executionContext");
+  const stream = useTranslations("stream");
   const warning = row.cycle ? "cycle" : row.parentState !== "none" ? row.parentState : null;
   const width = interval ? spanWidth(interval.start, interval.end, range) : null;
   const timing = interval
@@ -129,6 +133,7 @@ export function TraceRow({
               ? t("logicalIdentity", { id: row.step.logical_step_id ?? row.step.step_id })
               : status(`status.${row.step.status}`)}
             {warning && ` · ${t(warning)}`}
+            {toolCallsStarted && ` · ${stream("toolCallsStarted", { names: toolCallsStarted })}`}
             {row.filteredDescendantCount > 0 &&
               ` · ${t(complete ? "hidden" : "hiddenPartial", { count: row.filteredDescendantCount })}`}
             {narrow &&

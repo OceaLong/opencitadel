@@ -13,7 +13,15 @@ const runtimeKeyManifest = JSON.parse(
 );
 
 const RUNTIME_POLICY_GROUPS = {
-  execution: ["agent", "model_resilience", "activity", "memory", "knowledge_base"],
+  execution: [
+    "agent",
+    "model_resilience",
+    "activity",
+    "memory",
+    "knowledge_base",
+    "governance",
+    "safety",
+  ],
   operations: [
     "traffic",
     "scheduler",
@@ -22,12 +30,28 @@ const RUNTIME_POLICY_GROUPS = {
     "resource_gc",
     "patrol_retention",
     "source_access",
+    "egress_proxy",
+    "kill_switch",
   ],
 };
 
 const RUNTIME_POLICY_FIELD_PATHS = [
   "agent.max_iterations",
   "agent.max_retries",
+  "agent.parallel_tool_calls",
+  "agent.max_tool_calls_per_round",
+  "agent.retrieval_mode",
+  "agent.plan_required",
+  "agent.plan_threshold_rounds",
+  "agent.tool_schema_budget_tokens",
+  "agent.tool_search_threshold",
+  "agent.code_tool_callbacks_max",
+  "agent.run_token_cap",
+  "agent.max_attempts",
+  "agent.stream_reasoning_summary",
+  "agent.delegation.max_depth",
+  "agent.delegation.max_fanout",
+  "agent.delegation.default_budget_fraction",
   "model_resilience.enabled",
   "model_resilience.fallback_enabled",
   "model_resilience.allow_cross_provider_fallback",
@@ -43,6 +67,7 @@ const RUNTIME_POLICY_FIELD_PATHS = [
   "activity.tool_timeout_seconds",
   "activity.mcp_connect_timeout_seconds",
   "memory.recall_limit",
+  "memory.recall_mode",
   "memory.vector_enabled",
   "knowledge_base.vector_enabled",
   "knowledge_base.chunk.parent_max_chars",
@@ -103,6 +128,24 @@ const RUNTIME_POLICY_FIELD_PATHS = [
   "patrol_retention.cleanup_batch_size",
   "source_access.url_allowlist",
   "source_access.url_denylist",
+  "governance.tiers",
+  "governance.self_approval",
+  "governance.quorum",
+  "governance.on_expire",
+  "governance.require_preview",
+  "governance.escalation.at_fraction",
+  "governance.escalation.chain",
+  "governance.escalation.webhook_url",
+  "safety.injection_detector",
+  "safety.external_endpoint",
+  "safety.secret_scan",
+  "sandbox.runtime_class_name",
+  "sandbox.runtime_class_user_namespaces",
+  "sandbox.chromium_sandbox",
+  "egress_proxy.mode",
+  "kill_switch.tool_names",
+  "kill_switch.integration_ids",
+  "kill_switch.run_ids",
 ];
 
 const EVALUATION_STATUS_KEYS = [
@@ -142,6 +185,34 @@ const EVALUATION_STATUS_KEYS = [
 ];
 
 const DYNAMIC_EXPANSIONS = [
+  {
+    namespace: "executionDelegations",
+    template: "status.${item.status}",
+    keys: ["status.started", "status.completed", "status.failed", "status.unknown"],
+  },
+  {
+    namespace: "executionDelegations",
+    template: "childStatusLabel.${item.child_status}",
+    keys: [
+      "childStatusLabel.new",
+      "childStatusLabel.queued",
+      "childStatusLabel.running",
+      "childStatusLabel.waiting",
+      "childStatusLabel.completed",
+      "childStatusLabel.failed",
+      "childStatusLabel.cancelled",
+    ],
+  },
+  {
+    namespace: "executionUsage",
+    template: "latency.${field}",
+    keys: ["latency.queue_wait_ms", "latency.ttft_ms", "latency.stream_ms", "latency.total_ms"],
+  },
+  {
+    namespace: "executionUsage",
+    template: "tokens.${field}",
+    keys: ["tokens.input", "tokens.output", "tokens.cache_read", "tokens.cache_write"],
+  },
   {
     namespace: "analysis",
     template: "diffStatus.${status}",
@@ -375,6 +446,14 @@ const DYNAMIC_EXPANSIONS = [
       "required_fields",
       "citations",
       "artifact",
+      "trajectory_contains",
+      "trajectory_order",
+      "trajectory_max_calls",
+      "trajectory_no_effect_without_approval",
+      "trajectory_policy_consistent",
+      "trajectory_delegation_depth",
+      "trajectory_compactions_max",
+      "trajectory_tokens_max",
     ],
   },
   {
@@ -627,6 +706,7 @@ const DYNAMIC_EXPANSIONS = [
       "evidence",
       "complianceReport",
       "executionDefinitions",
+      "observability",
     ],
   },
   {
@@ -642,6 +722,7 @@ const DYNAMIC_EXPANSIONS = [
       "evidence",
       "complianceReport",
       "executionDefinitions",
+      "observability",
     ],
   },
   {

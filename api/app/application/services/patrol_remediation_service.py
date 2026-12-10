@@ -11,14 +11,21 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from app.application.execution.admission import RunAdmissionService
+from app.application.execution.content_sanitization import sanitize_content
+from app.application.execution.policy_evaluation import (
+    PolicyEvaluationService,
+    unavailable_decision,
+)
 from app.application.ports.observability import GovernanceMetricsPort
 from app.application.ports.remediation import (
     ACTUATOR_MCP_SERVER_NAME,
     PatrolActuatorPort,
 )
 from app.application.services.audit_service import AuditService
-from app.application.services.runtime_policy_reader import OperationsPolicyReader
+from app.application.services.credential_proxy import record_credential_leak_blocked
+from app.application.services.runtime_policy_reader import PolicyHeadReader
 from app.domain.errors import BadRequestError, ConflictError, NotFoundError
+from app.domain.execution.preview import PREVIEW_SUMMARY_MAX_CHARS
 from app.domain.execution.run import RunFamily
 from app.domain.models.audit_log import AuditLog
 from app.domain.models.patrol import (
@@ -33,7 +40,21 @@ from app.domain.models.patrol import (
 from app.domain.models.scope import OwnerScope
 from app.domain.models.session import Session, SessionMode, SessionStatus
 from app.domain.repositories.uow import IUnitOfWork
-from app.domain.runtime_policy import ActivityExecutionPolicy, PatrolRemediationMode
+from app.domain.runtime_policy import (
+    ActivityExecutionPolicy,
+    PatrolRemediationMode,
+    RuntimePolicyIntegrityError,
+    RuntimePolicyStaleError,
+    RuntimePolicyUnavailableError,
+)
+from app.domain.runtime_policy.snapshot import derive_run_policy_snapshot
+from app.domain.services.policy.model import PolicyDecision, RiskTier
+from app.domain.services.tools.credential_patterns import (
+    credential_kinds,
+    redact_credentials,
+    redact_text,
+    scan_for_credentials,
+)
 from app.domain.utils.time_utils import utc_now
 
 if TYPE_CHECKING:
@@ -41,6 +62,167 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+CREDENTIAL_LEAK_BLOCKED = "CREDENTIAL_LEAK_BLOCKED"
+TOOL_PREVIEW_CHANGED = "TOOL_PREVIEW_CHANGED"
+PREVIEW_REQUIRED = "PREVIEW_REQUIRED"
+PREVIEW_UNAVAILABLE = "preview_unavailable"
+
+# Actuator plan digest contract (ops-actuator contracts.plan_digest): the
+# before-snapshot fields the plan depends on; status churn is not a new plan.
+_PLAN_BASELINE_FIELDS = ("uid", "generation", "replicas", "template_sha256")
+# Plan errors that mean the recompute failed, not that the plan changed.
+_TRANSIENT_PLAN_ERRORS = frozenset({"K8S_ERROR", "TIMEOUT", "INTERNAL", "OUTPUT_TOO_LARGE"})
+
+
+class RemediationPlanChanged(RuntimeError):
+    """The send-time plan differs from the approved one: nothing is sent.
+
+    ``plan_card`` is the recomputed plan's approval card (``plan_card``) the
+    step's re-approval binds (decision ⑪); ``None`` when the Actuator now
+    refuses the plan, which leaves nothing to re-approve.
+    """
+
+    def __init__(self, reason: str, plan_card: dict | None = None) -> None:
+        self.reason = reason
+        self.plan_card = plan_card
+        super().__init__(reason)
+
+
+class RemediationPlanUnavailable(RuntimeError):
+    """No usable plan right now (unreachable, malformed, transient error)."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+def _plan_request(remediation: PatrolRemediation) -> dict:
+    return {
+        "action": remediation.action.value,
+        "namespace": remediation.target_namespace,
+        "workload": remediation.target_workload,
+        "kind": remediation.target_kind.lower(),
+        "parameters": dict(remediation.params),
+    }
+
+
+def _plan_content_digest(envelope: dict) -> str:
+    before = envelope["before_snapshot"]
+    canonical = json.dumps(
+        {
+            "action": envelope["action"],
+            "target": envelope["target"],
+            "capability_hash": envelope["capability_hash"],
+            "baseline": {key: before.get(key) for key in _PLAN_BASELINE_FIELDS},
+            "planned_patch": envelope["planned_patch"],
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _well_formed_plan(envelope, action: str) -> dict:
+    """The envelope's plan with a digest that covers it; raises ``RemediationPlanUnavailable``.
+
+    An error envelope is returned as-is (``error_code`` set) for the caller.
+    """
+    if not isinstance(envelope, dict) or envelope.get("schema_version") != 2:
+        raise RemediationPlanUnavailable("plan_malformed")
+    if envelope.get("error_code"):
+        return envelope
+    if (
+        envelope.get("action") != action
+        or not isinstance(envelope.get("target"), dict)
+        or not isinstance(envelope.get("capability_hash"), str)
+        or not isinstance(envelope.get("before_snapshot"), dict)
+        or not isinstance(envelope.get("planned_patch"), dict)
+        or not isinstance(envelope.get("impact_summary"), str)
+        or not isinstance(envelope.get("plan_digest"), str)
+    ):
+        raise RemediationPlanUnavailable("plan_malformed")
+    if _plan_content_digest(envelope) != envelope["plan_digest"]:
+        raise RemediationPlanUnavailable("plan_digest_mismatch")
+    return envelope
+
+
+def plan_card(plan_preview: dict) -> dict:
+    """The approval card's view of a plan, for the Run's semantic payload.
+
+    ``ready``: the plan digest (the step approval's preview binding) and a
+    sanitized, credential-redacted summary of at most 2048 characters (target,
+    impact, planned patch, digest prefix); otherwise only the status.
+    """
+    if plan_preview.get("status") != "ready":
+        return {"status": PREVIEW_UNAVAILABLE}
+    target = plan_preview.get("target") or {}
+    digest_value = str(plan_preview["plan_digest"])
+    patch = json.dumps(plan_preview.get("planned_patch") or {}, ensure_ascii=False, sort_keys=True)
+    text = (
+        f"plan {digest_value[:12]} | target {target.get('kind')}/{target.get('workload')}"
+        f" in {target.get('namespace')} (uid {target.get('uid')})\n"
+        f"impact: {plan_preview.get('impact_summary') or ''}\n"
+        f"patch: {patch}"
+    )
+    cleaned = sanitize_content(text)
+    redacted, _ = redact_text(cleaned if isinstance(cleaned, str) else "")
+    return {
+        "status": "ready",
+        "plan_digest": digest_value,
+        "summary": redacted[:PREVIEW_SUMMARY_MAX_CHARS],
+    }
+
+
+def _approvable_plan(remediation: PatrolRemediation, envelope) -> dict:
+    """The plan bound into the approval subject; raises ``RemediationPlanUnavailable``."""
+    plan = _well_formed_plan(envelope, remediation.action.value)
+    if plan.get("error_code"):
+        raise RemediationPlanUnavailable(str(plan["error_code"]))
+    expected_target = {
+        "schema_version": 2,
+        "target_ref": remediation.actuator_target_ref,
+        "namespace": remediation.target_namespace,
+        "workload": remediation.target_workload,
+        "kind": remediation.target_kind.lower(),
+        "uid": remediation.actuator_target_uid,
+    }
+    if plan["target"] != expected_target:
+        raise RemediationPlanUnavailable("plan_target_mismatch")
+    if plan["capability_hash"] != remediation.actuator_capability_hash:
+        raise RemediationPlanUnavailable("plan_capability_mismatch")
+    return {
+        "status": "ready",
+        "plan_digest": plan["plan_digest"],
+        "capability_hash": plan["capability_hash"],
+        "target": plan["target"],
+        "before_snapshot": plan["before_snapshot"],
+        "planned_patch": plan["planned_patch"],
+        "impact_summary": plan["impact_summary"][:2000],
+    }
+
+
+def actuator_action_arguments(remediation) -> dict:
+    """The exact arguments of the one actuator write for an approved proposal."""
+    return {
+        "namespace": remediation.target_namespace,
+        "workload": remediation.target_workload,
+        "kind": remediation.target_kind.lower(),
+        "idempotency_key": remediation.idempotency_key,
+        "operation_id": remediation.actuator_operation_id,
+        "payload_digest": remediation.actuator_payload_digest,
+        "target_uid": remediation.actuator_target_uid,
+        **remediation.params,
+    }
+
+
+def actuator_argument_leaks(remediation) -> tuple[str, ...]:
+    """Credential kinds in the actuator write arguments (P4-06); counted when found."""
+    leaks = credential_kinds(scan_for_credentials(actuator_action_arguments(remediation)))
+    if leaks:
+        record_credential_leak_blocked("remediation_arguments", leaks)
+    return leaks
 
 
 # Closed-world catalog: only k8s_* probes have an actuator counterpart today.
@@ -221,10 +403,14 @@ class PatrolRemediationService:
         actuator_client: PatrolActuatorPort,
         patrol_run_service: PatrolRunService,
         run_admission_service: RunAdmissionService,
-        policy_reader: OperationsPolicyReader,
+        policy_reader: PolicyHeadReader,
         governance_metrics: GovernanceMetricsPort,
         audit_service: AuditService | None = None,
+        policy_evaluation: PolicyEvaluationService | None = None,
     ) -> None:
+        # ``None`` evaluator: every proposal is denied POLICY_UNAVAILABLE
+        # (fail closed); composition always injects the kernel's service.
+        self._policy_evaluation = policy_evaluation
         self._uow_factory = uow_factory
         self._audit_service = audit_service
         self._actuator_client = actuator_client
@@ -239,6 +425,119 @@ class PatrolRemediationService:
             now=utc_now(),
         )
         return active.revision.policy.patrol.remediation
+
+    async def _evaluate(
+        self,
+        remediation: PatrolRemediation,
+        *,
+        finding_level: str,
+        execution_run_id,
+        scope: OwnerScope,
+        requester_user_id: str,
+    ) -> tuple[PolicyDecision, bool]:
+        """Verdict under the governance the remediation Run will freeze; fails closed.
+
+        ``execution_run_id`` is the patrol's execution Run: a kill switch entry
+        for it stops the remediations it proposes. The flag is that
+        governance's ``require_preview``.
+        """
+        if self._policy_evaluation is None:
+            return unavailable_decision(), False
+        try:
+            active = await self._policy_reader.active_execution(require_fresh=True, now=utc_now())
+        except (
+            RuntimePolicyUnavailableError,
+            RuntimePolicyStaleError,
+            RuntimePolicyIntegrityError,
+            OSError,
+        ):
+            logger.warning("execution policy unavailable for remediation %s", remediation.id)
+            return unavailable_decision(), False
+        snapshot = derive_run_policy_snapshot(active, RunFamily.REMEDIATION)
+        decision = await self._policy_evaluation.evaluate_remediation(
+            remediation=remediation,
+            snapshot=snapshot,
+            finding_level=finding_level,
+            execution_run_id=execution_run_id,
+            scope=scope,
+            requester_user_id=requester_user_id,
+        )
+        return decision, snapshot.common.governance.require_preview
+
+    async def _plan_preview(self, server, remediation: PatrolRemediation) -> dict:
+        """The Actuator's read-only plan for the approval card; never raises.
+
+        A missing or unusable plan is ``preview_unavailable`` (the proposal
+        stays approvable unless a T2 runs under ``require_preview``).
+        """
+        try:
+            envelope = await self._actuator_client.plan_operation(
+                server, **_plan_request(remediation), policy=ActivityExecutionPolicy()
+            )
+            return _approvable_plan(remediation, envelope)
+        except RemediationPlanUnavailable as unavailable:
+            logger.info("remediation %s plan unavailable: %s", remediation.id, unavailable.reason)
+            return {"status": PREVIEW_UNAVAILABLE, "reason": unavailable.reason}
+        except Exception:  # a failed preview never blocks the proposal by itself
+            logger.warning("remediation %s plan failed", remediation.id, exc_info=True)
+            return {"status": PREVIEW_UNAVAILABLE, "reason": "plan_unavailable"}
+
+    async def verify_plan(
+        self,
+        remediation_id: str,
+        scope: OwnerScope,
+        approved: dict,
+        *,
+        policy: ActivityExecutionPolicy,
+        reapprovable: bool = True,
+    ) -> None:
+        """Send-time recompute of the approved plan (P4-04); no-op without one.
+
+        A different capability hash or plan digest (or a plan the Actuator now
+        refuses) raises ``RemediationPlanChanged`` with the recomputed plan's
+        card: the proposal stays ``PROPOSED`` and the remediation Run asks for
+        a re-approval of the new plan (decision ⑪). A recompute that cannot be
+        made (Actuator unreachable, transient error, malformed answer) raises
+        anything else and leaves the proposal sendable for a retry. An
+        ``approved`` plan without ``capability_hash`` (a re-approved plan) is
+        compared by its digest, which covers the capability hash.
+
+        Nothing is left to re-approve -- the Actuator refuses the plan, its
+        capability baseline moved (the proposal's frozen baseline would refuse
+        the send anyway), or the caller says the change limit is reached
+        (``reapprovable=False``) -- so the never-sent proposal fails
+        ``TOOL_PREVIEW_CHANGED`` and the error carries no card.
+        """
+        if not isinstance(approved, dict) or approved.get("status") != "ready":
+            return
+        remediation = await self.get(remediation_id, scope)
+        async with self._uow_factory() as uow:
+            server = await uow.mcp_server.get_by_name(ACTUATOR_MCP_SERVER_NAME)
+        if server is None or not server.enabled:
+            raise RemediationPlanUnavailable("actuator_unavailable")
+        envelope = await self._actuator_client.plan_operation(
+            server, **_plan_request(remediation), policy=policy
+        )
+        plan = _well_formed_plan(envelope, remediation.action.value)
+        code = plan.get("error_code")
+        if code in _TRANSIENT_PLAN_ERRORS:
+            raise RemediationPlanUnavailable(str(code))
+        card = None
+        if code:
+            reason = f"plan_refused:{code}"
+        else:
+            card = plan_card({"status": "ready", **plan})
+            if approved.get("capability_hash") not in {None, plan["capability_hash"]}:
+                reason = "capability_hash"
+            elif plan["plan_digest"] != approved.get("plan_digest"):
+                reason = "plan_digest"
+            else:
+                return
+        logger.warning("remediation %s plan changed since approval: %s", remediation_id, reason)
+        if card is None or reason == "capability_hash" or not reapprovable:
+            await self._reject_unsent(remediation, scope, TOOL_PREVIEW_CHANGED)
+            raise RemediationPlanChanged(reason)
+        raise RemediationPlanChanged(reason, card)
 
     async def _audit(
         self,
@@ -449,15 +748,65 @@ class PatrolRemediationService:
                     "Ops Patrol Remediation is disabled",
                     error_key="apiErrors.patrolRemediation.disabled",
                 )
-            await uow.session.save(session)
-            await uow.patrol.save_remediation(remediation)
-            self._governance_metrics.record_remediation_transition(remediation.status.value)
             if run.execution_run_id is None:
                 raise ConflictError(
                     "Patrol Run has no formal execution parent",
                     error_key="apiErrors.patrolRemediation.executionParentMissing",
                 )
             parent_run_id = run.execution_run_id
+            # Evaluated after the remediation.mode switch (disabled never
+            # reaches policy) and before anything is saved or admitted.
+            finding_level = finding.severity.value
+            # Evaluated as the proposing user in the proposal's workspace (the
+            # Run is admitted there under that user): a personal T2 is denied
+            # QUORUM_UNSATISFIABLE instead of waiting for an impossible quorum.
+            decision, require_preview = await self._evaluate(
+                remediation,
+                finding_level=finding_level,
+                execution_run_id=parent_run_id,
+                scope=scope,
+                requester_user_id=actor_user_id,
+            )
+            if decision.outcome == "deny":
+                reason = decision.reason or "POLICY_DENIED"
+                await self._audit(
+                    "patrol_remediation_policy_denied",
+                    remediation,
+                    actor_user_id,
+                    {"reason": reason, "tier": decision.tier.value},
+                )
+                raise ConflictError(
+                    f"修复提案被策略拒绝：{reason}",
+                    error_key="apiErrors.patrolRemediation.policyDenied",
+                )
+            # The Actuator's read-only plan; its digest enters the
+            # digest-bound Run input below, i.e. the approval subject.
+            plan_preview = await self._plan_preview(actuator_server, remediation)
+            # The response copy is sanitized and credential-redacted; the Run
+            # input keeps the plan the approval binds.
+            public_plan, _ = redact_credentials(sanitize_content(plan_preview))
+            remediation.plan_preview = public_plan
+            if (
+                plan_preview["status"] != "ready"
+                and require_preview
+                and decision.tier == RiskTier.T2
+            ):
+                await self._audit(
+                    "patrol_remediation_policy_denied",
+                    remediation,
+                    actor_user_id,
+                    {"reason": PREVIEW_REQUIRED, "tier": decision.tier.value},
+                )
+                raise ConflictError(
+                    f"修复提案被策略拒绝：{PREVIEW_REQUIRED}",
+                    error_key="apiErrors.patrolRemediation.policyDenied",
+                )
+            remediation.policy_tier = decision.tier
+            remediation.policy_revision_digest = decision.policy_revision_digest
+            recorded = decision.model_dump(mode="json")
+            await uow.session.save(session)
+            await uow.patrol.save_remediation(remediation)
+            self._governance_metrics.record_remediation_transition(remediation.status.value)
             await self._run_admission.admit(
                 family=RunFamily.REMEDIATION,
                 source_entity_type="session",
@@ -472,11 +821,21 @@ class PatrolRemediationService:
                     "payload_digest": remediation.actuator_payload_digest,
                     "target_uid": remediation.actuator_target_uid,
                     "target_ref": remediation.actuator_target_ref,
+                    # The verdict and its inputs, digest-bound with the Run:
+                    # the Activity re-evaluates with them before any send.
+                    "policy_decision": recorded,
+                    "finding_level": finding_level,
+                    "patrol_execution_run_id": str(parent_run_id),
+                    # Recomputed before the send (TOOL_PREVIEW_CHANGED on drift).
+                    "plan_preview": plan_preview,
                 },
                 public_input={
                     "session_id": session.id,
                     "remediation_id": remediation.id,
                 },
+                # The planner routes the approval by this tier and puts the
+                # plan card (digest-bound to the Run input's plan) on it.
+                workflow={"policy_decision": recorded, "plan_preview": plan_card(plan_preview)},
                 idempotency_key=remediation.idempotency_key,
                 parent_run_id=parent_run_id,
                 correlation_id=parent_run_id,
@@ -580,6 +939,14 @@ class PatrolRemediationService:
                 error_key="apiErrors.patrolRemediation.executionDisabled",
             )
 
+        if actuator_argument_leaks(remediation):
+            # P4-06: never claimed, never sent, never "unknown".
+            await self._reject_unsent(remediation, scope, CREDENTIAL_LEAK_BLOCKED)
+            raise ConflictError(
+                "修复提案参数含凭据样式内容，拒绝执行",
+                error_key="apiErrors.patrolRemediation.paramsTampered",
+            )
+
         # Claim the only send after preflight. Concurrent callers and crash recovery
         # query this operation; they cannot acquire a second send authorization.
         async with self._uow_factory() as uow:
@@ -608,16 +975,7 @@ class PatrolRemediationService:
             )
         self._governance_metrics.record_remediation_transition("executing")
         await self._audit("patrol_remediation_executing", remediation, scope.user_id)
-        arguments = {
-            "namespace": remediation.target_namespace,
-            "workload": remediation.target_workload,
-            "kind": remediation.target_kind.lower(),
-            "idempotency_key": remediation.idempotency_key,
-            "operation_id": remediation.actuator_operation_id,
-            "payload_digest": remediation.actuator_payload_digest,
-            "target_uid": remediation.actuator_target_uid,
-            **remediation.params,
-        }
+        arguments = actuator_action_arguments(remediation)
         try:
             envelope = await self._actuator_client.execute_action(
                 server,
@@ -679,6 +1037,17 @@ class PatrolRemediationService:
         return await self._record_operation_result(
             remediation, scope, envelope, persist=persist_outcome
         )
+
+    async def reject_credential_leak(self, remediation_id: str, scope: OwnerScope) -> None:
+        """Fail a never-sent proposal whose actuator arguments carry a credential.
+
+        Only for ``CREDENTIAL_LEAK_BLOCKED`` and only when the arguments really
+        match (re-checked here); a no-op once the proposal was claimed.
+        """
+        remediation = await self.get(remediation_id, scope)
+        if not actuator_argument_leaks(remediation):
+            raise ConflictError("修复提案参数不含凭据样式内容")
+        await self._reject_unsent(remediation, scope, CREDENTIAL_LEAK_BLOCKED)
 
     async def _reject_unsent(self, remediation, scope, code):
         async with self._uow_factory() as uow:

@@ -5,6 +5,7 @@ from uuid import UUID
 
 from app.application.execution import activity_types
 from app.application.execution.context_evidence import ActivityContextEvidence
+from app.application.execution.context_handles import activity_handle
 from app.application.execution.context_objects import ContextObjectStore
 from app.domain.execution.context_index import OriginalContentIndex
 from app.domain.execution.context_models import ContextMessage, ContextSourceRef
@@ -36,6 +37,8 @@ class ContextActivitySources:
         if kind not in {
             activity_types.MODEL_CALL,
             activity_types.TOOL_CALL,
+            # A delegation's result is the agent_delegate call's tool message.
+            activity_types.CHILD_RUN_START,
             activity_types.RETRIEVAL_SEARCH,
         }:
             raise ValueError("CONTEXT_SOURCE_KIND_UNSUPPORTED")
@@ -60,11 +63,14 @@ class ContextActivitySources:
             )
             content = data.decode()
             if following is not None:
+                # The model reads the rest through read_source by this Run's
+                # logical handle, never the internal (Run-derived) source id.
+                handle = activity_handle(state, identity, generation)
                 if index.message_metadata.get("role") == "tool":
                     content = json.dumps(
                         {
                             "_context_excerpt": {
-                                "source_id": f"activity:{identity}:{generation}",
+                                "source_id": handle,
                                 "text": content,
                                 "offset": 0,
                                 "next_offset": following,
@@ -75,7 +81,7 @@ class ContextActivitySources:
                         sort_keys=True,
                     )
                 else:
-                    content += f"\n[Excerpt; read_source activity:{identity}:{generation} for remaining original bytes.]"
+                    content += f"\n[Excerpt; read_source {handle} for remaining original bytes.]"
             message = {**index.message_metadata, "content": content}
         else:
             message = body.get("message")
@@ -84,6 +90,7 @@ class ContextActivitySources:
         expected_role = {
             activity_types.MODEL_CALL: "assistant",
             activity_types.TOOL_CALL: "tool",
+            activity_types.CHILD_RUN_START: "tool",
             activity_types.RETRIEVAL_SEARCH: "user",
         }[kind]
         if kind == activity_types.RETRIEVAL_SEARCH:

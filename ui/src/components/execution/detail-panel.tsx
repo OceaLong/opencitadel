@@ -1,5 +1,5 @@
 "use client";
-import { useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { useTranslations } from "next-intl";
 
 import { MarkdownContent } from "@/components/markdown-content";
@@ -13,7 +13,13 @@ import {
 } from "@/hooks/use-execution-detail-body";
 import { executionViewApi } from "@/lib/api/execution-view";
 import { ApiError } from "@/lib/api/fetch";
-import type { RunView, StepDetail, StepView, ViewPage } from "@/lib/api/types/execution-view";
+import type {
+  RunTools,
+  RunView,
+  StepDetail,
+  StepView,
+  ViewPage,
+} from "@/lib/api/types/execution-view";
 import { WORKBENCH_PANELS, type WorkbenchSelection } from "@/lib/execution-view/state";
 import { useAuth } from "@/providers/auth-provider";
 import { useClientDataScope } from "@/providers/client-data-provider";
@@ -22,6 +28,7 @@ import { type ApprovalActionContext, ApprovalDetail } from "./approval-detail";
 import { ArtifactPanel } from "./artifact-panel";
 import { ContextSummary } from "./context-summary";
 import { ContentSection, InvocationDetail } from "./invocation-detail";
+import { PlanPanel } from "./plan-panel";
 import { RetainedDetailPanel, type RetainedDetailPanelProps } from "./retained-detail-panel";
 import { type SourceLocator, SourcePanel } from "./source-panel";
 import { ToolIntentRefreshAction } from "./tool-intent-refresh";
@@ -102,6 +109,18 @@ function LiveDetailPanel(props: DetailPanelProps) {
             />
           </div>
         )}
+      {!detail && !(props.historical ?? selection.at !== null) && (
+        // Outside the keyed body: it keeps its value across live revisions and
+        // refetches on each one (the panel's own live refresh drives it).
+        <>
+          <ToolExposure
+            runId={run.run_id}
+            workspaceId={scope.workspaceId}
+            revision={page.revision}
+          />
+          <PlanPanel runId={run.run_id} workspaceId={scope.workspaceId} revision={page.revision} />
+        </>
+      )}
       <AuthorizedDetail
         key={key}
         {...props}
@@ -558,5 +577,73 @@ function AuthorizedDetail({
         </label>
       )}
     </div>
+  );
+}
+
+/** The Run's current tool exposure (P3-06): a live projection, never part of an as-of cut. */
+export function ToolExposure({
+  runId,
+  workspaceId,
+  revision,
+}: {
+  runId: string;
+  workspaceId: string;
+  revision: number;
+}) {
+  const t = useTranslations("executionDetail");
+  const reasons = {
+    full: t("toolExposure.reasons.full"),
+    budget: t("toolExposure.reasons.budget"),
+    threshold: t("toolExposure.reasons.threshold"),
+    plan_required: t("toolExposure.reasons.plan_required"),
+  };
+  const [tools, setTools] = useState<{ runId: string; value: RunTools } | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    executionViewApi
+      .getRunTools(runId, { workspaceId, signal: controller.signal, skipErrorHandler: true })
+      .then((value) => {
+        if (!controller.signal.aborted) setTools({ runId, value });
+      })
+      .catch(() => {
+        // Diagnostic only: a failed or denied read hides the section.
+        if (!controller.signal.aborted) setTools(null);
+      });
+    return () => controller.abort();
+    // Each live revision (new formal events) may have exposed more tools.
+  }, [runId, workspaceId, revision]);
+  const value = tools?.runId === runId ? tools.value : null;
+  if (!value || value.reason === "unrecorded") return null;
+  const packs = value.deferred_by_pack.map((item) => `${item.pack} ${item.count}`).join(", ");
+  return (
+    <section data-tool-exposure className="space-y-1 rounded-md border p-3 text-xs">
+      <h3 className="font-medium">{t("toolExposure.title")}</h3>
+      <p>{t("toolExposure.reason", { reason: reasons[value.reason] })}</p>
+      <p className="break-all">
+        {t("toolExposure.core", { count: value.core.length })}: {value.core.join(", ")}
+      </p>
+      {value.deferred_hit.length > 0 && (
+        <p className="break-all">
+          {t("toolExposure.hits", { count: value.deferred_hit.length })}:{" "}
+          {value.deferred_hit.join(", ")}
+        </p>
+      )}
+      {value.deferred_total > 0 && (
+        <details>
+          <summary>
+            {t("toolExposure.deferred", { count: value.deferred_total })}
+            {packs && ` (${packs})`}
+          </summary>
+          <ul className="list-disc pl-4">
+            {value.deferred_catalog.map((entry) => (
+              <li key={entry.name} className="break-all">
+                <span className="font-mono">{entry.name}</span>
+                {entry.description && `: ${entry.description}`}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </section>
   );
 }

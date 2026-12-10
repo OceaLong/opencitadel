@@ -39,6 +39,9 @@ from app.interfaces.schemas.base import Response
 from app.interfaces.schemas.execution_view import (
     READ_RESPONSES,
     ArtifactProvenanceResponse,
+    RunDelegationsResponse,
+    RunPlanResponse,
+    RunToolsResponse,
     StepDetailResponse,
 )
 from app.interfaces.service_dependencies import (
@@ -163,6 +166,34 @@ async def refresh_tool_intent(
     )
 
 
+class RevokeRunGrantResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revoked: bool
+
+
+@router.post(
+    "/execution-runs/{run_id}/grant/revoke",
+    response_model=Response[RevokeRunGrantResponse],
+    dependencies=[Depends(enforce_auditor_read_only)],
+)
+async def revoke_run_grant(
+    run_id: UUID,
+    ctx: WorkspaceContext = Depends(get_workspace_context),
+    service=Depends(get_agent_service),
+):
+    """Withdraw the Run's delegated grant (P4-05): no approved call sends after it.
+
+    Only the Run's requester or an owner/admin of its team (403); a Run not
+    visible in the workspace is 404; ``revoked`` is false when the grant was
+    already revoked; 409 while a send still holds the grant past the timeout.
+    """
+    revoked = await service.revoke_grant(
+        run_id, owner_scope=ctx.scope, reason="requested_by_user", principal=ctx.principal
+    )
+    return Response.success(RevokeRunGrantResponse(revoked=revoked))
+
+
 @router.get(
     "/execution-runs/{run_id}/tool-intents/{activity_id}/refresh/{command_id}",
     response_model=Response[RefreshToolIntentResponse],
@@ -229,6 +260,38 @@ async def get_view(
     service: ExecutionViewService = Depends(get_execution_view_service),
 ):
     return Response.success(await service.get_view(ctx.scope, run_id, at))
+
+
+@router.get("/execution-runs/{run_id}/tools", response_model=Response[RunToolsResponse])
+async def get_run_tools(
+    run_id: UUID,
+    ctx: WorkspaceContext = Depends(get_workspace_context),
+    service: ExecutionViewService = Depends(get_execution_view_service),
+):
+    """Core tools, tool_search hits and the unexposed deferred catalog of one Run."""
+    return Response.success(RunToolsResponse(**await service.run_tools(ctx.scope, run_id)))
+
+
+@router.get("/execution-runs/{run_id}/delegations", response_model=Response[RunDelegationsResponse])
+async def get_run_delegations(
+    run_id: UUID,
+    ctx: WorkspaceContext = Depends(get_workspace_context),
+    service: ExecutionViewService = Depends(get_execution_view_service),
+):
+    """The Run's delegations, in start order, with each child Run's status (P3-07)."""
+    return Response.success(
+        RunDelegationsResponse(items=await service.run_delegations(ctx.scope, run_id))
+    )
+
+
+@router.get("/execution-runs/{run_id}/plan", response_model=Response[RunPlanResponse])
+async def get_run_plan(
+    run_id: UUID,
+    ctx: WorkspaceContext = Depends(get_workspace_context),
+    service: ExecutionViewService = Depends(get_execution_view_service),
+):
+    """The Run's recorded plan and its version timeline (P3-08)."""
+    return Response.success(RunPlanResponse(**await service.run_plan(ctx.scope, run_id)))
 
 
 @router.get("/execution-runs/{run_id}/steps", response_model=Response[StepViewPage])

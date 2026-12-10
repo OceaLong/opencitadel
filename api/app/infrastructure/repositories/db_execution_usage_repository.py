@@ -1,14 +1,25 @@
 """Scoped immutable receipts in caller-owned transactions; no view dependencies."""
 
 import json
+from datetime import UTC, datetime
 from uuid import UUID, uuid5
 
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.application.execution import activity_types
 from app.application.execution.view_facts import attempt_key
+from app.domain.execution.principal import authority_proof, grant_scope
 from app.domain.models.execution_usage import content_revision
+from app.domain.repositories.execution_usage_repository import AuthorityUnavailable
+from app.infrastructure.execution.postgres_run_principals import PostgresRunPrincipalStore
+from app.infrastructure.repositories.db_physical_requester_repository import (
+    DBPhysicalRequesterRepository,
+)
 from app.infrastructure.repositories.db_resource_pin_repository import scope_params
+
+# Provider response-time evidence in milliseconds; queue wait is projected later.
+_LATENCY_KEYS = frozenset({"ttft_ms", "stream_ms", "total_ms"})
 
 
 def encoded(value):
@@ -99,13 +110,88 @@ class DBExecutionUsageRepository:
             raise ValueError("approval is unavailable")
         return row["subject_digest"]
 
-    async def invocation_authority(self, scope, run_id, *, lock=False):
-        """Reuse signed admission provenance and the current principal predicate."""
-        from app.domain.evaluation.configuration import digest
-        from app.domain.models.scope import OwnerScope, Principal
+    async def approval_quorum(self, scope, run_id, approval_id):
+        """Earlier approved votes on ``approval_id``, from the event stream and the inbox.
+
+        The approvers of the latest ``ApprovalQuorumProgress`` (what the Run's
+        ``approval_quorum`` holds) plus approved decisions not yet applied,
+        never the asynchronous projection; each with the voter's current
+        global role and status.
+        """
+        from app.domain.repositories.execution_usage_repository import QuorumVoter
+
+        rows = (
+            (
+                await self.session.execute(
+                    text("""
+            SELECT * FROM public.opencitadel_approval_quorum(:scope,:run,:approval)
+        """),
+                    {**scope_params(scope), "run": str(run_id), "approval": str(approval_id)},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        return tuple(
+            QuorumVoter(
+                user_id=str(row["user_id"]),
+                global_role=row["global_role"],
+                status=row["status"],
+            )
+            for row in rows
+            if row["user_id"]
+        )
+
+    async def run_requester(self, scope, run_id) -> str | None:
+        """The user whose signed admission started the Run, or None.
+
+        Read from the Run's admission ``physical_requester`` proof (for a
+        remediation Run: the user who proposed it). A system-admitted Run has
+        no user requester (None); an admission without a proof raises
+        ``LookupError``; a proof that does not verify raises ``PermissionError``.
+        """
         from app.infrastructure.repositories.db_physical_requester_repository import (
             DBPhysicalRequesterRepository,
         )
+
+        admitted = await self.session.scalar(
+            text(
+                "SELECT body FROM execution_configurations WHERE scope_key=:scope AND run_id=:run "
+                "AND body->>'stage'='admission' ORDER BY created_at,id LIMIT 1"
+            ),
+            {**scope_params(scope), "run": run_id},
+        )
+        if admitted is None or "physical_requester" not in admitted:
+            raise LookupError("invocation_requester_proof_required")
+        requester = DBPhysicalRequesterRepository(self.session, signing_secret=self.signing_secret)
+        try:
+            proof = requester.verify(admitted["physical_requester"], scope=scope, run_id=run_id)
+        except (ValueError, TypeError, KeyError) as error:
+            raise PermissionError("invocation_requester_proof_invalid") from error
+        if proof["kind"] != "user":
+            return None
+        return str(proof["principal"]["user_id"])
+
+    async def invocation_authority(self, scope, run_id, *, lock=False):
+        """See ``_invocation_authority``; a database fault is ``AuthorityUnavailable``."""
+        try:
+            return await self._invocation_authority(scope, run_id, lock=lock)
+        except SQLAlchemyError as error:
+            raise AuthorityUnavailable("invocation_authority_unavailable") from error
+
+    async def _invocation_authority(self, scope, run_id, *, lock=False):
+        """Reuse signed admission provenance and the current principal predicate.
+
+        The proof also binds the Run's delegated grant (``grant_digest``,
+        ``grant_revoked``), so its digest -- the ``authorization_epoch`` every
+        frozen invocation carries -- changes when the grant is revoked or
+        re-issued. A revoked or expired grant fails closed (``PermissionError``):
+        no frozen invocation verifies and no new one can be frozen. ``lock``
+        holds the grant row against a concurrent revocation until the caller's
+        transaction ends. Runs admitted before grants existed keep their proof.
+        """
+        from app.domain.evaluation.configuration import digest
+        from app.domain.models.scope import OwnerScope, Principal
 
         admitted = (
             (
@@ -139,7 +225,21 @@ class DBExecutionUsageRepository:
             await self.authorize_principal(scope, principal, lock=lock)
         elif proof["kind"] != "system" or not proof.get("actor"):
             raise PermissionError("invocation_requester_proof_invalid")
-        return {"scope": scope.model_dump(mode="json"), "authorization_epoch": digest(proof)}
+        status = await PostgresRunPrincipalStore(self.session).grant_status(
+            UUID(str(run_id)), lock=lock
+        )
+        grant, revoked = status if status is not None else (None, False)
+        if revoked:
+            raise PermissionError("run_grant_revoked")
+        if grant is not None and grant.expires_at <= datetime.now(UTC):
+            raise PermissionError("run_grant_expired")
+        proof = authority_proof(proof, grant, revoked=revoked)
+        return {
+            "scope": scope.model_dump(mode="json"),
+            "authorization_epoch": digest(proof),
+            # Per-call scope check at send (``verify_authority``).
+            "grant": grant_scope(grant),
+        }
 
     async def authorize_principal(self, scope, principal, *, lock=False):
         from app.infrastructure.repositories.db_evaluation_dataset_repository import (
@@ -164,6 +264,9 @@ class DBExecutionUsageRepository:
 
         if skill_id is None:
             return
+        from app.application.execution.loaded_skills import is_kernel_tool
+
+        exempt = is_kernel_tool(name, pack)
         row = (
             (
                 await self.session.execute(
@@ -183,7 +286,11 @@ class DBExecutionUsageRepository:
             row is None
             or not row["enabled"]
             or (
-                row["allowed_tools"] is not None and not is_tool_allowed(name, row["allowed_tools"])
+                # Kernel tools (plan, context paging, tool_search, skill_load)
+                # are exempt from the skill's allow-list (P3-08/P3-11).
+                not exempt
+                and row["allowed_tools"] is not None
+                and not is_tool_allowed(name, row["allowed_tools"])
             )
         ):
             raise PermissionError("tool_skill_authorization_changed")
@@ -191,6 +298,52 @@ class DBExecutionUsageRepository:
             row[pack + "_server_refs"] or []
         ):
             raise PermissionError("tool_connector_authorization_changed")
+
+    async def inherit_requester(self, scope, *, parent_run_id, run_id):
+        """The delegated child's admission proof: its parent's requester (P3-07).
+
+        Who the child acts for comes from the parent's Run principal (the
+        P4-05 inheritance the child's own principal is issued from); the
+        parent's signed admission proof supplies that requester's principal,
+        which must still be authorised in the scope now.
+        """
+        from app.domain.models.scope import OwnerScope, Principal
+
+        parent = await PostgresRunPrincipalStore(self.session).principal_for(
+            UUID(str(parent_run_id))
+        )
+        if parent is None:
+            raise PermissionError("PARENT_GRANT_REQUIRED")
+        admitted = await self.session.scalar(
+            text(
+                "SELECT body FROM execution_configurations WHERE scope_key=:scope AND run_id=:run "
+                "AND body->>'stage'='admission' ORDER BY created_at,id LIMIT 1"
+            ),
+            {**scope_params(scope), "run": parent_run_id},
+        )
+        if admitted is None or "physical_requester" not in admitted:
+            raise PermissionError("parent_requester_proof_required")
+        requester = DBPhysicalRequesterRepository(self.session, signing_secret=self.signing_secret)
+        try:
+            sealed = requester.inherit(
+                admitted["physical_requester"],
+                scope=scope,
+                parent_run_id=parent_run_id,
+                run_id=run_id,
+                requester_user_id=parent.requester_user_id,
+            )
+        except (ValueError, TypeError, KeyError) as error:
+            raise PermissionError("parent_requester_proof_invalid") from error
+        if sealed["proof"]["kind"] == "user":
+            principal = Principal.model_validate(sealed["proof"]["principal"])
+            await self.authorize_principal(
+                OwnerScope.team(principal.user_id, scope.team_id)
+                if scope.team_id
+                else OwnerScope.personal(principal.user_id),
+                principal,
+                lock=True,
+            )
+        return sealed
 
     async def capture_requester(self, scope, authorization, *, run_id):
         from app.infrastructure.repositories.db_physical_requester_repository import (
@@ -272,6 +425,7 @@ class DBExecutionUsageRepository:
         request_snapshot,
         logical_group="invoke:0",
         activity_type=activity_types.MODEL_CALL,
+        replayed=False,
     ):
         if activity_type not in {
             activity_types.MODEL_CALL,
@@ -293,6 +447,7 @@ class DBExecutionUsageRepository:
             "group": logical_group,
             "configuration": configuration_id,
             "request": encoded(request_snapshot),
+            "replayed": replayed is True,
         }
         # Claim row first, then logical allocation lock. Each call is a NEW permit,
         # never a reuse of a successfully authorized send. No SQL lock crosses HTTP.
@@ -326,8 +481,8 @@ class DBExecutionUsageRepository:
         )
         identity = str(uuid5(UUID(attempt), logical_group + ":" + str(ordinal)))
         await self.session.execute(
-            text("""INSERT INTO execution_model_dispatches(call_identity,run_id,activity_id,generation,claim_generation,attempt_id,logical_group,ordinal,configuration_id,request_snapshot,owner_user_id,team_id,created_by)
-        VALUES (:identity,:run,:activity,:generation,:claim,:attempt,:group,:ordinal,:configuration,CAST(:request AS jsonb),:owner,:team,'execution-usage')"""),
+            text("""INSERT INTO execution_model_dispatches(call_identity,run_id,activity_id,generation,claim_generation,attempt_id,logical_group,ordinal,configuration_id,request_snapshot,replayed,owner_user_id,team_id,created_by)
+        VALUES (:identity,:run,:activity,:generation,:claim,:attempt,:group,:ordinal,:configuration,CAST(:request AS jsonb),:replayed,:owner,:team,'execution-usage')"""),
             {**p, "identity": identity, "ordinal": ordinal},
         )
         return identity
@@ -342,11 +497,22 @@ class DBExecutionUsageRepository:
                 and (type(value) is not int or not 0 <= value <= 9223372036854775807)
             ):
                 raise ValueError("invalid usage count")
+        latency = fact["usage"].get("latency")
+        if latency is not None and (
+            not isinstance(latency, dict)
+            or set(latency) - _LATENCY_KEYS
+            or any(
+                value is not None
+                and (type(value) is not int or not 0 <= value <= 9223372036854775807)
+                for value in latency.values()
+            )
+        ):
+            raise ValueError("invalid usage latency")
         evidence = (
             (
                 await self.session.execute(
                     text(
-                        "SELECT d.configuration_id,c.body FROM execution_model_dispatches d JOIN execution_configurations c ON c.id=d.configuration_id AND c.scope_key=d.scope_key WHERE d.scope_key=:scope AND d.call_identity=:identity"
+                        "SELECT d.configuration_id,d.replayed,c.body FROM execution_model_dispatches d JOIN execution_configurations c ON c.id=d.configuration_id AND c.scope_key=d.scope_key WHERE d.scope_key=:scope AND d.call_identity=:identity"
                     ),
                     {**scope_params(scope), "identity": identity},
                 )
@@ -361,7 +527,13 @@ class DBExecutionUsageRepository:
             != evidence["configuration_id"]
         ):
             raise ValueError("usage configuration mismatch")
-        if "price" in evidence["body"]:
+        # Only a replayed dispatch settles as replayed; replay charges nothing.
+        if (fact.get("replayed") is True) != evidence["replayed"]:
+            raise ValueError("usage replay mismatch")
+        if evidence["replayed"]:
+            if fact.get("cost_usd") != "0":
+                raise ValueError("usage price snapshot mismatch")
+        elif "price" in evidence["body"]:
             from app.domain.models.execution_usage import PriceSnapshot
 
             price = PriceSnapshot.model_validate(evidence["body"]["price"])
@@ -372,10 +544,15 @@ class DBExecutionUsageRepository:
                 or fact.get("cost_usd") != expected_cost
             ):
                 raise ValueError("usage price snapshot mismatch")
-        p = {**scope_params(scope), "identity": identity, "fact": encoded(fact)}
+        p = {
+            **scope_params(scope),
+            "identity": identity,
+            "fact": encoded(fact),
+            "replayed": evidence["replayed"],
+        }
         await self.session.execute(
-            text("""INSERT INTO execution_model_settlements(call_identity,fact,owner_user_id,team_id,created_by)
-        VALUES (:identity,CAST(:fact AS jsonb),:owner,:team,'execution-usage') ON CONFLICT DO NOTHING"""),
+            text("""INSERT INTO execution_model_settlements(call_identity,fact,replayed,owner_user_id,team_id,created_by)
+        VALUES (:identity,CAST(:fact AS jsonb),:replayed,:owner,:team,'execution-usage') ON CONFLICT DO NOTHING"""),
             p,
         )
         row = await self.session.scalar(

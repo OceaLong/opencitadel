@@ -82,6 +82,8 @@ class FakeReportRenderer:
 
 
 class FixedEvidenceSigner:
+    algorithm = "hmac-sha256"
+
     def __init__(self, *, key_id: str = "test-key", secret: str = "test-secret") -> None:
         self._key_id = key_id
         self._secret = secret.encode()

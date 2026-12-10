@@ -20,6 +20,7 @@ from app.domain.models.inference import (
     InferencePurpose,
     ResourceVisibility,
 )
+from app.domain.models.thinking_compat import thinking_compatibility
 
 
 class _ClosedSchema(BaseModel):
@@ -69,6 +70,15 @@ class InferenceModelUpsertRequest(_ClosedSchema):
     visibility: ResourceVisibility = ResourceVisibility.PRIVATE
 
 
+class ThinkingCompatibilityResponse(_ClosedSchema):
+    """What an Anthropic call sends instead of the configured thinking mode."""
+
+    configured_mode: str
+    effective_mode: str | None
+    effective_budget_tokens: int | None = None
+    reason: str
+
+
 class InferenceModelResponse(_ClosedSchema):
     id: str
     endpoint_id: str
@@ -85,10 +95,22 @@ class InferenceModelResponse(_ClosedSchema):
     team_id: str | None = None
     created_at: datetime
     updated_at: datetime
+    # Set when the model family cannot take the configured thinking mode
+    # (e.g. budget on a model that only accepts adaptive thinking).
+    thinking_compatibility: ThinkingCompatibilityResponse | None = None
 
     @classmethod
     def from_domain(cls, model: InferenceModel) -> InferenceModelResponse:
-        return cls.model_validate(model.model_dump())
+        data = model.model_dump()
+        settings = model.settings
+        if isinstance(settings, ChatModelSettings):
+            data["thinking_compatibility"] = thinking_compatibility(
+                model.model_name,
+                settings.thinking_mode,
+                settings.thinking_budget_tokens,
+                settings.max_output_tokens,
+            )
+        return cls.model_validate(data)
 
 
 class InferenceModelListResponse(_ClosedSchema):

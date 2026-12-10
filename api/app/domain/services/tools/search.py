@@ -1,9 +1,9 @@
 from app.domain.external.search import SearchEngine
-from app.domain.models.search import SearchResults
 from app.domain.models.tool_result import ToolResult
 
 from .base import BaseTool, tool
 from .capability_policy import WEB_READ
+from .untrusted import fence_untrusted_tool_result
 
 
 class SearchTool(BaseTool):
@@ -33,8 +33,8 @@ class SearchTool(BaseTool):
         required=["query"],
         policy=WEB_READ,
     )
-    async def search_web(
-        self, query: str, date_range: str | None = None
-    ) -> ToolResult[SearchResults]:
-        """调用搜索引擎获取搜索结果后返回"""
-        return await self.search_engine.invoke(query, date_range)
+    async def search_web(self, query: str, date_range: str | None = None) -> ToolResult:
+        """调用搜索引擎获取搜索结果后返回（网页摘要为不可信内容，统一包裹横幅）"""
+        return fence_untrusted_tool_result(
+            await self.search_engine.invoke(query, date_range), fields=True
+        )

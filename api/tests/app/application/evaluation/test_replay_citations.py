@@ -199,7 +199,7 @@ async def test_exact_replay_restores_only_bound_current_canonical_citations(faul
                 manifest=manifest, repo=Repo(), scope="scope", uow=SimpleNamespace(commit=commit)
             )
 
-        async def approve(self, *args):
+        async def approve(self, *args, **kwargs):
             pass
 
     class Objects:

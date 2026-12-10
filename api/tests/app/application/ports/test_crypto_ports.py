@@ -1,14 +1,14 @@
 from pathlib import Path
 
 from app.application.ports.crypto import (
+    CredentialClassifier,
     PasswordHashPort,
-    SecretEnvelopePort,
     ServiceKeyPort,
     TokenCodecPort,
     VersionedSecretCipher,
 )
 from app.infrastructure.adapters.security_ports import (
-    FernetSecretEnvelopeAdapter,
+    HeuristicCredentialClassifier,
     JwtTokenCodecAdapter,
 )
 from app.infrastructure.security.api_key_cipher import ApiKeyCipher
@@ -24,21 +24,16 @@ def test_crypto_ports_are_runtime_checkable() -> None:
     assert isinstance(JwtTokenCodecAdapter(JwtService("x" * 32)), TokenCodecPort)
     assert isinstance(ServiceApiKeyHasher(), ServiceKeyPort)
     assert isinstance(cipher, VersionedSecretCipher)
-    assert isinstance(FernetSecretEnvelopeAdapter(cipher), SecretEnvelopePort)
+    assert isinstance(HeuristicCredentialClassifier(), CredentialClassifier)
 
 
-def test_secret_envelope_encrypts_only_sensitive_values() -> None:
-    adapter = FernetSecretEnvelopeAdapter(ApiKeyCipher("x" * 32))
+def test_credential_classifier_flags_only_sensitive_values() -> None:
+    classifier = HeuristicCredentialClassifier()
 
-    mapping = adapter.encrypt_mapping({"Authorization": "Bearer secret", "region": "cn"})
-    url = adapter.encrypt_url("https://user:password@example.test/path?token=secret")
-
-    assert mapping.scheme == "fernet_v2"
-    assert mapping.value is not None
-    assert mapping.value["Authorization"] != "Bearer secret"
-    assert mapping.value["region"] == "cn"
-    assert url.scheme == "fernet_v2"
-    assert url.value != "https://user:password@example.test/path?token=secret"
+    assert classifier.is_credential("Authorization", "Bearer secret")
+    assert not classifier.is_credential("region", "cn")
+    assert classifier.url_has_credentials("https://user:password@example.test/path?token=secret")
+    assert not classifier.url_has_credentials("https://example.test/path")
 
 
 def test_crypto_consumers_do_not_import_security_or_settings_implementations() -> None:

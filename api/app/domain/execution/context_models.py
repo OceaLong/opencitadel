@@ -15,8 +15,41 @@ from app.domain.json_values import JsonValue, deep_freeze_json
 from app.domain.runtime_policy.context import ContextPolicy
 
 SourceKind = Literal[
-    "platform", "user", "assistant", "tool", "knowledge", "memory", "attachment", "summary"
+    "platform",
+    "user",
+    "assistant",
+    "tool",
+    "knowledge",
+    "memory",
+    "attachment",
+    "summary",
+    "plan",
+    "skill",
+    "reasoning",
 ]
+
+
+# Opaque provider reasoning continuation. Signatures / encrypted content are
+# provider secrets: carried byte for byte, never parsed, logged or published.
+_REASONING_BLOCKS = {
+    ("anthropic", "thinking"): ("thinking", "signature"),
+    ("anthropic", "redacted_thinking"): ("data",),
+    ("openai", "reasoning"): ("id", "encrypted_content"),
+}
+
+
+def validate_reasoning_block(block):
+    """One provider-native reasoning block in its closed, tagged shape."""
+    if not isinstance(block, dict):
+        raise ValueError("reasoning block must be an object")  # noqa: TRY004 - Pydantic validation
+    fields = _REASONING_BLOCKS.get((block.get("provider"), block.get("type")))
+    if fields is None or set(block) != {"provider", "type", *fields}:
+        raise ValueError("unsupported reasoning block shape")
+    if any(not isinstance(block[name], str) for name in fields) or any(
+        not block[name] for name in fields if name != "thinking"
+    ):
+        raise ValueError("reasoning block fields must be opaque provider strings")
+    return block
 
 
 def context_digest(value) -> str:
@@ -113,11 +146,20 @@ class ContextMessage(DefinitionValue):
     name: Annotated[str, Field(min_length=1, max_length=255)] | None = None
     tool_call_id: Annotated[str, Field(min_length=1, max_length=255)] | None = None
     tool_calls: tuple[dict[str, JsonValue], ...] = Field(default=(), max_length=16)
+    # Phase-3: omitted while empty so every historical message keeps its digest.
+    reasoning: tuple[dict[str, JsonValue], ...] = Field(
+        default=(), max_length=64, exclude_if=lambda value: not value
+    )
 
     @field_validator("tool_calls")
     @classmethod
     def freeze_calls(cls, value):
         return tuple(deep_freeze_json(item) for item in value)
+
+    @field_validator("reasoning")
+    @classmethod
+    def freeze_reasoning(cls, value):
+        return tuple(deep_freeze_json(validate_reasoning_block(item)) for item in value)
 
     @field_validator("media_parts")
     @classmethod
@@ -136,6 +178,8 @@ class ContextMessage(DefinitionValue):
             raise ValueError("tool message requires its exact call identity")
         if self.tool_calls and self.role != "assistant":
             raise ValueError("only assistant messages can contain tool calls")
+        if self.reasoning and self.role != "assistant":
+            raise ValueError("only assistant messages can carry provider reasoning")
         for call in self.tool_calls:
             if call.get("type") != "function" or not isinstance(call.get("id"), str):
                 raise ValueError("unsupported tool call shape")
@@ -157,7 +201,30 @@ class ContextMessage(DefinitionValue):
             value["tool_call_id"] = self.tool_call_id
         if self.tool_calls:
             value["tool_calls"] = list(self.tool_calls)
+        if self.reasoning:
+            value["reasoning"] = list(self.reasoning)
         return value
+
+
+class ContextSafetyAnnotation(DefinitionValue):
+    """Safety findings over a source's untrusted text (P4-07); never the text itself.
+
+    ``redactions`` counts secret spans replaced in the model-visible text;
+    ``suspicion_score``/``signals`` are the heuristic injection detector's
+    (0 and empty when it is off). Deterministic in the source content.
+    """
+
+    suspicion_score: float = Field(ge=0.0, le=1.0)
+    signals: tuple[Annotated[str, Field(min_length=1, max_length=64)], ...] = Field(
+        default=(), max_length=16
+    )
+    redactions: int = Field(default=0, ge=0)
+
+
+class ContextSourceSafety(ContextSafetyAnnotation):
+    """A selected source's annotation as recorded in the manifest."""
+
+    source_id: Annotated[str, Field(min_length=1, max_length=512)]
 
 
 class ContextSource(DefinitionValue):
@@ -167,6 +234,12 @@ class ContextSource(DefinitionValue):
     current_task: bool = False
     messages_digest: Digest | None = None
     original_closure: tuple[ContextSourceRef, ...] = Field(default=(), max_length=4096)
+    # Only a kind ``reasoning`` source names the model round that produced it.
+    round_index: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    # Phase-4: set only when the untrusted text had a finding (omitted otherwise).
+    safety: ContextSafetyAnnotation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def source_protocol(self):
@@ -193,6 +266,25 @@ class ContextSource(DefinitionValue):
             raise ValueError("untrusted source must be a non-executable evidence message")
         if self.ref.kind == "summary" and not self.original_closure:
             raise ValueError("summary requires an original source closure")
+        if self.ref.kind == "reasoning":
+            message = self.messages[0]
+            target = self.original_closure[0] if len(self.original_closure) == 1 else None
+            if (
+                not self.protected
+                or self.round_index is None
+                or len(self.messages) != 1
+                or message.role != "assistant"
+                or message.content
+                or message.tool_calls
+                or not message.reasoning
+                or len({block["provider"] for block in message.reasoning}) != 1
+                or target is None
+                or target.kind != "assistant"
+                or not target.source_id.startswith("activity:")
+            ):
+                raise ValueError("reasoning source must be one protected provider turn")
+        elif self.round_index is not None or any(message.reasoning for message in self.messages):
+            raise ValueError("only a reasoning source carries provider reasoning")
         calls = [call["id"] for message in self.messages for call in message.tool_calls]
         results = [message.tool_call_id for message in self.messages if message.role == "tool"]
         if len(calls) != len(set(calls)) or sorted(calls) != sorted(results):
@@ -209,7 +301,44 @@ class ContextSource(DefinitionValue):
 
 class ContextOmission(DefinitionValue):
     source: ContextSourceRef
-    reason: Literal["covered_by_summary", "unavailable", "not_selected"]
+    reason: Literal["covered_by_summary", "unavailable", "not_selected", "reasoning_expired"]
+
+
+class ExposureSet(DefinitionValue):
+    """Tool names exposed to one model turn and why the deferred set was cut."""
+
+    core: tuple[str, ...]
+    deferred_hit: tuple[str, ...]
+    reason: Literal["full", "budget", "threshold", "plan_required"]
+
+
+class ReasoningRef(DefinitionValue):
+    """A provider reasoning block replayed into the next turn, by stored object."""
+
+    provider: Annotated[str, Field(min_length=1, max_length=64)]
+    round_index: int = Field(ge=0)
+    digest: Digest
+    object_ref: Annotated[str, Field(min_length=1, max_length=2048)]
+
+
+# A model-visible source name: Run-independent, never a run, Activity, event,
+# file or database identity (see application/execution/context_handles.py).
+HANDLE_PATTERN = r"^[a-z][a-z0-9_.:/-]{0,127}$"
+
+
+class ContextHandle(DefinitionValue):
+    source_id: Annotated[str, Field(min_length=1, max_length=512)]
+    handle: Annotated[str, Field(pattern=HANDLE_PATTERN)]
+
+
+def handle_table(handles, refs):
+    """``{source_id: handle}`` for ``refs``; every one named, every name unique."""
+    table = {item.source_id: item.handle for item in handles}
+    if len(table) != len(handles) or len(set(table.values())) != len(table):
+        raise ValueError("context source handles are ambiguous")
+    if any(ref.source_id not in table for ref in refs):
+        raise ValueError("context source handle missing")
+    return table
 
 
 class ContextManifest(DefinitionValue):
@@ -231,14 +360,48 @@ class ContextManifest(DefinitionValue):
     input_budget: int = Field(ge=1)
     output_tokens: int = Field(ge=1)
     counting_method: Literal["utf8-byte-upper-v1"] = "utf8-byte-upper-v1"
+    # Phase-3 additions are omitted from the stored shape while absent, so
+    # every manifest compiled without them keeps its historical digest.
+    round_batch_digest: Digest | None = Field(default=None, exclude_if=lambda value: value is None)
+    exposure_set: ExposureSet | None = Field(default=None, exclude_if=lambda value: value is None)
+    reasoning_refs: tuple[ReasoningRef, ...] = Field(
+        default=(), max_length=64, exclude_if=lambda value: not value
+    )
+    # The model-visible name of every selected and original source; read_source
+    # resolves a name only through this table.
+    handles: tuple[ContextHandle, ...] = Field(default=(), max_length=4352)
+    # Phase-4 (P4-07): safety annotations of selected sources with a finding,
+    # by source id. Omitted while empty: such manifests keep their digest.
+    source_safety: tuple[ContextSourceSafety, ...] = Field(
+        default=(), max_length=256, exclude_if=lambda value: not value
+    )
 
     @field_validator("tools")
     @classmethod
     def freeze_tools(cls, value):
         return tuple(deep_freeze_json(item) for item in value)
 
+    def resolve_handle(self, handle):
+        """The original source a model-visible handle names in this manifest, else None."""
+        matches = [item.source_id for item in self.handles if item.handle == handle]
+        if len(matches) != 1:
+            return None
+        return next((ref for ref in self.original_closure if ref.source_id == matches[0]), None)
+
+    def handle_of(self, source_id):
+        return next((item.handle for item in self.handles if item.source_id == source_id), None)
+
     @model_validator(mode="after")
     def manifest_integrity(self):
+        refs = {ref.source_id for ref in (*self.sources, *self.original_closure)}
+        handle_table(self.handles, ())
+        if {item.source_id for item in self.handles} != refs:
+            raise ValueError("context source handles must name exactly the manifest sources")
+        safety_ids = [item.source_id for item in self.source_safety]
+        if len(set(safety_ids)) != len(safety_ids) or not set(safety_ids) <= {
+            ref.source_id for ref in self.sources
+        }:
+            raise ValueError("context safety annotations must name selected sources once")
         if self.messages_digest != context_digest([message.wire() for message in self.messages]):
             raise ValueError("context messages digest mismatch")
         if self.estimated_tokens > self.input_budget:
@@ -287,19 +450,35 @@ class ContextCompactionGroup(DefinitionValue):
     label_sources: tuple[str, ...] = Field(min_length=1, max_length=4096)
 
 
+# The last message of every summary chunk: summary input ends with a user turn.
+SUMMARY_CLOSING = ContextMessage(
+    role="user",
+    content="End of evidence. Return only the JSON summary of the evidence above, as instructed.",
+)
+
+
 class ContextCompactionChunk(DefinitionValue):
     ordinal: int = Field(ge=0, le=127)
     sources: tuple[ContextSourceRef, ...]
     messages: tuple[ContextMessage, ...]
     digest: Digest
     groups: tuple[ContextCompactionGroup, ...] = Field(default=(), max_length=256)
+    # Model-visible names of the chunk's sources and summary groups; a summary
+    # attributes its facts by these names and is mapped back before it is kept.
+    handles: tuple[ContextHandle, ...] = Field(default=(), max_length=4352)
 
     @model_validator(mode="after")
     def chunk_integrity(self):
+        if any(ref.kind == "reasoning" for ref in self.sources) or any(
+            message.reasoning for message in self.messages
+        ):
+            raise ValueError("provider reasoning never enters compaction")
         material = {
             "sources": [source.model_dump(mode="json") for source in self.sources],
             "messages": [message.wire() for message in self.messages],
+            "handles": [item.model_dump(mode="json") for item in self.handles],
         }
+        names = handle_table(self.handles, self.sources)
         if self.groups:
             material["groups"] = [group.model_dump(mode="json") for group in self.groups]
             position = 1
@@ -309,11 +488,12 @@ class ContextCompactionChunk(DefinitionValue):
                     group.start != position
                     or position + group.message_count > len(self.messages)
                     or not set(group.label_sources) <= refs.keys()
+                    or group.source_id not in names
                     or self.messages[position].wire()
                     != {
                         "role": "user",
                         "content": "Source identities for the following evidence: "
-                        + ", ".join(group.label_sources),
+                        + ", ".join(names[source] for source in group.label_sources),
                     }
                     or (
                         group.kind != "summary"
@@ -324,11 +504,20 @@ class ContextCompactionChunk(DefinitionValue):
                 ):
                     raise ValueError("compaction group evidence mismatch")
                 position += group.message_count
-            if position != len(self.messages):
+            # A chunk ends with the closing user instruction (a provider never
+            # receives an assistant turn last); chunks planned before it have none.
+            closed = position == len(self.messages) - 1 and (
+                self.messages[-1].wire() == SUMMARY_CLOSING.wire()
+            )
+            if position != len(self.messages) and not closed:
                 raise ValueError("compaction group evidence incomplete")
         if context_digest(material) != self.digest:
             raise ValueError("compaction chunk digest mismatch")
         return self
+
+    def source_for_handle(self, handle):
+        """The internal source id a summary attributed by ``handle``; the handle if unknown."""
+        return next((item.source_id for item in self.handles if item.handle == handle), handle)
 
 
 class ContextCompactionRequest(DefinitionValue):

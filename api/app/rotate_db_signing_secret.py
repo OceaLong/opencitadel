@@ -27,6 +27,7 @@ def main() -> None:
     engine = create_engine(
         sqlalchemy_sync_migration_database_uri(settings),
         pool_pre_ping=True,
+        hide_parameters=True,
     )
     try:
         with engine.begin() as connection:

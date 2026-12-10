@@ -14,8 +14,8 @@ from app.domain.models.integration_runtime import MCPTransport
 from app.domain.models.integration_server import A2AServerRecord, MCPServerRecord
 from app.domain.models.scope import OwnerScope
 from app.domain.services.tools.capability_policy import INTEGRATION_READ
-from app.infrastructure.adapters.security_ports import FernetSecretEnvelopeAdapter
-from app.infrastructure.security.api_key_cipher import ApiKeyCipher
+from app.infrastructure.adapters.security_ports import HeuristicCredentialClassifier
+from tests.app.integration_secret_support import MemorySecretStore, memory_secret_service
 
 _OUTBOUND_POLICY = OutboundNetworkPolicy(
     allowed_ports=frozenset({80, 443, 8090, 8091}),
@@ -23,11 +23,11 @@ _OUTBOUND_POLICY = OutboundNetworkPolicy(
 
 
 def _mcp_service(uow_factory) -> MCPServerService:
-    cipher = ApiKeyCipher("test-secret-key-for-unit-tests-only")
     return MCPServerService(
         uow_factory=uow_factory,
-        secret_envelope=FernetSecretEnvelopeAdapter(cipher),
+        credentials=HeuristicCredentialClassifier(),
         outbound_policy=_OUTBOUND_POLICY,
+        secret_service=memory_secret_service(MemorySecretStore()),
     )
 
 
@@ -157,6 +157,7 @@ class _MCPRepo:
 class _MCPUow:
     def __init__(self, repo):
         self.mcp_server = repo
+        self.integration_secret = MemorySecretStore()
 
     async def __aenter__(self):
         return self

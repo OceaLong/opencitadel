@@ -16,6 +16,7 @@ from app.interfaces.schemas.session import (
     ExecutionEventResponse,
     GetSessionResponse,
     ListSessionItem,
+    SkillBindingResponse,
     TokenUsageSummaryResponse,
 )
 from app.interfaces.schemas.skill import SkillSummaryResponse
@@ -106,6 +107,9 @@ async def build_get_session_response(
         events_next_cursor=event_page.next_cursor if event_page else None,
         model_id=session.model_id,
         skill_id=session.skill_id,
+        skill_bindings=[
+            SkillBindingResponse(**item.model_dump()) for item in session.skill_bindings
+        ],
         thinking_enabled=session.thinking_enabled,
         model=model_resp,
         skill=skill_resp,

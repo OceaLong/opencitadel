@@ -1,7 +1,15 @@
 """Closed Runtime Policy domain contracts."""
 
 from app.domain.runtime_policy.canonical import canonical_policy_bytes, policy_digest
+from app.domain.runtime_policy.cedar import (
+    CEDAR_SCHEMA_DIGEST,
+    CEDAR_TEXT_MAX_BYTES,
+    CedarPolicyRevision,
+    cedar_revision_digest,
+    validate_cedar_text,
+)
 from app.domain.runtime_policy.errors import (
+    CedarPolicyInvalidError,
     RuntimePolicyHeadConflictError,
     RuntimePolicyIntegrityError,
     RuntimePolicyStaleError,
@@ -9,8 +17,11 @@ from app.domain.runtime_policy.errors import (
 )
 from app.domain.runtime_policy.execution import (
     ActivityExecutionPolicy,
+    AgentDelegationPolicy,
     AgentExecutionPolicy,
     ExecutionPolicy,
+    GovernanceEscalationPolicy,
+    GovernanceExecutionPolicy,
     KnowledgeBaseExecutionPolicy,
     KnowledgeChunkPolicy,
     KnowledgeDocumentPolicy,
@@ -21,9 +32,13 @@ from app.domain.runtime_policy.execution import (
     KnowledgeRetrievalPolicy,
     MemoryExecutionPolicy,
     ModelResiliencePolicy,
+    SafetyExecutionPolicy,
     initial_execution_policy,
 )
 from app.domain.runtime_policy.operations import (
+    DelegationOperationsPolicy,
+    EgressProxyOperationsPolicy,
+    KillSwitchPolicy,
     OperationsPolicy,
     PatrolAdmissionMode,
     PatrolOperationsPolicy,
@@ -61,17 +76,27 @@ from app.domain.runtime_policy.snapshot import (
 )
 
 __all__ = [
+    "CEDAR_SCHEMA_DIGEST",
+    "CEDAR_TEXT_MAX_BYTES",
     "ActiveExecutionPolicy",
     "ActiveOperationsPolicy",
     "ActivityExecutionPolicy",
+    "AgentDelegationPolicy",
     "AgentExecutionPolicy",
     "AgentRunPolicy",
     "AskRunPolicy",
     "AutomationRunPolicy",
+    "CedarPolicyInvalidError",
+    "CedarPolicyRevision",
     "CommonRunPolicy",
+    "DelegationOperationsPolicy",
+    "EgressProxyOperationsPolicy",
     "ExecutionPolicy",
     "ExecutionPolicyRevision",
     "FamilyRunPolicy",
+    "GovernanceEscalationPolicy",
+    "GovernanceExecutionPolicy",
+    "KillSwitchPolicy",
     "KnowledgeBaseExecutionPolicy",
     "KnowledgeChunkPolicy",
     "KnowledgeDocumentPolicy",
@@ -102,13 +127,16 @@ __all__ = [
     "RuntimePolicyPair",
     "RuntimePolicyStaleError",
     "RuntimePolicyUnavailableError",
+    "SafetyExecutionPolicy",
     "SandboxOperationsPolicy",
     "SchedulerPolicy",
     "SourceAccessPolicy",
     "TrafficPolicy",
     "canonical_policy_bytes",
+    "cedar_revision_digest",
     "derive_run_policy_snapshot",
     "initial_execution_policy",
     "policy_digest",
+    "validate_cedar_text",
     "validate_run_policy_snapshot",
 ]

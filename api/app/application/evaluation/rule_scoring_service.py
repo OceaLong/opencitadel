@@ -1,5 +1,7 @@
 """Durable rule consumer; E08 owns the independently pending model source."""
 
+from dataclasses import replace
+
 from app.application.evaluation.rule_evaluator import IsolatedRuleEvaluator
 from app.domain.evaluation.scoring import ScoringProjectionAdvanced
 from app.domain.models.authorization import AuthorizationContext
@@ -42,6 +44,13 @@ class RuleScoringService:
             for s in rule.get("sources", ())
         )
         evidence = await self.evidence.read(scope, principal, candidate, resources=resources)
+        if any(str(rule.get("kind", "")).startswith("trajectory_") for rule in case.rules):
+            evidence = replace(
+                evidence,
+                evidence=replace(
+                    evidence.evidence, trajectory=await self._trajectory(scope, candidate.run_id)
+                ),
+            )
         applicable = tuple(case.applicable_dimensions) or tuple(d.id for d in rubric.dimensions)
         scores = []
         for index, rule in enumerate(case.rules):
@@ -77,9 +86,17 @@ class RuleScoringService:
                 request_id=f"rule:{candidate.result_id}:{candidate.run_revision}",
                 required_dimensions=required,
                 applicable_dimensions=applicable,
+                evaluation_names={
+                    f"rule:{i}": str(rule.get("kind", "rule")) for i, rule in enumerate(case.rules)
+                },
             )
             await work.commit()
             return revision
+
+    async def _trajectory(self, scope, run_id):
+        """Optional evidence: derivation failure leaves trajectory rules not_evaluable."""
+        async with self.uow_factory(AuthorizationContext.system("execution-kernel")) as work:
+            return await work.evaluation_recording.trajectory_for_run(scope, run_id)
 
     async def score_batch(self, scope, batch_id, *, limit=100):
         if type(limit) is not int or not 1 <= limit <= 100:

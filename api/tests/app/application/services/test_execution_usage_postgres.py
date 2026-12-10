@@ -585,3 +585,264 @@ async def test_early_settlement_cannot_retrofill_dispatch_cut_and_new_claim_is_d
         assert first_usage["unknown_usage_calls"] == first_usage["calls"]
         assert last_usage["known_input_count"] == 12
         assert last_usage["unknown_usage_calls"] == 1
+
+
+async def test_run_view_tokens_and_latency_match_provider_usage():  # P5-A07
+    from app.application.dto.execution_view import UsageTokens
+    from app.application.services.execution_view_service import ExecutionViewService
+    from app.domain.execution.trace_identity import trace_id_for
+    from app.domain.models.authorization import AuthorizationContext
+    from app.infrastructure.execution.postgres_execution_usage import ExecutionUsageMaintenance
+    from app.infrastructure.execution.postgres_execution_view import PostgresExecutionView
+    from app.infrastructure.execution.postgres_formal_projector import PostgresFormalProjector
+    from app.infrastructure.repositories.db_execution_usage_repository import (
+        DBExecutionUsageRepository,
+    )
+
+    _, producer, _, handler = await production_run(activity_type="model.call")
+    usage = {
+        **normalize_usage(
+            {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 60},
+            },
+            provider="openai",
+        ),
+        "latency": {"ttft_ms": 120, "stream_ms": 400, "total_ms": 520},
+    }
+    async with execution_admin_session() as db:
+        await db.execute(
+            text(
+                "UPDATE execution_activity_tasks SET claim_deadline=CURRENT_TIMESTAMP+INTERVAL '1 hour' WHERE activity_id=:id"
+            ),
+            {"id": producer.activity_id},
+        )
+        repo = DBExecutionUsageRepository(db)
+        config = await repo.snapshot(
+            producer.scope,
+            producer.run_id,
+            {"price_revision": "fixed", "settings": {}, "tools": {}, "prompt": {}},
+            "production",
+        )
+        kwargs = {
+            "run_id": producer.run_id,
+            "activity_id": producer.activity_id,
+            "generation": 0,
+            "claim_generation": 1,
+            "configuration_id": config,
+            "request_snapshot": {},
+        }
+        settled = await repo.allocate(producer.scope, **kwargs)
+        await repo.allocate(producer.scope, **kwargs)  # never settled: unknown usage
+        await repo.record(
+            producer.scope,
+            settled,
+            {"call_identity": settled, "usage": usage, "model_revision": "provider-2026"},
+        )
+        with pytest.raises(ValueError, match="latency"):
+            await repo.record(
+                producer.scope,
+                settled,
+                {"call_identity": settled, "usage": {**usage, "latency": {"ttft_ms": -1}}},
+            )
+        await db.commit()
+    maintenance = ExecutionUsageMaintenance(
+        session_factory=execution_admin_session,
+        authorization=AuthorizationContext.system("p5-usage"),
+        handler=handler,
+    )
+    await maintenance.process_pending()
+    await maintenance.process_pending()
+    await PostgresFormalProjector(
+        session_factory=execution_admin_session,
+        authorization=AuthorizationContext.system("p5-usage"),
+    ).run_once(producer.scope, limit=1000)
+    async with execution_admin_session() as db:
+        row = (
+            (
+                await db.execute(
+                    text("SELECT * FROM execution_usage_facts WHERE call_identity=:id"),
+                    {"id": settled},
+                )
+            )
+            .mappings()
+            .one()
+        )
+    assert (row["cache_read_tokens"], row["cache_write_tokens"]) == (60, None)
+    assert (row["ttft_ms"], row["stream_ms"], row["total_ms"]) == (120, 400, 520)
+    assert row["queue_wait_ms"] >= 0
+    assert row["replayed"] is False
+
+    views = ExecutionViewService(
+        PostgresExecutionView(
+            session_factory=execution_admin_session,
+            authorization=AuthorizationContext.system("p5-usage"),
+        ),
+        cursor_secret=b"p5-usage-view-cursor-secret",
+        trace_url_template="https://traces.example/trace/{trace_id}",
+    )
+    view = await views.get_view(producer.scope, producer.run_id)
+    g = view.run.usage["production"]
+    assert g.tokens == UsageTokens(input=100, output=20, cache_read=60, cache_write=None)
+    assert g.latency.ttft_ms == 120
+    assert g.latency.stream_ms == 400
+    assert g.latency.total_ms == 520
+    assert g.unknown_usage_calls == 1
+    assert g.replayed_calls == 0
+    assert g.by_model["provider-2026"].tokens.input == 100
+    assert g.by_model["unknown"].tokens == UsageTokens()
+    assert view.run.trace_id == trace_id_for(producer.run_id)
+    assert view.run.trace_url == f"https://traces.example/trace/{view.run.trace_id}"
+    step = next(s for s in view.steps if s.kind == "model")
+    assert step.latency.queue_wait_ms >= 0
+    assert step.latency.ttft_ms == 120
+    assert step.tokens == UsageTokens(input=100, output=20, cache_read=60, cache_write=None)
+
+
+async def test_settlement_metrics_count_once_across_reprojection_and_rebuild():
+    from prometheus_client import REGISTRY
+
+    from app.domain.models.authorization import AuthorizationContext
+    from app.infrastructure.execution.postgres_execution_usage import ExecutionUsageMaintenance
+    from app.infrastructure.execution.postgres_formal_projector import PostgresFormalProjector
+    from app.infrastructure.repositories.db_execution_usage_repository import (
+        DBExecutionUsageRepository,
+    )
+
+    model = "configured-" + uuid4().hex
+    tokens = {"model": model}
+
+    def sample(name, labels):
+        return REGISTRY.get_sample_value(name, labels) or 0.0
+
+    def snapshot():
+        return (
+            sample("llm_tokens_total", {**tokens, "type": "input"}),
+            sample("llm_tokens_total", {**tokens, "type": "cache_read"}),
+            sample("execution_model_ttft_seconds_count", {"provider": "openai"}),
+        )
+
+    _, producer, _, handler = await production_run(activity_type="model.call")
+    usage = {
+        **normalize_usage(
+            {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 60},
+            },
+            provider="openai",
+        ),
+        "latency": {"ttft_ms": 120, "stream_ms": 400, "total_ms": 520},
+    }
+    async with execution_admin_session() as db:
+        await db.execute(
+            text(
+                "UPDATE execution_activity_tasks SET claim_deadline=CURRENT_TIMESTAMP+INTERVAL '1 hour' WHERE activity_id=:id"
+            ),
+            {"id": producer.activity_id},
+        )
+        repo = DBExecutionUsageRepository(db)
+        config = await repo.snapshot(
+            producer.scope,
+            producer.run_id,
+            {
+                "price_revision": "fixed",
+                "configured_model": model,
+                "provider": "openai",
+                "settings": {},
+                "tools": {},
+                "prompt": {},
+            },
+            "production",
+        )
+        settled = await repo.allocate(
+            producer.scope,
+            run_id=producer.run_id,
+            activity_id=producer.activity_id,
+            generation=0,
+            claim_generation=1,
+            configuration_id=config,
+            request_snapshot={},
+        )
+        await repo.record(
+            producer.scope,
+            settled,
+            {"call_identity": settled, "usage": usage, "model_revision": "provider-" + uuid4().hex},
+        )
+        await db.commit()
+    auth = AuthorizationContext.system("p5-usage")
+    maintenance = ExecutionUsageMaintenance(
+        session_factory=execution_admin_session, authorization=auth, handler=handler
+    )
+    projector = PostgresFormalProjector(session_factory=execution_admin_session, authorization=auth)
+    before = snapshot()
+    await maintenance.process_pending()  # dispatch phase: unknown, records nothing
+    await projector.run_once(producer.scope, limit=1000)
+    assert snapshot() == before
+    await maintenance.process_pending()  # settlement phase
+    from unittest.mock import patch
+
+    from app.infrastructure.execution import postgres_playback
+
+    real_checkpoint = postgres_playback.maybe_write_checkpoint
+    calls = {"n": 0}
+
+    async def fail_once(session, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("forced failure after the usage upsert")
+        return await real_checkpoint(session, **kwargs)
+
+    with patch.object(postgres_playback, "maybe_write_checkpoint", fail_once):
+        with pytest.raises(RuntimeError, match="forced failure"):
+            await projector.run_once(producer.scope, limit=1000)
+        assert snapshot() == before  # rolled back: nothing counted
+        await projector.run_once(producer.scope, limit=1000)  # retry commits
+    once = snapshot()
+    assert once == (before[0] + 100, before[1] + 60, before[2] + 1)
+    await maintenance.process_pending()
+    await projector.run_once(producer.scope, limit=1000)  # re-projection, nothing new
+    await projector.rebuild(producer.scope)  # full replay through the rebuild path
+    assert snapshot() == once
+
+
+async def test_queue_wait_is_unknown_unless_projection_is_the_facts_attempt():
+    from app.application.execution.view_facts import attempt_key
+    from app.domain.models.authorization import AuthorizationContext
+    from app.infrastructure.execution.postgres_execution_usage import _queue_wait_ms
+    from app.infrastructure.execution.postgres_formal_projector import PostgresFormalProjector
+
+    _, producer, _, _ = await production_run(activity_type="model.call")
+    await PostgresFormalProjector(
+        session_factory=execution_admin_session,
+        authorization=AuthorizationContext.system("p5-queue-wait"),
+    ).run_once(producer.scope, limit=1000)
+
+    def dispatch(claim_generation, generation=0):
+        return {
+            "activity_id": producer.activity_id,
+            "run_id": producer.run_id,
+            "generation": generation,
+            "claim_generation": claim_generation,
+            "attempt_id": attempt_key(str(producer.activity_id), generation, claim_generation),
+        }
+
+    async with execution_admin_session() as db:
+        matching = await _queue_wait_ms(db, dispatch(1))
+        assert type(matching) is int
+        assert matching >= 0
+        # A fact from another claim or generation never borrows these times.
+        assert await _queue_wait_ms(db, dispatch(2)) is None
+        assert await _queue_wait_ms(db, dispatch(1, generation=1)) is None
+        # The projection has moved on to a later attempt than this fact's.
+        await db.execute(
+            text(
+                "UPDATE execution_activity_projection SET attempt=attempt+1,started_at=started_at+INTERVAL '5 seconds' WHERE activity_id=:id"
+            ),
+            {"id": producer.activity_id},
+        )
+        assert await _queue_wait_ms(db, dispatch(1)) is None
+        await db.rollback()

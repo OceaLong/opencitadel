@@ -83,6 +83,8 @@ class ReviewCommandConsumer:
             error = (
                 "review_revision_conflict"
                 if "revision_conflict" in str(failure)
+                else "judge_rescore_pairwise_unsupported"
+                if str(failure) == "judge_rescore_pairwise_unsupported"
                 else "review_authority_unavailable"
                 if isinstance(failure, PermissionError)
                 else "review_execution_unavailable"

@@ -71,7 +71,11 @@ def repository(service):
     )
 
     analysis = analysis_repository(service)
-    return DBExecutionExportRepository(analysis.session_factory, signing_secret=analysis.secret)
+    return DBExecutionExportRepository(
+        analysis.session_factory,
+        signing_secret=analysis.secret,
+        accept_timeout_seconds=load_deployment_settings().execution_export_accept_timeout_seconds,
+    )
 
 
 def request(run_id, key=None):

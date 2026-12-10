@@ -43,6 +43,41 @@ personal/team ownership at creation. The event store also compares each append
 context with the existing stream and rejects mismatches even for
 system-authorized kernel work.
 
+Run grants (P4-05) add a second, independently signed claim next to that
+tuple: the kernel binds `app.run_grant_envelope` / `app.run_grant_signature`
+(HMAC domain `opencitadel:p4:run-grant:v1:`, bound to the transaction's
+`app.auth_signature`, `app.run_id` and `app.grant_digest`) on the send path,
+and holds the grant row `FOR SHARE` and the requester's `users` and
+`team_members` rows `FOR KEY SHARE` until the physical send returns, so a
+revocation, team removal, team deletion or user deletion commits before the
+send's check or waits for the send (password resets, member role changes and
+other non-key updates are not blocked; saving a user record through the full-row lock waits
+for that user's in-flight sends, and the admin user delete takes the user row
+first for every strategy). The requester's status is checked once per send
+check, so a status change committed mid-send by another path stops the next
+send, not the one in flight. Those writers wait at most 5 seconds and
+then fail with 409: overlapping sends can
+delay a user's revocation (retry), while stopping or cancelling the Run always
+proceeds. The envelope binds the transaction to one Run's grant, not each
+written row to that Run. Execution
+root write policies refuse a transaction whose envelope is present but invalid
+(forged, rebound, expired, revoked grant, or a requester no longer active or no
+longer in the Run's team -- so a deactivated requester also stops the sends of
+its scheduled and evaluation Runs). An empty envelope keeps the plain owner
+predicate for the legitimate non-send writers (API, admission, projector,
+reconciler, maintenance); because any code holding the application connection
+could clear it, the envelope is an integrity check against application
+mistakes, not a boundary against a compromised application role, and only the
+run-grant module may set it (enforced by a test).
+
+The grant clause is on the execution root tables only. Other execution tables
+carry no run-grant clause by design: `execution_scope_head`,
+`execution_poisoned_runs`, `execution_poisoned_scopes`,
+`execution_recovery_requests` and `execution_policy_revisions` hold scheduler,
+recovery and policy state that the physical send path never writes; a send is
+protected by holding the grant and requester rows across preflight and send,
+not by those tables' predicates.
+
 The `AUDITOR` global role is read-only. Administrators manage global resources, but global
 authorization does not make a personal/team event stream ownerless.
 
@@ -121,8 +156,33 @@ re-attaching to a running sandbox authenticates without shared token state; the
 seed itself is never injected into the untrusted sandbox container. The sandbox
 side compares tokens in constant time and refuses to start without the seed.
 Egress is confined to a Squid forward proxy (Compose service and the Helm
-`egress-proxy` Deployment) that rejects private/metadata destinations and unsafe ports before permitting other destinations; `egressProxy.allowedDomains` is reserved and does not render an allowlist. The
+`egress-proxy` Deployment) that rejects private/metadata destinations and unsafe ports first, including
+names that resolve into those ranges. What remains is decided by the deployment-global Operations Policy
+`egress_proxy.mode`: `denylist` (default) permits other destinations; `allowlist` permits only
+`source_access.url_allowlist` hosts and their subdomains. The API renders that mode into a strictly
+validated Squid include (LDH host names only, punycode, no IP literals, atomic write) shared with the proxy
+through a Compose volume or a ConfigMap; the proxy reconfigures only on a change that parses. Allowlist
+mode is deployment-wide, not per workspace. The
 Kubernetes NetworkPolicy restricts sandbox egress to that proxy only.
+
+Stronger isolation is opt-in (phase 4): the Docker driver can run sandboxes
+under another runtime (`SANDBOX_RUNTIME`, e.g. `runsc`), and the Kubernetes
+driver sets the Pod `runtimeClassName` from the Operations Policy
+(`sandbox.runtime_class_name`, e.g. gVisor or Kata); a RuntimeClass missing from
+the cluster fails sandbox creation with a diagnostic instead of falling back to
+runc. Chromium keeps `--no-sandbox` under runc; with
+`sandbox.chromium_sandbox=auto` it drops the flag only when the operator asserts
+the runtime provides user namespaces (`sandbox_chromium_sandbox_fallback_total`
+counts the fallback). stdio MCP servers no longer run inside the execution
+kernel: each integration gets its own `mcp-runner` container or Pod (non-root,
+read-only root, no shell, egress only through the sandbox proxy) and the kernel
+connects over authenticated HTTP; in-process spawning is a development-only
+switch (`MCP_STDIO_IN_PROCESS`). On Kubernetes the resolved stdio credentials
+and the runner bearer token are passed in a per-runner Secret (owned by the
+runner Pod and deleted with it); Kubernetes stores Secrets in etcd in plaintext
+unless encryption at rest is configured, so enable it on clusters that run
+stdio integrations. In Docker the values are only in the runner container's
+environment.
 
 Outbound HTTP applies scheme, hostname, DNS/IP, private-network, and port
 validation. DNS resolution uses async `getaddrinfo` so it never blocks the
@@ -136,8 +196,18 @@ only accessible, enabled servers.
 
 - Deployment secrets live in environment/secret-manager inputs, never Runtime
   Policy revisions or UI event payloads.
-- Inference endpoint and integration secrets are encrypted as versioned
-  `v2.<key-id>...` envelopes with `API_KEY_SECRET`.
+- Inference endpoint credentials are encrypted as versioned `v2.<key-id>...`
+  envelopes with `API_KEY_SECRET`.
+- Integration credentials (MCP url/headers/env) live in `integration_secrets`,
+  encrypted under `SECRETS_KEK` (at least 32 random bytes, strength-checked at
+  startup); records keep only `secret://` references. Each KEK id has a stored
+  key check value, so a wrong key under a known id fails closed at startup,
+  write and rotation. Only the execution kernel's CredentialProxy (and
+  mcp-runner start) resolves plaintext at send time; a send whose arguments
+  match a credential pattern is refused with `CREDENTIAL_LEAK_BLOCKED`.
+- The evidence Ed25519 signing key is stored encrypted under `SECRETS_KEK` or
+  preset through the API-only `EVIDENCE_SIGNING_*` settings; only the API
+  process holds it, kernel and other processes build no signing key ring.
 - `API_KEY_PREVIOUS_SECRETS` supports planned rotation of versioned envelopes.
 - Audit signatures use a separate `AUDIT_SIGNING_KEY` active/previous signing-key ring.
 - Session JWTs sign with `JWT_SECRET`; `JWT_PREVIOUS_SECRETS` keeps retired keys
@@ -152,6 +222,10 @@ only accessible, enabled servers.
   a credential accidentally.
 - Logs, metrics, audit metadata, public events, and evidence packages redact
   credential material.
+- Tool results are secret-scanned and redacted before they enter a model
+  context (`safety.secret_scan`; the formal result is unchanged) and fenced as
+  untrusted. Metric labels carry kinds (surface/kind/tier) only, never
+  identifiers or matched text.
 
 ## Audit and evidence
 

@@ -3,7 +3,12 @@
 import re
 
 from app.application.execution import activity_types
+from app.application.execution.activities.safety_classify import (
+    SAFETY_CLASSIFY,
+    classification_digest,
+)
 from app.application.execution.context_io import ContextReadBudget
+from app.application.execution.context_safety import annotate_sources, run_safety_policy
 from app.domain.execution.activity import ActivityOutcome
 from app.domain.execution.context_models import ContextCompilation
 from app.domain.execution.definition import DefinitionIntegrityError, DefinitionUnavailable
@@ -69,6 +74,10 @@ class ContextPrepareActivityHandler:
             raise DefinitionIntegrityError(
                 "prepared context is not bound to the admitted Run input"
             )
+        # P4-07: secrets in untrusted text are redacted (model-visible text
+        # only) and injection signals annotated before anything is compiled.
+        safety = run_safety_policy(context)
+        sources = annotate_sources(inputs.sources, safety)
         compilation = ContextCompilation.model_validate(
             registered.compiler(
                 pin=inputs.pin,
@@ -76,12 +85,31 @@ class ContextPrepareActivityHandler:
                 policy=inputs.policy,
                 candidates=inputs.candidates,
                 summary_candidates=inputs.summary_candidates,
-                sources=inputs.sources,
+                sources=sources,
                 tools=inputs.tools,
                 tool_contract_digests=inputs.tool_contract_digests,
                 tool_contracts=inputs.tool_contracts,
                 compactions_used=inputs.compactions_used,
                 unavailable_sources=inputs.unavailable_sources,
+                handles=inputs.handles,
+                **(
+                    {"round_batch_digest": inputs.round_batch_digest}
+                    if inputs.round_batch_digest is not None
+                    else {}
+                ),
+                # Only a tiered plan is recorded: an untiered (full) manifest
+                # keeps its released shape and digest.
+                **(
+                    {"exposure_set": inputs.exposure_set}
+                    if inputs.exposure_set is not None and inputs.exposure_set.reason != "full"
+                    else {}
+                ),
+                **({"tool_catalog": inputs.tool_catalog} if inputs.tool_catalog else {}),
+                **(
+                    {"current_round": inputs.current_round}
+                    if any(source.ref.kind == "reasoning" for source in sources)
+                    else {}
+                ),
             )
         )
         if compilation.status == "failed":
@@ -96,16 +124,28 @@ class ContextPrepareActivityHandler:
         )
         value = compilation.manifest if compilation.manifest is not None else compilation.compaction
         data = {"context_status": compilation.status, "context_digest": value.digest}
+        if (
+            compilation.manifest is not None
+            and safety.injection_detector == "external"
+            and any(item.activity_type == SAFETY_CLASSIFY for item in manifest.handlers)
+        ):
+            # P4-07: the gate asks safety.classify only for a context with
+            # untrusted text, once per distinct text (keyed by this digest).
+            texts_digest = classification_digest(compilation.manifest)
+            if texts_digest is not None:
+                data["safety_texts_digest"] = texts_digest
         if compilation.compaction is not None:
             data["compaction_chunks"] = [
                 {"ordinal": chunk.ordinal, "digest": chunk.digest}
                 for chunk in compilation.compaction.chunks
             ]
+        exposure = inputs.public_exposure
         return ActivityOutcome.succeeded(
             result_ref=ref,
             result_summary=compilation.status,
             decision_data=data,
             public_data={
+                **({"exposure": exposure} if exposure is not None else {}),
                 "kind": "context",
                 "context": {
                     "stage": "prepare",

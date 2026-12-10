@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
 from datetime import datetime
 from uuid import UUID
 
@@ -11,22 +10,30 @@ from app.application.execution import activity_types
 from app.application.execution.decisions.base import (
     activity_identity,
     activity_result,
-    approval_decision,
-    approval_identity,
     command,
     fail_for_activity,
     lifecycle_command,
     request_activity,
-    request_approval,
     result_refs,
     settled_status,
 )
 from app.application.execution.decisions.context import context_enabled, context_gate
-from app.application.execution.invocation_contracts import finalize_subject
+from app.application.execution.decisions.tool_intent import (
+    RenewalStep,
+    approval_gate,
+    input_identity,
+    invalid_tool_decision,
+    parse_tool_call,
+    preview_cycle,
+    preview_gate,
+    resolve_renewal,
+    tool_call_input_payload,
+    tool_call_public_data,
+    tool_renewals,
+)
 from app.domain.execution.commands import JsonValue
 from app.domain.execution.context import RunExecutionContext
 from app.domain.execution.run import RunState
-from app.domain.execution.tool_contract import ToolApprovalSubject
 
 
 def next_agent_command(
@@ -45,7 +52,7 @@ def next_agent_command(
     max_iterations = policy.agent.max_iterations
     max_retries = policy.agent.max_retries
     timeout = context.policy_snapshot.common.activity.tool_timeout_seconds
-    input_ref, input_digest = _input_identity(state)
+    input_ref, input_digest = input_identity(state)
 
     retrieval_id = activity_identity(state, "retrieval:0")
     retrieval_status = settled_status(state, retrieval_id)
@@ -124,11 +131,11 @@ def next_agent_command(
         catalog_fingerprint = catalog.get("fingerprint") if isinstance(catalog, dict) else None
         calls = decision_data.get("tool_calls", [])
         if not isinstance(calls, list):
-            return _invalid_tool_decision(state)
+            return invalid_tool_decision(state)
         if not calls:
             return command(state, "CompleteRun", {"result_ref": model_ref})
         if not allow_tools:
-            return _invalid_tool_decision(state)
+            return invalid_tool_decision(state)
         if not final_answer and round_index + 1 >= max_iterations:
             return command(
                 state,
@@ -136,170 +143,90 @@ def next_agent_command(
                 {"failure_code": "AGENT_ITERATION_LIMIT", "retryable": False},
             )
         if len(calls) > 16:
-            return _invalid_tool_decision(state)
+            return invalid_tool_decision(state)
         for call_index, raw_call in enumerate(calls):
-            call = _tool_call(raw_call)
+            call = parse_tool_call(raw_call)
             if call is None:
-                return _invalid_tool_decision(state)
+                return invalid_tool_decision(state)
             if call.subject is not None and call.subject.originating_activity_id != model_id:
-                return _invalid_tool_decision(state)
+                return invalid_tool_decision(state)
             tool_key = f"tool:{round_index}:{call_index}:{call.call_id}"
             tool_id = activity_identity(state, tool_key)
-            renewals = [
-                item
-                for item in state.tool_intent_refreshes
-                if item.root_activity_id == tool_id and item.generation == state.retry_generation
-            ]
+            renewals = tool_renewals(state, tool_id)
             if renewals:
-                original_feedback = approval_decision(state, approval_identity(state, tool_key))
-                if call.subject and call.approval_feedback_param and original_feedback:
-                    args = dict(call.arguments)
-                    if original_feedback[1]:
-                        args[call.approval_feedback_param] = original_feedback[1]
-                    call = replace(
-                        call, arguments=args, subject=finalize_subject(call.subject, args)
-                    )
-                # Each successful renewal becomes the immutable input to the
-                # next one; failed refresh attempts never change the intent.
-                for prior in renewals[:-1]:
-                    if settled_status(state, prior.prepare_activity_id) == "succeeded":
-                        previous_result = activity_result(
-                            state, prior.prepare_activity_id, outcomes=outcomes
-                        )
-                        previous_call = (
-                            _tool_call(previous_result[2].get("tool_call"))
-                            if previous_result
-                            else None
-                        )
-                        if previous_call is None:
-                            return _invalid_tool_decision(state)
-                        call = previous_call
-                renewal = renewals[-1]
-                prepare_status = settled_status(state, renewal.prepare_activity_id)
-                if prepare_status is None:
-                    if (
-                        call.subject is None
-                        or call.subject.digest != renewal.expected_subject_digest
-                    ):
-                        return _invalid_tool_decision(state)
-                    return request_activity(
-                        state,
-                        activity_id=renewal.prepare_activity_id,
-                        parent_activity_id=renewal.activity_id,
-                        activity_type=activity_types.TOOL_INTENT_REFRESH,
-                        now=now,
-                        timeout_seconds=timeout,
-                        input_ref=input_ref,
-                        input_digest=input_digest,
-                        input_payload={
-                            "tool_call": {
-                                "call_id": call.call_id,
-                                "name": call.name,
-                                "arguments": call.arguments,
-                            },
-                            "previous_subject": call.subject.model_dump(mode="json"),
-                        },
-                        public_data={"name": call.name, "kind": "tool"},
-                    )
-                if prepare_status != "succeeded":
-                    return command(state, "WaitRun", {"reason": "tool_intent_refresh_failed"})
-                prepared = activity_result(state, renewal.prepare_activity_id, outcomes=outcomes)
-                refreshed_call = _tool_call(prepared[2].get("tool_call")) if prepared else None
-                if (
-                    refreshed_call is None
-                    or refreshed_call.subject is None
-                    or (
-                        refreshed_call.subject.originating_activity_id
-                        != renewal.prepare_activity_id
-                    )
-                ):
-                    return _invalid_tool_decision(state)
-                call = refreshed_call
-                tool_id = renewal.replacement_activity_id
-                tool_key = f"{tool_key}:refresh:{renewal.refresh_id}"
+                renewed = resolve_renewal(
+                    state,
+                    call,
+                    tool_key,
+                    renewals,
+                    outcomes=outcomes,
+                    now=now,
+                    timeout_seconds=timeout,
+                    input_ref=input_ref,
+                    input_digest=input_digest,
+                )
+                if isinstance(renewed, RenewalStep):
+                    return renewed.command
+                call, tool_id, tool_key = renewed.call, renewed.activity_id, renewed.tool_key
+            # P4 decision ⑪: a send that found a changed preview is re-approved
+            # under the next preview cycle's identities.
+            cycle = preview_cycle(state, tool_key=tool_key, activity_id=tool_id)
+            tool_id, tool_key = cycle.activity_id, cycle.tool_key
             tool_status = settled_status(state, tool_id)
             if tool_status is None:
-                approval_feedback = ""
-                arguments = dict(call.arguments)
-                subject = call.subject
-                if call.requires_approval:
-                    approval_id = approval_identity(state, tool_key)
-                    decision = approval_decision(state, approval_id)
-                    if decision is None:
-                        return request_approval(
-                            state,
-                            activity_id=tool_id,
-                            approval_id=approval_id,
-                            approval_kind=call.approval_kind,
-                            risk_summary=call.risk_summary,
-                            subject_label=call.name,
-                            choices=call.approval_choices,
-                            subject=subject if not call.approval_feedback_param else None,
-                            public_preview=arguments
-                            if subject and not call.approval_feedback_param
-                            else None,
-                        )
-                    # Approved with feedback: for clarification approvals this
-                    # is the option the user picked; it rides into the tool
-                    # execution and only tools declaring a feedback parameter
-                    # consume it (data-driven, no name matching).
-                    _, approval_feedback = decision
-                    if subject is not None and call.approval_feedback_param:
-                        if approval_feedback:
-                            arguments[call.approval_feedback_param] = approval_feedback
-                        subject = finalize_subject(subject, arguments)
-                        # Feedback is part of the final intent. A business write
-                        # gets a separate exact preview after the choice gate.
-                        if not call.pure_clarification:
-                            final_approval = approval_identity(
-                                state, f"{tool_key}:final:{subject.digest}"
-                            )
-                            if approval_decision(state, final_approval) is None:
-                                return request_approval(
-                                    state,
-                                    activity_id=tool_id,
-                                    approval_id=final_approval,
-                                    approval_kind="tool_effect"
-                                    if call.approval_kind == "clarification"
-                                    else call.approval_kind,
-                                    risk_summary=call.risk_summary,
-                                    subject_label=call.name,
-                                    subject=subject,
-                                    public_preview=arguments,
-                                )
-                        approval_feedback = ""
+                preview = preview_gate(
+                    state,
+                    call,
+                    outcomes=outcomes,
+                    now=now,
+                    timeout_seconds=timeout,
+                    input_ref=input_ref,
+                    input_digest=input_digest,
+                    parent_activity_id=model_id,
+                    cycle=cycle,
+                )
+                gate = approval_gate(
+                    state,
+                    call,
+                    tool_key=tool_key,
+                    activity_id=tool_id,
+                    stop_on_refusal=True,
+                    preview=preview,
+                )
+                if gate.request is not None:
+                    return gate.request
+                declined = gate.verdict == "declined_with_feedback"
+                if gate.verdict not in {None, "approved"} and not declined:
+                    # Rejected/expired: the aggregate ends the Run; never execute.
+                    return None
+                input_payload = tool_call_input_payload(
+                    round_index=round_index,
+                    call=call,
+                    arguments=gate.arguments,
+                    catalog_fingerprint=catalog_fingerprint,
+                    approval_feedback="" if declined else gate.approval_feedback,
+                    subject=gate.subject,
+                    preview_denied=gate.preview_denied,
+                )
+                if declined:
+                    # The model still needs one result per call: the tool.call
+                    # Activity settles it as TOOL_DECLINED without sending.
+                    input_payload["approval_declined"] = {
+                        "feedback": _declined_feedback(state, tool_id)
+                    }
                 return request_activity(
                     state,
                     activity_id=tool_id,
                     parent_activity_id=model_id,
-                    invocation_id=subject.invocation_id if subject else None,
-                    subject_digest=subject.digest if subject else None,
+                    invocation_id=gate.subject.invocation_id if gate.subject else None,
+                    subject_digest=gate.subject.digest if gate.subject else None,
                     activity_type=activity_types.TOOL_CALL,
                     now=now,
                     timeout_seconds=timeout,
                     input_ref=input_ref,
                     input_digest=input_digest,
-                    input_payload={
-                        "round": round_index,
-                        "tool_call": {
-                            "call_id": call.call_id,
-                            "name": call.name,
-                            "arguments": arguments,
-                        },
-                        # 目录快照指纹（D9）：tool.call 据此检测目录漂移。
-                        **(
-                            {"catalog_fingerprint": catalog_fingerprint}
-                            if isinstance(catalog_fingerprint, str)
-                            else {}
-                        ),
-                        **({"approval_feedback": approval_feedback} if approval_feedback else {}),
-                        **({"subject": subject.model_dump(mode="json")} if subject else {}),
-                    },
-                    public_data={
-                        "tool_call_id": call.call_id,
-                        "name": call.name,
-                        "arguments": arguments,
-                    },
+                    input_payload=input_payload,
+                    public_data=tool_call_public_data(call, gate.arguments),
                 )
             if tool_status != "succeeded":
                 return fail_for_activity(
@@ -315,81 +242,20 @@ def next_agent_command(
     )
 
 
-def _input_identity(state: RunState) -> tuple[str | None, str]:
-    input_ref = state.semantic_payload.get("input_ref")
-    input_digest = state.semantic_payload.get("input_digest")
-    if input_ref is not None and not isinstance(input_ref, str):
-        raise TypeError("input_ref must be a string or null")
-    if not isinstance(input_digest, str) or not input_digest:
-        raise ValueError("input_digest is required")
-    return input_ref, input_digest
-
-
-@dataclass(frozen=True)
-class _ToolCall:
-    call_id: str
-    name: str
-    arguments: dict[str, JsonValue]
-    requires_approval: bool
-    risk_summary: str
-    approval_kind: str
-    approval_choices: list[str] | None
-    approval_feedback_param: str | None
-    subject: ToolApprovalSubject | None
-    pure_clarification: bool
-
-
-def _tool_call(raw: JsonValue) -> _ToolCall | None:
-    if not isinstance(raw, dict):
-        return None
-    call_id = raw.get("call_id")
-    name = raw.get("name")
-    arguments = raw.get("arguments")
-    requires_approval = raw.get("requires_approval")
-    risk_summary = raw.get("risk_summary")
-    approval_kind = raw.get("approval_kind", "tool_effect")
-    raw_choices = raw.get("approval_choices")
-    if not isinstance(call_id, str) or not call_id.strip():
-        return None
-    if not isinstance(name, str) or not name.strip():
-        return None
-    if not isinstance(arguments, dict):
-        return None
-    if not isinstance(requires_approval, bool):
-        return None
-    if not isinstance(risk_summary, str) or not risk_summary.strip():
-        return None
-    if not isinstance(approval_kind, str) or not approval_kind.strip():
-        approval_kind = "tool_effect"
-    choices: list[str] | None = None
-    if isinstance(raw_choices, list):
-        cleaned = [item for item in raw_choices if isinstance(item, str) and item.strip()]
-        choices = cleaned[:6] or None
-    try:
-        subject = ToolApprovalSubject.model_validate(raw["subject"]) if raw.get("subject") else None
-    except ValueError:
-        return None
-    feedback_param = raw.get("approval_feedback_param")
-    return _ToolCall(
-        call_id=call_id,
-        name=name,
-        arguments=arguments,
-        requires_approval=requires_approval,
-        risk_summary=risk_summary,
-        approval_kind=approval_kind,
-        approval_choices=choices,
-        approval_feedback_param=feedback_param if isinstance(feedback_param, str) else None,
-        subject=subject,
-        pure_clarification=raw.get("pure_clarification") is True,
-    )
-
-
-def _invalid_tool_decision(state: RunState):
-    return command(
-        state,
-        "FailRun",
-        {"failure_code": "MODEL_TOOL_DECISION_INVALID", "retryable": False},
-    )
+def _declined_feedback(state: RunState, activity_id: UUID) -> str:
+    """The latest ``declined_with_feedback`` note on an approval of this call."""
+    approvals = [
+        approval_id
+        for approval_id, subject_activity_id in state.approval_activities
+        if subject_activity_id == activity_id
+    ]
+    decisions = {
+        approval_id: feedback
+        for approval_id, decision, feedback in state.approval_decisions
+        if decision == "declined_with_feedback"
+    }
+    notes = [decisions[item] for item in approvals if item in decisions]
+    return notes[-1] if notes else ""
 
 
 __all__ = ["next_agent_command"]

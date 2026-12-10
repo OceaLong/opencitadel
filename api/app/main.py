@@ -61,7 +61,9 @@ def _verify_db_migrations(settings: DeploymentSettings) -> None:
         alembic_config = Config("alembic.ini")
         script = ScriptDirectory.from_config(alembic_config)
         expected_heads = set(script.get_heads())
-        engine = create_engine(settings.sqlalchemy_database_uri.replace("+asyncpg", ""))
+        engine = create_engine(
+            settings.sqlalchemy_database_uri.replace("+asyncpg", ""), hide_parameters=True
+        )
         try:
             with engine.connect() as connection:
                 context = MigrationContext.configure(connection)
@@ -167,6 +169,10 @@ def create_app(
                         ),
                         password_hasher=runtime.password_hasher,
                     )
+                    if resolved.secrets_kek:
+                        # Fail closed when a configured KEK is not the key
+                        # registered under its id (registers a new current id).
+                        await runtime.integration_secret_service.verify_keys()
                 yield
             finally:
                 runtime.readiness.mark_not_ready()

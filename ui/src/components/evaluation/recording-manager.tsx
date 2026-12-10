@@ -24,7 +24,9 @@ export function RecordingManager({ access }: { access: EvaluationAccess }) {
   const [cursor, setCursor] = useState<string | null>(null);
   const [selections, setSelections] = useState<S["RecordingSelection"][]>([]);
   const [job, setJob] = useState<S["RecordingJob"] | null>(null);
+  const [loaded, setLoaded] = useState<{ jobId: string; value: S["RecordingResult"] } | null>(null);
   const [values, setValues] = useState<string[]>([]);
+  const [confirmRerecord, setConfirmRerecord] = useState(false);
   const loadRuns = useCallback(
     (next?: string) =>
       void runTask(
@@ -39,6 +41,17 @@ export function RecordingManager({ access }: { access: EvaluationAccess }) {
   useEffect(() => {
     loadRuns();
   }, [loadRuns]);
+  const jobId = job?.id;
+  const ready = job?.status === "ready" && !!job.result_version;
+  // A result belongs to the job it was fetched for; another job shows none until its own loads.
+  const result = jobId && ready && loaded?.jobId === jobId ? loaded.value : null;
+  useEffect(() => {
+    if (jobId && ready)
+      void runTask(
+        (o) => evaluationApi.recordingResult(jobId, o),
+        (value) => setLoaded({ jobId, value }),
+      );
+  }, [jobId, ready, runTask]);
   const adopt = (page: S["RecordingCandidatePage"], append = false) => {
     setCandidates((old) => (append ? [...old, ...page.items] : page.items));
     setCursor(page.next_cursor ?? null);
@@ -227,10 +240,67 @@ export function RecordingManager({ access }: { access: EvaluationAccess }) {
           >
             {t("refresh")}
           </Button>
+          {access.canManage && (job.status === "ready" || job.status === "failed") && (
+            <div className="space-y-2">
+              {confirmRerecord ? (
+                <>
+                  <p className="text-sm" role="alert">
+                    {t("rerecordWarning")}
+                  </p>
+                  <Button
+                    disabled={task.pending}
+                    onClick={() => {
+                      const source = job.id;
+                      setConfirmRerecord(false);
+                      void runTask(
+                        (o) =>
+                          evaluationApi.rerecordRecording(
+                            source,
+                            { request_id: task.requestId("rerecord", { job: source }) },
+                            o,
+                          ),
+                        setJob,
+                      );
+                    }}
+                  >
+                    {t("rerecordConfirm")}
+                  </Button>
+                  <Button variant="outline" onClick={() => setConfirmRerecord(false)}>
+                    {t("rerecordCancel")}
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  variant="outline"
+                  disabled={task.pending}
+                  onClick={() => setConfirmRerecord(true)}
+                >
+                  {t("rerecord")}
+                </Button>
+              )}
+            </div>
+          )}
           {job.result_version && (
             <p className="text-sm break-all">
               {t("fixedVersion")}: {job.result_version}
             </p>
+          )}
+          {result && (
+            <dl className="text-sm">
+              {result.trajectory && (
+                <div>
+                  <dt className="inline">{t("trajectorySteps")}: </dt>
+                  <dd className="inline">{result.trajectory.step_count}</dd>
+                </div>
+              )}
+              <div>
+                <dt className="inline">{t("cassetteStatus")}: </dt>
+                <dd className="inline" data-status={result.cassette.status}>
+                  {result.cassette.status === "ready" ? t("cassetteReady") : t("cassetteMissing")} ·{" "}
+                  {result.cassette.entry_count} {t("cassetteEntries")}
+                </dd>
+              </div>
+            </dl>
           )}
         </section>
       )}

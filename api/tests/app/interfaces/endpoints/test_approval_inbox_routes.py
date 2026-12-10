@@ -24,19 +24,20 @@ class _FakeInboxService:
         self._entries = entries
         self.calls: list[dict] = []
 
-    async def list_approvals(self, *, owner_scope, status, limit, offset):
+    async def list_approvals(self, *, owner_scope, status, limit, offset, group_by=None):
         self.calls.append(
             {
                 "owner_scope": owner_scope,
                 "status": status,
                 "limit": limit,
                 "offset": offset,
+                "group_by": group_by,
             }
         )
         return tuple(self._entries)
 
 
-def _entry(subject_label: str) -> ApprovalInboxEntry:
+def _entry(subject_label: str, **extra) -> ApprovalInboxEntry:
     return ApprovalInboxEntry(
         approval_id=uuid4(),
         run_id=uuid4(),
@@ -51,6 +52,7 @@ def _entry(subject_label: str) -> ApprovalInboxEntry:
         decided_by_user_id=None,
         requested_at=datetime(2026, 9, 1, tzinfo=UTC),
         decided_at=None,
+        **extra,
     )
 
 
@@ -111,5 +113,46 @@ def test_unknown_status_is_rejected() -> None:
     with TestClient(app) as client:
         response = client.get("/approvals?status=bogus")
 
+    assert response.status_code == 422
+    assert service.calls == []
+
+
+def test_p3_grouped_by_root_run_returns_lineage_and_the_delegation_brief() -> None:
+    root, delegation = uuid4(), uuid4()
+    child = _entry(
+        "lookup",
+        lineage={
+            "root_run_id": str(root),
+            "parent_run_id": str(root),
+            "delegation_id": str(delegation),
+        },
+        brief="Find fact 3.",
+    )
+    parent = _entry(
+        "agent_delegate",
+        lineage={"root_run_id": str(root), "parent_run_id": None, "delegation_id": None},
+    )
+    service = _FakeInboxService([child, parent])
+
+    with TestClient(_app(service)) as client:
+        response = client.get("/approvals?group_by=root_run")
+
+    assert response.status_code == 200
+    assert service.calls[0]["group_by"] == "root_run"
+    first, second = response.json()["data"]["items"]
+    assert first["lineage"] == {
+        "root_run_id": str(root),
+        "parent_run_id": str(root),
+        "delegation_id": str(delegation),
+    }
+    assert first["brief"] == {"summary": "Find fact 3."}
+    assert second["lineage"]["root_run_id"] == str(root)
+    assert second["brief"] is None
+
+
+def test_p3_unknown_grouping_is_rejected() -> None:
+    service = _FakeInboxService([])
+    with TestClient(_app(service)) as client:
+        response = client.get("/approvals?group_by=session")
     assert response.status_code == 422
     assert service.calls == []

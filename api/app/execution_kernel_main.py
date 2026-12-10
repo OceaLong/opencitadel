@@ -151,7 +151,8 @@ class ExecutionKernelProcess:
             work += await self._run_lane(
                 "outbox",
                 self._runtime.run_outbox_once(limit=self._batch_size, now=now),
-                "claimed",
+                # Outbox claims or delivered approval audit entries.
+                "work",
             )
             if work == 0:
                 try:

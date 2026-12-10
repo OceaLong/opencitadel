@@ -23,6 +23,8 @@ class MCPClientPort(Protocol):
         self,
         tool_name: str,
         arguments: dict[str, Any],
+        *,
+        allow_task: bool = True,
     ) -> ToolResult: ...
 
     async def cleanup(self) -> None: ...

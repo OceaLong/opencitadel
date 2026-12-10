@@ -30,6 +30,7 @@ from app.infrastructure.models.audit_log import AuditLogORM
 from app.infrastructure.models.inference_endpoint import InferenceEndpointORM
 from app.infrastructure.models.session import SessionModel
 from app.infrastructure.models.user import UserORM
+from app.infrastructure.repositories.db_approver_group_repository import approver_lock_key
 from app.infrastructure.repositories.db_audit_repository import DBAuditRepository
 from app.infrastructure.repositories.db_inference_endpoint_repository import (
     DBInferenceEndpointRepository,
@@ -417,20 +418,41 @@ async def test_count_by_status_groups_active_and_disabled_users(db):
 
 @pytest.mark.asyncio
 async def test_user_lifecycle_cleanup_emits_complete_transactional_commands() -> None:
-    session = SimpleNamespace(execute=AsyncMock())
+    # The user's teams, as the membership query returns them (sorted by team_id).
+    session = SimpleNamespace(
+        execute=AsyncMock(),
+        scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: ["team-a", "team-b"])),
+    )
     repository = DBUserRepository(session)
 
     await repository.delete_owned_resources("user-1")
     await repository.revoke_security_material("user-1")
 
-    statements = [str(call.args[0]) for call in session.execute.await_args_list]
-    parameters = [call.args[1] for call in session.execute.await_args_list]
+    calls = session.execute.await_args_list
+    statements = [str(call.args[0]) for call in calls]
     assert any("DELETE FROM sessions" in statement for statement in statements)
     assert any("DELETE FROM files" in statement for statement in statements)
     assert any("UPDATE service_api_keys" in statement for statement in statements)
     assert any("DELETE FROM oauth_identities" in statement for statement in statements)
     assert any("DELETE FROM team_members" in statement for statement in statements)
-    assert all(value == {"user_id": "user-1"} for value in parameters)
+    assert any("DELETE FROM approver_group_members" in statement for statement in statements)
+    # Every team's approver lock is taken exclusively, in team order, before
+    # any membership is revoked (P4 Task 9).
+    locks = [
+        index for index, statement in enumerate(statements) if "pg_advisory_xact_lock(" in statement
+    ]
+    assert [calls[index].args[1]["key"] for index in locks] == [
+        approver_lock_key("team-a"),
+        approver_lock_key("team-b"),
+    ]
+    assert max(locks) < statements.index(
+        next(statement for statement in statements if "DELETE FROM team_members" in statement)
+    )
+    assert all(
+        call.args[1] == {"user_id": "user-1"}
+        for call in calls
+        if "user_id" in str(call.args[0]) and len(call.args) > 1
+    )
 
 
 # --- SessionRepository.count_created_between (fix 2: agent-mode only) ---

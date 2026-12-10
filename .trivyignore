@@ -1,0 +1,24 @@
+# npm 12.2.3 bundles tar 7.x; these fixes exist only in tar 8, which breaks npm/pacote
+# ("source.once is not a function"). Scoped to the sandbox image's bundled npm.
+# Re-check when npm ships a tar 8 compatible release; entries expire on the date below.
+CVE-2026-140118 exp:2027-01-10
+CVE-2026-140119 exp:2027-01-10
+CVE-2026-140229 exp:2027-01-10
+CVE-2026-140230 exp:2027-01-10
+CVE-2026-140231 exp:2027-01-10
+CVE-2026-140234 exp:2027-01-10
+CVE-2026-140235 exp:2027-01-10
+CVE-2026-140236 exp:2027-01-10
+CVE-2026-140238 exp:2027-01-10
+CVE-2026-140239 exp:2027-01-10
+CVE-2026-140240 exp:2027-01-10
+CVE-2026-140244 exp:2027-01-10
+CVE-2026-140245 exp:2027-01-10
+CVE-2026-140246 exp:2027-01-10
+CVE-2026-140247 exp:2027-01-10
+CVE-2026-140249 exp:2027-01-10
+CVE-2026-140250 exp:2027-01-10
+CVE-2026-140241 exp:2027-01-10
+CVE-2026-140248 exp:2027-01-10
+CVE-2026-140251 exp:2027-01-10
+CVE-2026-140252 exp:2027-01-10

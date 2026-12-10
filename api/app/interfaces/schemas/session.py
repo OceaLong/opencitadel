@@ -13,12 +13,32 @@ from app.interfaces.schemas.inference import InferenceModelResponse
 from app.interfaces.schemas.skill import SkillSummaryResponse
 
 
+class SkillBindingRequest(BaseModel):
+    """One bound skill (P3-11); at most one per session is ``primary``."""
+
+    skill_id: str = Field(min_length=1, max_length=255)
+    primary: bool = False
+
+
+class SkillBindingResponse(BaseModel):
+    skill_id: str
+    primary: bool = False
+
+
+# Old clients keep sending ``skill_id`` (the primary); ``skill_bindings`` replaces
+# the whole binding set when present (``[]`` clears it).
+_BINDINGS_DESCRIPTION = "会话技能绑定全集（最多一个 primary）；省略则不变"
+
+
 class CreateSessionRequest(BaseModel):
     """创建会话请求"""
 
     title: str | None = None
     model_id: str | None = None
     skill_id: str | None = None
+    skill_bindings: list[SkillBindingRequest] | None = Field(
+        default=None, max_length=16, description=_BINDINGS_DESCRIPTION
+    )
     thinking_enabled: bool | None = None
     knowledge_base_id: str | None = None
     knowledge_base_version_id: str | None = None
@@ -87,6 +107,9 @@ class ChatRequest(BaseModel):
     timestamp: int | None = None  # 当前时间戳
     model_id: str | None = None  # 会话级模型切换
     skill_id: str | None = None  # 会话级Skill切换，空字符串表示禁用
+    skill_bindings: list[SkillBindingRequest] | None = Field(
+        default=None, max_length=16, description=_BINDINGS_DESCRIPTION
+    )
     thinking_enabled: bool | None = None  # 会话级思考模式切换
     mode: SessionMode | None = None  # ask/agent 模式切换
 
@@ -114,6 +137,9 @@ class UpdateSessionConfigRequest(BaseModel):
 
     model_id: str | None = None
     skill_id: str | None = None
+    skill_bindings: list[SkillBindingRequest] | None = Field(
+        default=None, max_length=16, description=_BINDINGS_DESCRIPTION
+    )
     thinking_enabled: bool | None = None
     operator_domains: list[str] | None = Field(
         default=None,
@@ -121,15 +147,49 @@ class UpdateSessionConfigRequest(BaseModel):
     )
 
 
+ApprovalDecisionVerdict = Literal["approved", "rejected", "declined_with_feedback"]
+
+
 class DecideApprovalRequest(BaseModel):
-    decision: Literal["approved", "rejected"]
+    decision: ApprovalDecisionVerdict
     feedback: str = Field(default="", max_length=2048)
 
 
 class DecideApprovalResponse(BaseModel):
     run_id: UUID
     approval_id: UUID
-    decision: Literal["approved", "rejected"]
+    decision: ApprovalDecisionVerdict
+
+
+class BatchDecisionRequest(BaseModel):
+    invocation_id: UUID
+    expected_subject_digest: str | None
+    decision: ApprovalDecisionVerdict
+    feedback: str = Field("", max_length=2048)
+
+
+class DecideApprovalBatchRequest(BaseModel):
+    decisions: list[BatchDecisionRequest] = Field(min_length=1, max_length=16)
+
+    @model_validator(mode="after")
+    def unique_invocations(self) -> "DecideApprovalBatchRequest":
+        invocations = [item.invocation_id for item in self.decisions]
+        if len(set(invocations)) != len(invocations):
+            raise ValueError("decisions must not repeat an invocation_id")
+        return self
+
+
+class BatchDecisionResult(BaseModel):
+    invocation_id: UUID
+    # None unless the invocation is an approval of this batch (no cross-Run data).
+    approval_id: UUID | None
+    status: Literal["applied", "subject_changed", "not_pending"]
+
+
+class DecideApprovalBatchResponse(BaseModel):
+    run_id: UUID
+    batch_id: UUID
+    results: list[BatchDecisionResult]
 
 
 class TokenUsageSummaryResponse(BaseModel):
@@ -185,6 +245,7 @@ class GetSessionResponse(BaseModel):
     events_next_cursor: str | None = None
     model_id: str | None = None
     skill_id: str | None = None
+    skill_bindings: list[SkillBindingResponse] = Field(default_factory=list)
     thinking_enabled: bool = False
     model: InferenceModelResponse | None = None
     skill: SkillSummaryResponse | None = None

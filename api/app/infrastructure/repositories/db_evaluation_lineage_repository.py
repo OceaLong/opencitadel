@@ -106,6 +106,34 @@ class DBEvaluationLineageRepository:
         )
         return await self.get(scope, run_id)
 
+    async def link_delegated(self, scope, run_id):
+        """A delegated child joins its parent's work unit and lineage root.
+
+        Not a replacement (no predecessor): the parent stays current. Root-scoped
+        checks (unknown effects before a retry, batch effect state) therefore
+        cover the child's sends as the parent's own.
+        """
+        binding = await self._binding(scope, run_id)
+        if not binding.delegated:
+            raise ValueError("budget_lineage_delegation_required")
+        parent = await self.assert_current(scope, binding.parent_run_id)
+        if parent["work_unit_id"] != work_unit(binding):
+            raise ValueError("budget_lineage_predecessor_mismatch")
+        await self.db.execute(
+            text(
+                "INSERT INTO evaluation_run_lineages(run_id,work_unit_id,root_run_id) VALUES(:run,:unit,:root) ON CONFLICT DO NOTHING"
+            ),
+            {"run": run_id, "unit": parent["work_unit_id"], "root": parent["root_run_id"]},
+        )
+        existing = await self.get(scope, run_id)
+        if (
+            existing is None
+            or existing["root_run_id"] != parent["root_run_id"]
+            or existing["predecessor_run_id"] is not None
+        ):
+            raise ValueError("budget_lineage_conflict")
+        return existing
+
     async def link_replacement(self, scope, run_id, *, predecessor_run_id, expected_generation):
         if type(expected_generation) is not int or expected_generation < 1:
             raise ValueError("budget_lineage_generation_invalid")

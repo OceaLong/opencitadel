@@ -13,8 +13,13 @@ from app.domain.external.sandbox import SandboxFactoryPort
 from app.domain.models.file import File
 from app.domain.models.operator import normalize_operator_domains
 from app.domain.models.scope import OwnerScope, OwnerScopeType
-from app.domain.models.session import Session
+from app.domain.models.session import (
+    MAX_SKILL_BINDINGS,
+    Session,
+    normalize_skill_bindings,
+)
 from app.domain.models.session_mode import SessionMode
+from app.domain.models.skill import SkillBinding
 from app.domain.repositories.uow import IUnitOfWork
 
 logger = logging.getLogger(__name__)
@@ -65,6 +70,7 @@ class SessionService:
         operator_domains: list[str] | None = None,
         scope: OwnerScope | None = None,
         quota_exempt: bool = False,
+        skill_bindings: list[SkillBinding] | None = None,
     ) -> Session:
         """创建一个空白的新任务会话"""
         logger.info("创建一个空白新任务会话")
@@ -82,10 +88,12 @@ class SessionService:
                 knowledge_base_version_id=knowledge_base_version_id,
                 scope=scope,
             )
+        bindings = _merged_bindings(skill_id, skill_bindings)
         session = Session(
             title=title,
             model_id=model_id,
-            skill_id=skill_id,
+            skill_id=skill_id or None,
+            skill_bindings=bindings or [],
             thinking_enabled=thinking_enabled,
             operator_scope=operator_scope,
             operator_domains=list(operator_domains or []),
@@ -96,8 +104,7 @@ class SessionService:
         async with self._uow_factory() as uow:
             if model_id and await uow.inference_model.get_by_id(model_id, scope=scope) is None:
                 raise NotFoundError("指定模型不存在或无权访问", error_key="errors.modelNotFound")
-            if skill_id and await uow.skill.get_by_id(skill_id, scope=scope) is None:
-                raise NotFoundError("指定 Skill 不存在或无权访问")
+            await _require_skills(uow, session.skill_bindings, scope)
             if (
                 knowledge_base_id
                 and await uow.knowledge_base.get_kb(knowledge_base_id, scope=scope) is None
@@ -127,7 +134,9 @@ class SessionService:
         thinking_enabled: bool | None = None,
         operator_domains: list | None = None,
         scope: OwnerScope | None = None,
+        skill_bindings: list[SkillBinding] | None = None,
     ) -> Session:
+        bindings = _merged_bindings(skill_id, skill_bindings)
         async with self._uow_factory() as uow:
             current = await uow.session.get_by_id(session_id, scope=scope)
             if current is None:
@@ -146,6 +155,7 @@ class SessionService:
                 and await uow.skill.get_by_id(skill_id, scope=scope) is None
             ):
                 raise NotFoundError("指定 Skill 不存在或无权访问")
+            await _require_skills(uow, bindings or [], scope)
             normalized_domains = (
                 normalize_operator_domains(operator_domains)
                 if operator_domains is not None
@@ -161,6 +171,7 @@ class SessionService:
                 operator_domains=normalized_domains,
                 clear_model=model_id == "",
                 clear_skill=skill_id == "",
+                **({"skill_bindings": bindings} if bindings is not None else {}),
             )
             updated = await uow.session.get_by_id(session_id, scope=scope)
             await uow.commit()
@@ -339,8 +350,9 @@ class SessionService:
     ) -> tuple[str, dict[str, str]]:
         """获取指定会话的 VNC 链接及连接沙箱数据面所需的鉴权头。
 
-        VNC 现在经沙箱 :8080 上受 token 保护的反向代理转发（不再暴露无认证的
-        :5901），因此返回的 headers 必须在 api 侧发起 WebSocket 连接时携带。
+        VNC 经沙箱 :8080 上受 token 保护的 WebSocket 反代 ``/vnc`` 转发（x11vnc 只监听
+        沙箱回环地址，容器网络不再暴露 :5901），因此返回的 headers 必须在 api 侧发起
+        WebSocket 连接时携带，否则沙箱会以 1008 关闭连接。
         """
         # 1.检查会话是否存在
         logger.info("获取会话[%s]的VNC链接", session_id)
@@ -356,3 +368,32 @@ class SessionService:
             raise NotFoundError("当前会话沙箱不存在或已销毁")
 
         return sandbox.vnc_url, sandbox.vnc_headers
+
+
+def _merged_bindings(
+    skill_id: str | None, skill_bindings: list[SkillBinding] | None
+) -> list[SkillBinding] | None:
+    """New clients send ``skill_bindings``; an old ``skill_id`` alone keeps working.
+
+    Both given: ``skill_id`` names the primary and must agree with any primary
+    the bindings flag (at most one primary). Only ``skill_bindings``: they are
+    the session's full binding set (``[]`` clears). Neither: ``None``.
+    """
+    if skill_bindings is None:
+        return None
+    flagged = [item.skill_id for item in skill_bindings if item.primary]
+    if skill_id and flagged and flagged != [skill_id]:
+        raise BadRequestError("skill_id and the primary skill binding disagree")
+    try:
+        merged = normalize_skill_bindings(list(skill_bindings), skill_id or None)
+    except ValueError as error:
+        raise BadRequestError(str(error)) from error
+    if len(merged) > MAX_SKILL_BINDINGS:
+        raise BadRequestError("too many skill bindings")
+    return merged
+
+
+async def _require_skills(uow, bindings: list[SkillBinding], scope) -> None:
+    for binding in bindings:
+        if await uow.skill.get_by_id(binding.skill_id, scope=scope) is None:
+            raise NotFoundError("指定 Skill 不存在或无权访问")

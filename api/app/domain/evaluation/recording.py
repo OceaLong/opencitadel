@@ -5,7 +5,7 @@ import json
 from copy import deepcopy
 from datetime import datetime
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from jsonschema import Draft202012Validator
 from pydantic import Field, model_validator
@@ -15,6 +15,7 @@ from app.domain.execution.context_resources import ContextResourceEvidence
 from app.domain.execution.tool_contract import RecordedContract
 from app.domain.models.knowledge_citation import KnowledgeCitation
 from app.domain.models.resource_pin import ResourceIdentity
+from app.domain.services.policy.model import RiskTier
 
 MAX_RECORDING_BYTES = 20 * 1024 * 1024
 MAX_RECORDING_SLOTS = 10_000
@@ -128,6 +129,13 @@ class RecordingCitationEvidence(ImmutableModel):
     citations: tuple[KnowledgeCitation, ...] = Field(max_length=1000)
 
 
+class RecordedPolicyDecision(ImmutableModel):
+    """Policy tier decided when the slot was recorded (manifest schema v2)."""
+
+    tier: RiskTier
+    policy_revision_digest: str = Field(min_length=1)
+
+
 class RecordingSlot(ImmutableModel):
     id: UUID
     tool: str
@@ -145,6 +153,8 @@ class RecordingSlot(ImmutableModel):
     simulated_effect: bool
     citation_evidence: RecordingCitationEvidence | None = None
     resource_evidence: ContextResourceEvidence | None = None
+    # Only valid on schema_version 2 manifests; None means "not recorded" (v1).
+    policy_decision: RecordedPolicyDecision | None = None
 
 
 class RecordingManifest(ImmutableModel):
@@ -152,11 +162,16 @@ class RecordingManifest(ImmutableModel):
     job_id: UUID
     source_run_id: UUID
     revision: int = 1
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 1
     catalog_fingerprint: str
     contracts: tuple[RecordedContract, ...]
     slots: tuple[RecordingSlot, ...]
     pins: tuple[ResourceIdentity, ...]
+    # Content-addressed run evidence bound with this recording (absent on older manifests).
+    trajectory_id: UUID | None = None
+    trajectory_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    cassette_id: UUID | None = None
+    cassette_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
     def unique_slots(self):
@@ -169,6 +184,14 @@ class RecordingManifest(ImmutableModel):
         contracts = {c.digest for c in self.contracts}
         if any(s.contract_digest not in contracts for s in self.slots):
             raise ValueError("recording_contract_missing")
+        if (self.trajectory_id is None) != (self.trajectory_digest is None) or (
+            self.cassette_id is None
+        ) != (self.cassette_digest is None):
+            raise ValueError("recording_evidence_unpaired")
+        if self.schema_version == 1 and any(s.policy_decision is not None for s in self.slots):
+            raise ValueError("recording_policy_decision_requires_v2")
+        if self.schema_version == 2 and any(s.policy_decision is None for s in self.slots):
+            raise ValueError("recording_policy_decision_missing")
         return self
 
 
@@ -185,3 +208,114 @@ class ReplayCoverage(ImmutableModel):
     mismatches: int
     # Coverage is execution validity evidence, never a quality score.
     quality_eligible: bool
+
+
+# --- code_execute callbacks (P3-09) ------------------------------------------
+# Each callback a code_execute script made is one ``sub_invocations`` entry of
+# that tool result. Recording and replay align them on
+# (code_invocation_id, ordinal): ``parallel_group`` is the code invocation id
+# and ``ordinal`` the sandbox's per-execution sequence number.
+CODE_SUB_INVOCATION_FIELDS = frozenset(
+    {
+        "ordinal",
+        "invocation_id",
+        "tool_name",
+        "contract_digest",
+        "args_digest",
+        "result_digest",
+        "duration_ms",
+        "status",
+    }
+)
+
+
+class CodeSubInvocation(ImmutableModel):
+    """One executed callback of a code_execute script (digests only)."""
+
+    ordinal: int = Field(ge=0)
+    invocation_id: UUID
+    tool_name: str = Field(min_length=1, max_length=128)
+    contract_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    args_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    result_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    duration_ms: int = Field(ge=0)
+    status: Literal["succeeded", "failed"]
+
+
+def code_callback_invocation_id(code_invocation_id: UUID, ordinal: int) -> UUID:
+    return uuid5(code_invocation_id, f"callback:{ordinal}")
+
+
+def code_callback_slot(code_invocation_id: UUID, ordinal: int) -> dict:
+    """Recording-slot identity of one callback: ``RecordingSlot`` branch/group/ordinal."""
+    if type(ordinal) is not int or ordinal < 0:
+        raise ValueError("invalid_recording_identity")
+    return {"branch": "root", "parallel_group": str(code_invocation_id), "ordinal": ordinal}
+
+
+def code_execute_result_schema() -> dict:
+    """Recording schema of a code_execute result: the ToolResult plus ``sub_invocations``."""
+    from app.domain.models.tool_result import ToolResult
+
+    schema = ToolResult.model_json_schema()
+    schema["properties"] = {
+        **schema.get("properties", {}),
+        "sub_invocations": {"type": "array", "items": {"type": "object"}},
+    }
+    return schema
+
+
+def delegate_result_schema() -> dict:
+    """Recording schema of an ``agent_delegate`` result (decision 13).
+
+    The child-Run activity's typed tool result: the ToolResult fields plus the
+    child's fenced summary, artifact refs and identity, and the typed failure
+    fields, so replay serves exactly what the source Run's model saw.
+    """
+    from app.domain.models.tool_result import ToolResult
+
+    schema = ToolResult.model_json_schema()
+    schema["properties"] = {
+        **schema.get("properties", {}),
+        "summary": {"type": "string"},
+        "artifact_refs": {"type": "array", "items": {"type": "string"}},
+        # The child's citations are its own result values, not KnowledgeCitation rows.
+        "citations": {"type": "array"},
+        "child_run_id": {"type": "string"},
+        "failure_code": {"type": ["string", "null"]},
+        "reason": {"type": "string"},
+    }
+    return schema
+
+
+def validate_code_sub_invocations(recorded) -> list[CodeSubInvocation]:
+    """Well-formed digest records with unique ordinals (raises TypeError/ValueError)."""
+    if not isinstance(recorded, list):
+        raise TypeError("code_sub_invocations_invalid")
+    entries = []
+    for item in recorded:
+        if not isinstance(item, dict) or set(item) != CODE_SUB_INVOCATION_FIELDS:
+            raise ValueError("code_sub_invocations_invalid")
+        entries.append(CodeSubInvocation.model_validate(item))
+    if len({entry.ordinal for entry in entries}) != len(entries):
+        raise ValueError("code_sub_invocations_invalid")
+    return entries
+
+
+def align_code_sub_invocations(recorded, code_invocation_id: UUID) -> list[dict]:
+    """Re-key recorded callbacks onto the replaying code invocation.
+
+    Replay never runs the script: the recorded entries are served as they
+    were, each bound to ``(code_invocation_id, ordinal)`` of the current call.
+    Ordinals need not be contiguous (a refused or injected spool entry
+    consumes no recorded entry, or one the script did not intend); they must be
+    unique, and every entry must be a well-formed digest record.
+    """
+    aligned = [
+        {
+            **entry.model_dump(mode="json"),
+            "invocation_id": str(code_callback_invocation_id(code_invocation_id, entry.ordinal)),
+        }
+        for entry in validate_code_sub_invocations(recorded)
+    ]
+    return sorted(aligned, key=lambda entry: entry["ordinal"])

@@ -21,6 +21,7 @@ async def prepare_replay_binding(
     recording_version_id,
     policy_pair,
     policy_snapshot,
+    replay_full: bool = False,
 ):
     """Borrow E06's kernel-login business UoW under the original principal.
 
@@ -29,6 +30,8 @@ async def prepare_replay_binding(
     binding first. Never expose a dispatchable ordinary Run before binding.
     E06 separately owns fresh suite/budget admission. This function never commits,
     constructs a provider, admits a Run or borrows another DB connection.
+    replay_full pins the recording's complete cassette by digest in the admission;
+    its model calls are then served from that cassette, never from a provider.
     """
     if not source_entity_id or len(source_entity_id) > 255:
         raise ValueError("invalid_evaluation_source")
@@ -67,6 +70,10 @@ async def prepare_replay_binding(
         "purpose": "evaluation_subject",
         "tool_names": list(config.selection.tool_names),
     }
+    if replay_full:
+        admission.update(
+            replay_full=True, cassette_digest=await _cassette_digest(uow, scope, manifest)
+        )
     if await uow.evaluation_recording.binding(scope, run_id) is None:
         await uow.evaluation_recording.require_unadmitted(scope, run_id)
     await uow.evaluation_recording.bind(
@@ -78,3 +85,17 @@ async def prepare_replay_binding(
         "source_entity_type": RECORDED_SOURCE_TYPE,
         "usage_purpose": "evaluation_subject",
     }
+
+
+async def _cassette_digest(uow, scope, manifest):
+    from app.domain.evaluation.cassette import cassette_digest
+
+    if manifest.cassette_id is None:
+        raise ReplayMismatch("cassette_missing")
+    cassette = await uow.evaluation_recording.cassette(scope, manifest.cassette_id)
+    if not cassette.complete:
+        raise ReplayMismatch("cassette_incomplete")
+    value = cassette_digest(cassette)
+    if value != manifest.cassette_digest:
+        raise ReplayMismatch("cassette_changed")
+    return value

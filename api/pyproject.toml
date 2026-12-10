@@ -11,6 +11,7 @@ dependencies = [
     "async-lru>=2.0.5",
     "asyncpg>=0.30.0",
     "beautifulsoup4>=4.14.2",
+    "cedarpy>=4.12.2,<5",
     "cos-python-sdk-v5>=1.9.38",
     "minio>=7.2.15",
     "cryptography>=44.0.0",
@@ -51,6 +52,10 @@ dependencies = [
 [project.optional-dependencies]
 k8s = [
     "kubernetes>=31.0.0",
+]
+# EVIDENCE_ANCHOR=rfc3161: parses RFC 3161 time-stamp responses (API process only).
+anchor = [
+    "rfc3161-client>=1.0",
 ]
 
 [dependency-groups]
@@ -116,6 +121,16 @@ name = "interfaces must not import infrastructure"
 type = "forbidden"
 source_modules = ["app.interfaces"]
 forbidden_modules = ["app.infrastructure"]
+
+[[tool.importlinter.contracts]]
+# P4-06: plaintext integration credentials are produced only at physical send
+# (kernel CredentialProxy) and MCP runner start; the composition root wires it.
+# Only those modules may be added here (mcp_runner_launcher once it exists;
+# import-linter rejects absent modules).
+name = "integration secrets resolve only in the credential proxy and runner startup"
+type = "protected"
+protected_modules = ["app.application.services.integration_secret_resolver"]
+allowed_importers = ["app.composition", "app.application.services.credential_proxy"]
 
 [[tool.importlinter.contracts]]
 name = "execution domain is isolated from upper layers"

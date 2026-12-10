@@ -424,6 +424,25 @@ async def test_activity_gate_reads_accepted_state_and_current_namespace(budget_b
         )
     )
     await guard.before_activity(claim, context)
+    # WaitRun(approval) requires a pending approval; the active model.call keeps
+    # the Run RUNNING after the request.
+    assert (
+        await handler.handle(
+            run_command(
+                fixture,
+                binding,
+                snapshot,
+                "RequestApproval",
+                {
+                    "approval_id": str(uuid4()),
+                    "subject_activity_id": str(uuid4()),
+                    "approval_kind": "tool_effect",
+                    "risk_summary": "test approval",
+                    "subject_label": "test",
+                },
+            )
+        )
+    ).status == "accepted"
     assert (
         await handler.handle(
             run_command(fixture, binding, snapshot, "WaitRun", {"reason": "approval"})

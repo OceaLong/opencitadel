@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol, TypeVar
+from uuid import UUID
 
 from app.domain.repositories.evaluation_batch_repository import EvaluationBatchRepository
 from app.domain.repositories.evaluation_review_repository import EvaluationReviewRepository
@@ -22,11 +23,14 @@ if TYPE_CHECKING:
     from app.domain.repositories.execution_usage_repository import ExecutionUsageRepository
 
 from app.domain.execution.commands import CommandEnvelope
+from app.domain.models.audit_log import AuditLog
 from app.domain.models.authorization import AuthorizationContext
+from app.domain.models.scope import OwnerScope
 from app.domain.repositories.evaluation_configuration_repository import (
     EvaluationConfigurationRepository,
 )
 
+from .approver_group_repository import ApproverGroupRepository
 from .artifact_provenance_repository import ArtifactProvenanceRepository
 from .artifact_repository import ArtifactRepository
 from .audit_repository import AuditRepository
@@ -78,6 +82,19 @@ class ExecutionCommandSink(Protocol):
     async def receive(self, command: CommandEnvelope) -> bool: ...
 
 
+class ApprovalAuditOutbox(Protocol):
+    """Approval-decision audit entries written in the decision's own transaction.
+
+    ``append`` stores the entry as an outbox row; the kernel delivers it into
+    ``audit_logs`` later. ``dedupe_key`` names the decision command, so a
+    retried command never yields a second entry (returns False then).
+    """
+
+    async def append(
+        self, *, dedupe_key: str, run_id: UUID, owner_scope: OwnerScope, log: AuditLog
+    ) -> bool: ...
+
+
 class UnitOfWorkFactory(Protocol):
     def __call__(
         self,
@@ -118,6 +135,7 @@ class IUnitOfWork(ABC):
     refresh_token: RefreshTokenRepository
     service_api_key: ServiceApiKeyRepository
     team: TeamRepository
+    approver_groups: ApproverGroupRepository
     user: UserRepository
     execution_content: ExecutionContentRepository
     resource_pins: ResourcePinRepository
@@ -125,11 +143,14 @@ class IUnitOfWork(ABC):
     artifact_provenance: ArtifactProvenanceRepository
     mcp_server: MCPServerRepository
     a2a_server: A2AServerRepository
+    # IntegrationSecretStore (application port) bound to this transaction.
+    integration_secret: object
     scheduled_job: ScheduledJobRepository
     notification: NotificationRepository
     resource_bindings: SessionResourceBindingRepository
     patrol: PatrolRepository
     execution_commands: ExecutionCommandSink
+    approval_audit: ApprovalAuditOutbox
     state: UnitOfWorkState
 
     @abstractmethod

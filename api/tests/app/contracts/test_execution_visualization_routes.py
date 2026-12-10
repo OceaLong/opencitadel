@@ -70,8 +70,10 @@ def test_visualization_json_success_responses_have_concrete_models(application):
     ]
     assert selected
     for route in selected:
-        if route.endpoint.__name__ == "download_export" or route.path.endswith("/events/stream"):
-            continue  # Authenticated streaming bytes/SSE, covered by behavioral tests.
+        if route.endpoint.__name__ in {"download_export", "export_bundle"} or route.path.endswith(
+            "/events/stream"
+        ):
+            continue  # Authenticated streaming bytes/SSE/zip, covered by behavioral tests.
         assert route.response_model is not None, route.path
         for method in route.methods:
             operation = schema["paths"][route.path][method.lower()]

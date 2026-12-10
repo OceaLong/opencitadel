@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 import hmac
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.domain.execution.family import RunFamily
-from app.domain.runtime_policy.canonical import policy_digest
+from app.domain.runtime_policy.canonical import canonical_policy_payload, policy_digest
 from app.domain.runtime_policy.errors import RuntimePolicyIntegrityError
 from app.domain.runtime_policy.execution import (
     ActivityExecutionPolicy,
     AgentExecutionPolicy,
     ExecutionPolicy,
+    GovernanceExecutionPolicy,
     KnowledgeBaseExecutionPolicy,
     KnowledgeRerankPolicy,
     KnowledgeRetrievalPolicy,
     MemoryExecutionPolicy,
     ModelResiliencePolicy,
+    SafetyExecutionPolicy,
 )
 from app.domain.runtime_policy.revision import ActiveExecutionPolicy
 
@@ -29,8 +31,23 @@ class _SnapshotModel(BaseModel):
 
 
 class CommonRunPolicy(_SnapshotModel):
+    # Added after the b1e268a1 baseline; see ``canonical_policy_payload``.
+    POST_BASELINE_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"governance", "policy_governed", "safety"}
+    )
+
     activity: ActivityExecutionPolicy
     model_resilience: ModelResiliencePolicy
+    # Frozen with the Run: tool calls are evaluated against this tier selection
+    # and Cedar revision for the Run's whole life (P4-A03).
+    governance: GovernanceExecutionPolicy = Field(default_factory=GovernanceExecutionPolicy)
+    # True for every Run admitted once tool calls are policy-evaluated. Runs
+    # admitted earlier lack it (False) and only they keep the legacy
+    # requires_approval() gate for intents frozen without a policy decision.
+    policy_governed: bool = False
+    # Frozen with the Run (P4-07): secret redaction and the injection detector
+    # applied to its model contexts. Runs admitted earlier get the defaults.
+    safety: SafetyExecutionPolicy = Field(default_factory=SafetyExecutionPolicy)
 
 
 class KnowledgeRetrievalRunPolicy(_SnapshotModel):
@@ -143,8 +160,8 @@ def _digest_material(
         "execution_revision_id": str(execution_revision_id),
         "execution_policy_digest": execution_policy_digest,
         "family": family.value,
-        "common": common.model_dump(mode="json"),
-        "family_policy": family_policy.model_dump(mode="json"),
+        "common": canonical_policy_payload(common),
+        "family_policy": canonical_policy_payload(family_policy),
     }
 
 
@@ -156,6 +173,9 @@ def derive_run_policy_snapshot(
     common = CommonRunPolicy(
         activity=policy.activity,
         model_resilience=policy.model_resilience,
+        governance=policy.governance,
+        policy_governed=True,
+        safety=policy.safety,
     )
     family_policy = _family_policy(policy, family)
     material = _digest_material(

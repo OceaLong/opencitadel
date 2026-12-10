@@ -1,12 +1,15 @@
 """Closed, fail-closed resource envelope for untrusted Sandbox containers."""
 
-from typing import Any, Self
+from typing import Any, Literal, Self
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.domain.runtime_policy import SandboxOperationsPolicy
-from app.infrastructure.external.sandbox.settings import SandboxDeployment
+from app.infrastructure.external.sandbox.settings import (
+    SandboxDeployment,
+    resolve_chrome_args,
+)
 
 
 class SandboxContainerPolicy(BaseModel):
@@ -16,6 +19,9 @@ class SandboxContainerPolicy(BaseModel):
     memory_limit: str = Field(pattern=r"^[1-9][0-9]*[kKmMgG]$")
     cpu_limit: float = Field(ge=0.1, le=128)
     pids_limit: int = Field(ge=16, le=32_768)
+    # Defaults keep broker requests from callers predating these fields valid.
+    chromium_sandbox: Literal["auto", "enabled", "disabled"] = "auto"
+    runtime_class_user_namespaces: bool = False
 
     @classmethod
     def from_operations(cls, policy: SandboxOperationsPolicy) -> Self:
@@ -24,6 +30,8 @@ class SandboxContainerPolicy(BaseModel):
             memory_limit=policy.memory_limit,
             cpu_limit=policy.cpu_limit,
             pids_limit=policy.pids_limit,
+            chromium_sandbox=policy.chromium_sandbox,
+            runtime_class_user_namespaces=policy.runtime_class_user_namespaces,
         )
 
 
@@ -44,9 +52,11 @@ def build_docker_sandbox_config(
     operations_revision_id: UUID,
     access_token: str = "",
 ) -> dict[str, Any]:
-    chrome_args = deployment.chrome_args.strip()
-    if "--no-sandbox" not in chrome_args.split():
-        chrome_args = f"{chrome_args} --no-sandbox".strip()
+    chrome_args, _ = resolve_chrome_args(
+        deployment.chrome_args,
+        mode=policy.chromium_sandbox,
+        runtime_class_user_namespaces=policy.runtime_class_user_namespaces,
+    )
 
     config: dict[str, Any] = {
         "image": deployment.image,
@@ -89,6 +99,8 @@ def build_docker_sandbox_config(
     }
     if deployment.network:
         config["network"] = deployment.network
+    if deployment.runtime:
+        config["runtime"] = deployment.runtime
     return config
 
 

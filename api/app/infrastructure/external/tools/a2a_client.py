@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from app.application.ports.crypto import OutboundNetworkPolicy
+from app.application.ports.trace_context import current_traceparent_value
 from app.domain.errors import ServerRequestsError
 from app.domain.models.integration_runtime import A2ARuntime
 from app.domain.models.tool_result import ToolResult
@@ -48,6 +49,12 @@ A2A客户端管理器的开发思路:
 7.A2A客户端管理器只实现两个方法, 一个是get_remote_agent_cards、call_remote_agent;
 8.A2A客户端管理器停止时必须清除对应资源, 涵盖了缓存, 异步上下文管理器避免资源泄露;
 """
+
+
+def _trace_headers() -> dict[str, str]:
+    """W3C traceparent of the active execute_tool span, when inside one."""
+    tp = current_traceparent_value()
+    return {"traceparent": tp} if tp else {}
 
 
 class A2AClientManager:
@@ -214,7 +221,7 @@ class A2AClientManager:
         }
 
     async def _invoke_send(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
-        agent_response = await self._httpx_client.post(url, json=payload)
+        agent_response = await self._httpx_client.post(url, json=payload, headers=_trace_headers())
         agent_response.raise_for_status()
         self._ensure_response_size(agent_response, _MAX_A2A_RESPONSE_BYTES)
         response = agent_response.json()
@@ -253,7 +260,9 @@ class A2AClientManager:
             ended = final_stream_result(result)
             events.append(event)
 
-        async with self._httpx_client.stream("POST", url, json=stream_payload) as response:
+        async with self._httpx_client.stream(
+            "POST", url, json=stream_payload, headers=_trace_headers()
+        ) as response:
             response.raise_for_status()
             if response.headers.get("content-type", "").split(";", 1)[0] != "text/event-stream":
                 raise ValueError("A2A 流式响应类型无效")

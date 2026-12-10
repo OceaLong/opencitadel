@@ -18,6 +18,7 @@ from app.domain.services.knowledge_base.vector_service import KBVectorService
 from app.domain.services.tools.base import BaseTool, tool
 from app.domain.services.tools.capability_policy import READ_SAFE
 from app.domain.services.tools.errors import ToolInvocationError
+from app.domain.services.tools.untrusted import fence_untrusted_tool_result
 from app.domain.vector_port import EmbeddingPort
 
 
@@ -45,6 +46,14 @@ class KnowledgeBaseTool(BaseTool):
         self._llm = llm
         self._embeddings = embeddings
         self._owner_scope = owner_scope
+
+    async def invoke(self, tool_name: str, **kwargs) -> ToolResult:
+        """Every result of this pack is document text: fenced before the model sees it.
+
+        Knowledge-base content is uploaded by users and may embed instructions;
+        citations are kept so authority still comes from the trusted adapter.
+        """
+        return fence_untrusted_tool_result(await super().invoke(tool_name, **kwargs))
 
     @tool(
         name="kb_search",

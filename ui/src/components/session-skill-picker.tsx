@@ -16,10 +16,19 @@ type Props = {
   onChange: (skillId: string | undefined, skill?: SkillSummary | null) => void;
   disabled?: boolean;
   onSkillLoaded?: (skill: Skill | null) => void;
+  /** The enabled skills offered (also used to pick loadable skills, P3-11). */
+  onSkillsLoaded?: (skills: Skill[]) => void;
   className?: string;
 };
 
-export function SessionSkillPicker({ value, onChange, disabled, onSkillLoaded, className }: Props) {
+export function SessionSkillPicker({
+  value,
+  onChange,
+  disabled,
+  onSkillLoaded,
+  onSkillsLoaded,
+  className,
+}: Props) {
   const t = useTranslations("skillPicker");
   const tCommon = useTranslations("common");
   const { user } = useAuth();
@@ -50,6 +59,10 @@ export function SessionSkillPicker({ value, onChange, disabled, onSkillLoaded, c
       cancelled = true;
     };
   }, [loadResource, scopeKey, scopeRevision, skillsRevision, user]);
+
+  useEffect(() => {
+    onSkillsLoaded?.(skills);
+  }, [skills, onSkillsLoaded]);
 
   useEffect(() => {
     if (!value) {

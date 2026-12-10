@@ -90,13 +90,15 @@ def _activity_row(
 
 
 def _reference_approval_stats(rows: list[tuple[str, datetime, datetime | None]]) -> dict:
-    """The pre-K4 in-memory algorithm, verbatim, as the comparison oracle."""
-    outcomes = {"approved": 0, "rejected": 0, "cancelled": 0}
+    """The pre-K4 in-memory algorithm as the comparison oracle (plus P3 declined)."""
+    outcomes = {"approved": 0, "rejected": 0, "declined": 0, "cancelled": 0}
     durations: list[float] = []
     pending_count = 0
     for status, requested_at, decided_at in rows:
         if status == "pending":
             pending_count += 1
+        elif status == "declined_with_feedback":
+            outcomes["declined"] += 1
         elif status in outcomes:
             outcomes[status] += 1
         if decided_at is not None:
@@ -134,6 +136,11 @@ async def test_sql_aggregates_match_the_in_memory_reference() -> None:
         ("approved", base + timedelta(days=1), base + timedelta(days=1, seconds=90)),
         ("rejected", base + timedelta(days=1, hours=2), base + timedelta(days=1, hours=3)),
         ("cancelled", base + timedelta(days=2), base + timedelta(days=2, seconds=5)),
+        (
+            "declined_with_feedback",
+            base + timedelta(days=2, hours=4),
+            base + timedelta(days=2, hours=5),
+        ),
         ("expired", base + timedelta(days=2, hours=1), base + timedelta(days=2, hours=2)),
     ]
     failure_times = [
@@ -191,6 +198,7 @@ async def test_sql_aggregates_match_the_in_memory_reference() -> None:
         )
         assert stats["pending_count"] == expected_stats["pending_count"]
         assert stats["outcomes"] == expected_stats["outcomes"]
+        assert stats["outcomes"]["declined"] == 1
         assert stats["avg_decision_seconds"] == pytest.approx(
             expected_stats["avg_decision_seconds"]
         )

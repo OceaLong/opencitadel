@@ -240,6 +240,7 @@ class SkillService:
     ) -> Skill:
         if skill.visibility == ResourceVisibility.GLOBAL and not allow_global_mutation:
             raise ForbiddenError("只有管理员可创建全局 Skill")
+        _require_renderable(skill)
         if not skill.slug:
             skill.slug = self._slugify(skill.name)
         self._bind_ownership(skill, scope)
@@ -261,6 +262,7 @@ class SkillService:
         *,
         allow_global_mutation: bool = False,
     ) -> Skill:
+        _require_renderable(updates)
         async with self._uow_factory() as uow:
             existing = await uow.skill.get_by_id(skill_id, scope=scope)
             if not existing:
@@ -356,3 +358,14 @@ class SkillService:
                 logger.info("已同步 %d 个内置Skill的工具白名单", updated)
             if inserted:
                 logger.info("已插入 %d 个缺失的内置Skill", inserted)
+
+
+def _require_renderable(skill: Skill) -> None:
+    """Admission and ``skill_load`` refuse longer instructions; so does the API (P3-11)."""
+    from app.domain.services.skills.skill_loader import MAX_SKILL_RENDERED_CHARS, render_active
+
+    if len(render_active(skill)) > MAX_SKILL_RENDERED_CHARS:
+        raise BadRequestError(
+            f"Skill instructions (system prompt, body and resource index) exceed "
+            f"{MAX_SKILL_RENDERED_CHARS} characters"
+        )

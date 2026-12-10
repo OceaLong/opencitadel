@@ -38,6 +38,10 @@ async def budget_binding_fixture(configurations, isolated_database, request):
         from tests.app.integration.context_fallback_support import install_smaller_context_fallback
 
         await install_smaller_context_fallback(configurations)
+    if options.get("thinking_anthropic"):
+        from tests.app.integration.context_thinking_support import install_thinking_anthropic
+
+        await install_thinking_anthropic(configurations)
     if options.get("price") is not None:
         from app.application.evaluation.budget_service import BudgetAuthority
         from app.domain.evaluation.budget_capabilities import BudgetInventory

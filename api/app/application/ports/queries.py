@@ -110,6 +110,14 @@ class ResourceBuildView:
 
 
 @dataclass(frozen=True)
+class ApprovalCredentialScope:
+    """An integration credential an approved call would use: names only, never a value."""
+
+    integration_name: str
+    scope: str
+
+
+@dataclass(frozen=True)
 class ApprovalInboxEntry:
     """One projected approval for a reviewer's inbox."""
 
@@ -126,6 +134,37 @@ class ApprovalInboxEntry:
     decided_by_user_id: str | None
     requested_at: datetime
     decided_at: datetime | None
+    # Approval batch (P3-02); None for single approvals and pre-batch rows.
+    batch_id: UUID | None = None
+    invocation_id: UUID | None = None
+    subject_digest: str | None = None
+    # {root_run_id, parent_run_id, delegation_id} as strings (or None), from the
+    # requesting Run; None when the row predates lineage projection.
+    lineage: dict[str, str | None] | None = None
+    # The parent's delegation brief when a delegated child Run requested the
+    # approval (P3-07); None for root Runs.
+    brief: str | None = None
+    # Workspace of the approval (exactly one is set on projected rows).
+    team_id: str | None = None
+    owner_user_id: str | None = None
+    # Frozen policy decision the request was issued under (Phase 4); None on
+    # approvals requested before it was recorded.
+    tier: str | None = None
+    self_approval_permitted: bool | None = None
+    # T2 quorum (P4-A06): approvals the request needs (None on rows projected
+    # before it was recorded: one) and the approvals counted so far, in vote
+    # order, while it is pending.
+    quorum_required: int | None = None
+    quorum_approvers: tuple[str, ...] = ()
+    # Approval card (Phase 4), frozen on the request: the policy ids the
+    # PolicyDecision matched and the credential scopes the call would use.
+    matched_policy_ids: tuple[str, ...] = ()
+    credential_scopes: tuple[ApprovalCredentialScope, ...] = ()
+    # Tool preview frozen on the request (P4-04); "none" on rows without one.
+    # "changed": a ready preview re-approving an intent whose send found the
+    # previously approved preview changed (decision ⑪).
+    preview_status: str = "none"
+    preview_summary: str | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +277,27 @@ class RunProjectionPort(Protocol):
         owner_scope: OwnerScope,
     ) -> UUID | None: ...
 
+    async def pending_approvals_for_batch(
+        self,
+        *,
+        batch_id: UUID,
+        owner_scope: OwnerScope,
+    ) -> tuple[ApprovalInboxEntry, ...]: ...
+
+    async def pending_approval(
+        self,
+        *,
+        approval_id: UUID,
+        owner_scope: OwnerScope,
+    ) -> ApprovalInboxEntry | None: ...
+
+    async def execution_policy_revision_id(
+        self,
+        *,
+        run_id: UUID,
+        owner_scope: OwnerScope,
+    ) -> UUID | None: ...
+
     async def status_for_run(
         self,
         *,
@@ -254,6 +314,7 @@ class RunProjectionPort(Protocol):
         status: str | None,
         limit: int,
         offset: int,
+        group_by: str | None = None,
     ) -> tuple[ApprovalInboxEntry, ...]: ...
 
     async def execution_metrics(

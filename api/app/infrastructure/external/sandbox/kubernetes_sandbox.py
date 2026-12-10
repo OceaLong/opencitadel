@@ -17,12 +17,18 @@ from app.domain.external.llm import LLM
 from app.domain.external.sandbox import Sandbox
 from app.domain.models.tool_result import ToolResult
 from app.infrastructure.external.browser.playwright_browser import PlaywrightBrowser
-from app.infrastructure.external.sandbox.admission import SandboxQuota
+from app.infrastructure.external.sandbox import callbacks as sandbox_callbacks
+from app.infrastructure.external.sandbox.admission import (
+    SandboxAdmissionError,
+    SandboxQuota,
+)
 from app.infrastructure.external.sandbox.settings import (
     SandboxEffectiveSettings,
     SandboxHostAccess,
+    resolve_chrome_args,
 )
 from app.infrastructure.external.sandbox.token import derive_sandbox_token
+from app.infrastructure.observability.admission_metrics import record_admission_rejected
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +64,10 @@ class KubernetesSandbox(Sandbox):
         self._quota = quota
         self._access_token = access_token
         self._base_url = f"http://{ip}:8080" if ip else ""
-        self._vnc_url = f"ws://{ip}:5901" if ip else ""
-        self._cdp_url = f"http://{ip}:9222" if ip else ""
+        # VNC/CDP 均经沙箱 :8080 上受 Bearer token 保护的反代（x11vnc 与 Chromium
+        # 远程调试只监听 Pod 回环地址），连接时必须携带 vnc_headers。
+        self._vnc_url = f"ws://{ip}:8080/vnc" if ip else ""
+        self._cdp_url = f"http://{ip}:8080/cdp" if ip else ""
 
     @property
     def id(self) -> str:
@@ -75,20 +83,89 @@ class KubernetesSandbox(Sandbox):
 
     @property
     def vnc_headers(self) -> dict[str, str]:
-        """Auth headers the api VNC proxy must forward to the sandbox :8080."""
+        """Bearer header sent on every VNC (``/vnc``) and CDP (``/cdp``) connection
+        to the sandbox :8080 authenticated proxy; the sandbox closes/401s without it."""
         if not self._access_token:
             return {}
         return {"Authorization": f"Bearer {self._access_token}"}
 
-    @classmethod
-    def _api(cls):
-        from kubernetes import client, config
+    @staticmethod
+    def _load_config() -> None:
+        from kubernetes import config
 
         try:
             config.load_incluster_config()
         except (OSError, RuntimeError, ValueError):
             config.load_kube_config()
+
+    @classmethod
+    def _api(cls):
+        from kubernetes import client
+
+        cls._load_config()
         return client.CoreV1Api()
+
+    @classmethod
+    def _node_api(cls):
+        from kubernetes import client
+
+        cls._load_config()
+        return client.NodeV1Api()
+
+    @classmethod
+    def preflight_runtime_class(cls, name: str) -> None:
+        """Fail admission with a diagnostic when the RuntimeClass is not usable.
+
+        Reads the cluster-scoped ``node.k8s.io/v1`` RuntimeClass (needs the
+        chart's ``get runtimeclasses`` ClusterRole). Every failure is a typed
+        ``SandboxAdmissionError`` (a ``RuntimeError``), so the warm pool backs
+        off instead of crashing and a journaled send settles ``not_applied``
+        instead of ``unknown``: missing (404) and forbidden (401/403) name the
+        fix; anything else (429/5xx, urllib3/transport, kubeconfig) is
+        ``RUNTIME_CLASS_PREFLIGHT_UNAVAILABLE``. Diagnostics carry only the
+        status or exception type, never the client's message.
+        """
+        if not name:
+            return
+        try:
+            cls._node_api().read_runtime_class(name)
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            if status == 404:
+                record_admission_rejected("runtime_class_missing")
+                raise SandboxAdmissionError(
+                    "RUNTIME_CLASS_MISSING",
+                    name,
+                    diagnostic=(
+                        f"RuntimeClass '{name}' does not exist in the cluster; "
+                        "check `kubectl get runtimeclass` and install the runtime "
+                        "(e.g. gVisor/Kata) or change sandbox.runtime_class_name"
+                    ),
+                ) from exc
+            if status in {401, 403}:
+                record_admission_rejected("runtime_class_unverifiable")
+                raise SandboxAdmissionError(
+                    "RUNTIME_CLASS_UNVERIFIABLE",
+                    name,
+                    diagnostic=(
+                        f"cannot read RuntimeClass '{name}' (HTTP {status}); the "
+                        "execution-kernel ServiceAccount needs `get` on "
+                        f"node.k8s.io runtimeclasses/{name}: set Helm "
+                        f"sandbox.runtimeClassName={name} with rbac.create=true, "
+                        "then check `kubectl get runtimeclass`"
+                    ),
+                ) from exc
+            detail = f"HTTP {status}" if status is not None else type(exc).__name__
+            record_admission_rejected("runtime_class_preflight_unavailable")
+            raise SandboxAdmissionError(
+                "RUNTIME_CLASS_PREFLIGHT_UNAVAILABLE",
+                name,
+                diagnostic=(
+                    f"could not check RuntimeClass '{name}' ({detail}); the "
+                    "Kubernetes API is unavailable or throttling, retry later "
+                    "or check `kubectl get runtimeclass`"
+                ),
+            ) from exc
 
     @classmethod
     async def list_live_sandbox_ids(
@@ -135,6 +212,8 @@ class KubernetesSandbox(Sandbox):
             )
         if not deployment.name_prefix:
             raise RuntimeError("sandbox name prefix is not configured")
+        # Deterministic config faults fail before any quota or Pod is taken.
+        await asyncio.to_thread(cls.preflight_runtime_class, settings.policy.runtime_class_name)
         pod_name = f"{deployment.name_prefix}-{str(uuid.uuid4())[:8]}"
         access_token = derive_sandbox_token(host.token_seed, pod_name)
         if not await quota.acquire(pod_name, settings.policy):
@@ -177,6 +256,11 @@ class KubernetesSandbox(Sandbox):
         mem = _parse_memory_limit(policy.memory_limit)
         cpu = str(policy.cpu_limit)
         configured_label_key, _, configured_label_value = deployment.k8s_pod_label.partition("=")
+        chrome_args, _ = resolve_chrome_args(
+            deployment.chrome_args,
+            mode=policy.chromium_sandbox,
+            runtime_class_user_namespaces=policy.runtime_class_user_namespaces,
+        )
         pod = client.V1Pod(
             metadata=client.V1ObjectMeta(
                 name=pod_name,
@@ -188,6 +272,8 @@ class KubernetesSandbox(Sandbox):
                 },
             ),
             spec=client.V1PodSpec(
+                # Empty policy value = the cluster's default runtime.
+                runtime_class_name=policy.runtime_class_name or None,
                 restart_policy="Never",
                 active_deadline_seconds=max(
                     60,
@@ -206,10 +292,10 @@ class KubernetesSandbox(Sandbox):
                     client.V1Container(
                         name="sandbox",
                         image=deployment.image or "opencitadel-sandbox",
+                        # Only the authenticated data plane is reachable from the Pod
+                        # network; VNC and CDP are proxied through it.
                         ports=[
                             client.V1ContainerPort(container_port=8080),
-                            client.V1ContainerPort(container_port=5901),
-                            client.V1ContainerPort(container_port=9222),
                         ],
                         resources=client.V1ResourceRequirements(
                             requests={"memory": mem, "cpu": cpu},
@@ -251,19 +337,12 @@ class KubernetesSandbox(Sandbox):
                                 name="SANDBOX_ACCESS_TOKEN",
                                 value=access_token,
                             ),
-                            # Chromium must run with --no-sandbox under the
-                            # hardened Pod (cap_drop ALL + read-only rootfs),
-                            # and egress must go through the proxy -- matching
-                            # the docker driver, which previously left these
-                            # unset on Kubernetes (dead config).
-                            client.V1EnvVar(
-                                name="CHROME_ARGS",
-                                value=(
-                                    deployment.chrome_args
-                                    if "--no-sandbox" in deployment.chrome_args.split()
-                                    else f"{deployment.chrome_args} --no-sandbox".strip()
-                                ),
-                            ),
+                            # Chromium's own sandbox needs user namespaces the
+                            # hardened Pod (cap_drop ALL) only gets from a
+                            # suitable runtimeClass: chromium_sandbox decides
+                            # --no-sandbox (see resolve_chrome_args). Egress
+                            # goes through the proxy, matching the docker driver.
+                            client.V1EnvVar(name="CHROME_ARGS", value=chrome_args),
                             client.V1EnvVar(name="HTTP_PROXY", value=deployment.http_proxy or ""),
                             client.V1EnvVar(name="HTTPS_PROXY", value=deployment.https_proxy or ""),
                             client.V1EnvVar(name="NO_PROXY", value=deployment.no_proxy or ""),
@@ -657,6 +736,28 @@ class KubernetesSandbox(Sandbox):
             json={"session_id": session_id},
         )
         return ToolResult.from_sandbox(**response.json())
+
+    # --- code_execute callback queue (P3-09) ---------------------------------
+
+    async def open_callbacks(self, **session) -> ToolResult:
+        """Open the callback session of one code_execute script."""
+        return await sandbox_callbacks.open_callbacks(self.client, self._base_url, **session)
+
+    async def poll_callbacks(self, wait_s: int, **session) -> ToolResult:
+        """Long-poll the execution's pending callback requests."""
+        return await sandbox_callbacks.poll_callbacks(
+            self.client, self._base_url, wait_s, **session
+        )
+
+    async def put_callback_result(self, callback_id: str, result: dict, **session) -> ToolResult:
+        """Return one callback's result to the waiting script."""
+        return await sandbox_callbacks.put_callback_result(
+            self.client, self._base_url, callback_id, result, **session
+        )
+
+    async def clear_callbacks(self, **session) -> ToolResult:
+        """Close the callback session and remove its spool."""
+        return await sandbox_callbacks.clear_callbacks(self.client, self._base_url, **session)
 
     async def create_workspace_snapshot(self, snapshot_id: str) -> bytes:
         from app.domain.services.sandbox_snapshot_excludes import build_tar_exclude_args

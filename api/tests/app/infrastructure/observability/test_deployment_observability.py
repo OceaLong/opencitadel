@@ -1,4 +1,3 @@
-from app.infrastructure.observability.agent_tracer import AgentTracer
 from core import otel
 from core.config import DeploymentSettings
 
@@ -11,17 +10,6 @@ def test_observability_setup_accepts_restart_bound_settings(monkeypatch) -> None
     )
 
     assert otel._initialized is True
-
-
-def test_agent_tracer_accepts_restart_bound_settings() -> None:
-    tracer = AgentTracer(
-        session_id="session-1",
-        agent_name="agent-1",
-        settings=DeploymentSettings(otel_enabled=False),
-    )
-
-    with tracer.span("step"):
-        pass
 
 
 def test_noop_tracer_yields_dummy_span_supporting_span_api() -> None:

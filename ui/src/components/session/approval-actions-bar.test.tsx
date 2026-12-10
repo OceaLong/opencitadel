@@ -104,3 +104,89 @@ it("an open reject form is destroyed when authority is lost", async () => {
   expect(onSend).not.toHaveBeenCalled();
   await r.unmount();
 });
+
+it("with onDecline, decline with feedback is the primary negative action and reject is secondary", async () => {
+  const onSend = vi.fn(),
+    onDecline = vi.fn();
+  const r = await renderComponent(
+    <ApprovalActionsBar approval={makeApproval()} onSend={onSend} onDecline={onDecline} />,
+  );
+  expect(buttonsOf(r.container).map((b) => b.textContent)).toEqual([
+    "Approve",
+    "declineWithFeedback",
+  ]);
+  await act(async () =>
+    buttonsOf(r.container)
+      .find((b) => b.textContent === "declineWithFeedback")!
+      .click(),
+  );
+  const textarea = r.container.querySelector("textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set?.call(
+      textarea,
+      "Use staging",
+    );
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const submit = r.container.querySelector("form button[type=submit]") as HTMLButtonElement;
+  expect(submit.textContent).toBe("declineSubmit");
+  await act(async () => submit.click());
+  expect(onDecline).toHaveBeenCalledWith("Use staging");
+  expect(onSend).not.toHaveBeenCalled();
+  await r.unmount();
+});
+
+it("with onDecline, reject and cancel run still sends a reject", async () => {
+  const onSend = vi.fn(),
+    onDecline = vi.fn();
+  const r = await renderComponent(
+    <ApprovalActionsBar approval={makeApproval()} onSend={onSend} onDecline={onDecline} />,
+  );
+  await act(async () =>
+    buttonsOf(r.container)
+      .find((b) => b.textContent === "declineWithFeedback")!
+      .click(),
+  );
+  const textarea = r.container.querySelector("textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set?.call(
+      textarea,
+      "Too risky",
+    );
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () =>
+    buttonsOf(r.container)
+      .find((b) => b.textContent === "rejectAndCancel")!
+      .click(),
+  );
+  expect(onSend.mock.calls[0][0]).toBe("reject: Too risky");
+  expect(onDecline).not.toHaveBeenCalled();
+  await r.unmount();
+});
+
+it("keeps the feedback form and text when declining fails", async () => {
+  const onDecline = vi.fn().mockRejectedValue(new Error("refused"));
+  const r = await renderComponent(
+    <ApprovalActionsBar approval={makeApproval()} onSend={vi.fn()} onDecline={onDecline} />,
+  );
+  await act(async () =>
+    buttonsOf(r.container)
+      .find((b) => b.textContent === "declineWithFeedback")!
+      .click(),
+  );
+  const textarea = r.container.querySelector("textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set?.call(
+      textarea,
+      "Use staging",
+    );
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () =>
+    (r.container.querySelector("form button[type=submit]") as HTMLButtonElement).click(),
+  );
+  expect(onDecline).toHaveBeenCalledOnce();
+  expect(r.container.querySelector("textarea")?.value).toBe("Use staging");
+  await r.unmount();
+});

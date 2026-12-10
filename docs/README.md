@@ -24,6 +24,7 @@ Navigation hub for all OpenCitadel documentation. Each topic is maintained as a 
 | [README.md](../README.md)                                | Project overview and doc map                                                 |
 | [Production deployment](operations/deployment.md)        | Docker Compose production deployment, cloud/local modes, backup, tuning      |
 | [Ops Patrol operations](operations/ops-patrol.md)        | Collector security boundary, deployment, recovery, evidence, troubleshooting |
+| [Observability](operations/observability.md)             | OTLP trace export, local collector, Grafana dashboards, admin status page    |
 | [HTTPS & domain setup](operations/https-domain-setup.md) | Domain binding and HTTPS                                                     |
 | [Helm Chart](../deploy/helm/opencitadel/README.md)       | Kubernetes / Helm install and values                                         |
 

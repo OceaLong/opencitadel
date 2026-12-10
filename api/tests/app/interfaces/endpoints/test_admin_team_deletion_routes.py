@@ -63,6 +63,9 @@ class _FakeUserRepo:
     async def save(self, user) -> None:
         self.saved.append(user)
 
+    async def lock_against_sends(self, user_id: str) -> None:
+        return None
+
     async def revoke_security_material(self, user_id: str) -> None:
         self.security_revoked.append(user_id)
 

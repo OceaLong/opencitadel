@@ -9,6 +9,15 @@ class UserRepository(ABC):
     async def get_by_id(self, user_id: str) -> User | None: ...
 
     @abstractmethod
+    async def lock_against_sends(self, user_id: str) -> None:
+        """Take the user row exclusively before changing or deleting the user.
+
+        A tool send for a Run this user requested holds the row ``FOR KEY
+        SHARE`` (P4-05 grant guard) until it returns: wait a bounded time,
+        then fail as busy (409) holding nothing else. Call it first.
+        """
+
+    @abstractmethod
     async def list_by_ids(self, user_ids: list[str]) -> list[User]: ...
 
     @abstractmethod

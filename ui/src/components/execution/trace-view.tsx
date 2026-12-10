@@ -20,6 +20,11 @@ export type TraceViewProps = {
   complete?: boolean;
   error?: boolean;
   onRetry?: () => void;
+  /** Kind filter mirrored from the URL; local state is used when absent. */
+  kindFilter?: string | null;
+  onKindFilterChange?: (kind: string | null) => void;
+  /** Tools announced by the live model stream; shown on the matching activity row. */
+  liveToolCalls?: { activityId: string | null; names: string } | null;
 };
 export function TraceView({
   steps,
@@ -32,6 +37,9 @@ export function TraceView({
   complete = false,
   error = false,
   onRetry,
+  kindFilter,
+  onKindFilterChange,
+  liveToolCalls,
 }: TraceViewProps) {
   const t = useTranslations("executionTrace");
   const labels = useTranslations("executionWorkbench");
@@ -50,7 +58,13 @@ export function TraceView({
     keys: new Set(),
   });
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  const [filters, setFilters] = useState<TraceFilters>({});
+  const [filters, setFilters] = useState<TraceFilters>(kindFilter ? { kind: kindFilter } : {});
+  useEffect(() => {
+    if (kindFilter !== undefined)
+      setFilters((f) =>
+        f.kind === (kindFilter ?? undefined) ? f : { ...f, kind: kindFilter ?? undefined },
+      );
+  }, [kindFilter]);
   const [treeWidth, setTreeWidth] = useState(280);
   const [zoom, setZoom] = useState(1),
     [pan, setPan] = useState(0);
@@ -230,7 +244,10 @@ export function TraceView({
                 aria-label={t(field)}
                 value={filters[field] ?? ""}
                 className="bg-background h-9 max-w-40 rounded border px-2"
-                onChange={(e) => setFilters((f) => ({ ...f, [field]: e.target.value }))}
+                onChange={(e) => {
+                  setFilters((f) => ({ ...f, [field]: e.target.value }));
+                  if (field === "kind") onKindFilterChange?.(e.target.value || null);
+                }}
               >
                 <option value="">{t("all")}</option>
                 {[
@@ -382,6 +399,13 @@ export function TraceView({
                     origin={timing.start + (timing.range * (1 - 1 / zoom) * pan) / 100}
                     range={timing.range / zoom}
                     complete={exhausted && complete}
+                    toolCallsStarted={
+                      liveToolCalls?.activityId &&
+                      row.step.activity_id === liveToolCalls.activityId &&
+                      ["new", "queued", "running"].includes(row.step.status)
+                        ? liveToolCalls.names
+                        : undefined
+                    }
                     work={
                       row.step.logical_step_id
                         ? (timing.work.get(row.step.logical_step_id) ?? null)

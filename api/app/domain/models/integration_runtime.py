@@ -7,6 +7,8 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
+from app.domain.models.scope import OwnerScope
+from app.domain.models.secret_ref import looks_like_secret_ref, validate_secret_ref_value
 from app.domain.models.tool_policy import (
     CONSERVATIVE_TOOL_POLICY,
     ToolCapability,
@@ -51,6 +53,10 @@ class MCPServerRuntime(BaseModel):
     env: dict[str, str] | None = None
     transport_options: dict[str, JsonValue] = Field(default_factory=dict)
     tool_policies: dict[str, ToolExecutionPolicy] = Field(default_factory=dict)
+    # Owner scope of the record's ``secret://`` references (``None``: global
+    # integration). The credential proxy resolves them under exactly this
+    # scope at connection time; the runtime itself never carries plaintext.
+    credential_scope: OwnerScope | None = None
 
     @field_validator("id", "name")
     @classmethod
@@ -73,6 +79,11 @@ class MCPServerRuntime(BaseModel):
         if self.transport in {MCPTransport.SSE, MCPTransport.STREAMABLE_HTTP}:
             if not self.url:
                 raise ValueError("HTTP MCP transport requires url")
+            if looks_like_secret_ref(self.url):
+                # A credentialed URL is stored whole as a secret reference and
+                # resolved (then validated) only at connection time.
+                validate_secret_ref_value(self.url)
+                return self
             parsed = urlparse(self.url.strip())
             if parsed.scheme not in {"http", "https"}:
                 raise ValueError("MCP URL must use http or https")

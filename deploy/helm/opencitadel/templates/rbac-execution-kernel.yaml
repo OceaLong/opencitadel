@@ -24,4 +24,34 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ include "opencitadel.fullname" . }}-execution-kernel-sandbox
+{{- if (.Values.sandbox | default dict).runtimeClassName }}
+---
+# RuntimeClass is cluster-scoped, so the admission preflight needs a
+# ClusterRole: read-only `get` on exactly the configured RuntimeClass
+# (resourceNames; no list/watch, no other resources). Rendered only when a
+# runtimeClassName is configured; installing it requires permission to create
+# cluster-scoped RBAC. A live policy naming another class needs a Helm upgrade.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "opencitadel.fullname" . }}-{{ .Release.Namespace }}-runtimeclass-reader
+rules:
+  - apiGroups: ["node.k8s.io"]
+    resources: ["runtimeclasses"]
+    resourceNames: [{{ (.Values.sandbox | default dict).runtimeClassName | quote }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "opencitadel.fullname" . }}-{{ .Release.Namespace }}-runtimeclass-reader
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "opencitadel.fullname" . }}-execution-kernel
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "opencitadel.fullname" . }}-{{ .Release.Namespace }}-runtimeclass-reader
+{{- end }}
 {{- end }}

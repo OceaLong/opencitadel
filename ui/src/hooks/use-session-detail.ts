@@ -5,7 +5,11 @@ import { useTranslations } from "next-intl";
 
 import { useSessionEventLog } from "@/hooks/use-session-event-log";
 import { useSessionMeta } from "@/hooks/use-session-meta";
-import { type SessionStreamStatus, useSessionStreams } from "@/hooks/use-session-streams";
+import {
+  type SessionStreamStatus,
+  type StreamingText,
+  useSessionStreams,
+} from "@/hooks/use-session-streams";
 import type {
   SessionDetail,
   SessionFile,
@@ -41,6 +45,7 @@ export type UseSessionDetailResult = {
   streaming: boolean;
   streamStatus: SessionStreamStatus;
   streamError: Error | null;
+  streamingText?: StreamingText;
 };
 
 /**
@@ -166,5 +171,6 @@ export function useSessionDetail(
     streaming: streams.streaming,
     streamStatus: streams.streamStatus,
     streamError: streams.streamError,
+    streamingText: streams.streamingText,
   };
 }

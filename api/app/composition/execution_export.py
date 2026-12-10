@@ -11,6 +11,7 @@ def export_repository(*, settings, resources):
     return DBExecutionExportRepository(
         resources.postgres.session_factory,
         signing_secret=settings.database_authorization_signing_secret,
+        accept_timeout_seconds=settings.execution_export_accept_timeout_seconds,
     )
 
 

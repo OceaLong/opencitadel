@@ -11,6 +11,7 @@ import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { ScrollablePageContent } from "@/components/scrollable-page-content";
+import { ApproverGroups } from "@/components/settings/approver-groups";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -40,6 +41,7 @@ export function TeamDetailPageClient({ teamId }: { teamId: string }) {
   const { resetWorkspaceIfMatches } = useClientDataScope();
   const t = useTranslations("teams");
   const tCommon = useTranslations("common");
+  const tApproverGroups = useTranslations("approverGroups");
   const locale = useLocale();
   const [team, setTeam] = useState<Team | null>(null);
   const [members, setMembers] = useState<TeamMemberDetail[]>([]);
@@ -334,6 +336,18 @@ export function TeamDetailPageClient({ teamId }: { teamId: string }) {
           ))}
         </CardContent>
       </Card>
+
+      {canManageMembers ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">{tApproverGroups("title")}</CardTitle>
+            <CardDescription>{tApproverGroups("description")}</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <ApproverGroups teamId={teamId} members={members} />
+          </CardContent>
+        </Card>
+      ) : null}
 
       <ConfirmDeleteDialog
         open={deleteDialogOpen}

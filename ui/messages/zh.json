@@ -248,7 +248,8 @@
       "replicasInvalid": "目标副本数无效",
       "runNotFound": "未找到巡检运行",
       "workloadInvalid": "修复目标工作负载无效",
-      "workloadMissing": "未找到修复目标工作负载"
+      "workloadMissing": "未找到修复目标工作负载",
+      "policyDenied": "修复提案被策略拒绝，未创建"
     },
     "scheduling": {
       "jobNotFound": "定时任务不存在",
@@ -382,7 +383,10 @@
     "errorRepeated": "重复 {count} 次"
   },
   "chatOptions": {
-    "title": "对话选项"
+    "title": "对话选项",
+    "loadableSkills": "可加载技能",
+    "loadableSkillsHint": "智能体按需加载的技能；加载后只会收窄可用工具。",
+    "loadableSkillsCount": "+{count} 个技能"
   },
   "sessionList": {
     "deleteSuccess": "已删除任务「{title}」",
@@ -577,6 +581,7 @@
     "loadFailed": "加载运行时策略失败",
     "saveFailed": "保存运行时策略失败",
     "saveSuccess": "运行时策略版本已激活",
+    "cedarInvalid": "Cedar 策略文本校验未通过。",
     "headConflict": "编辑期间活动策略已变化，当前编辑内容已保留。",
     "integrity": "运行时策略完整性校验失败。",
     "stale": "运行时策略快照已过期。",
@@ -618,7 +623,9 @@
         "model_resilience": "模型韧性",
         "activity": "工具活动",
         "memory": "记忆",
-        "knowledge_base": "知识库"
+        "knowledge_base": "知识库",
+        "governance": "审批治理",
+        "safety": "不可信内容安全"
       },
       "operations": {
         "traffic": "流量",
@@ -627,7 +634,9 @@
         "sandbox": "沙箱",
         "resource_gc": "资源留存",
         "patrol_retention": "巡检留存",
-        "source_access": "来源访问"
+        "source_access": "来源访问",
+        "egress_proxy": "出站代理",
+        "kill_switch": "紧急停用"
       }
     },
     "groupDescriptions": {
@@ -636,7 +645,9 @@
         "model_resilience": "降级、重试预算与熔断行为。",
         "activity": "工具调用与 MCP 连接超时。",
         "memory": "召回与向量记忆行为。",
-        "knowledge_base": "索引、检索、排序、OCR 与摄取限制。"
+        "knowledge_base": "索引、检索、排序、OCR 与摄取限制。",
+        "governance": "风险分级、自批规则、双人审批法定人数、过期与升级。",
+        "safety": "对模型可见的工具输出做秘密脱敏与提示注入检测。"
       },
       "operations": {
         "traffic": "API 速率限制与会话流推送频率。",
@@ -645,7 +656,9 @@
         "sandbox": "沙箱生命周期、容量与准入控制。",
         "resource_gc": "不可变资源版本的留存策略。",
         "patrol_retention": "巡检运行、发现与证据的留存窗口。",
-        "source_access": "全局 URL 允许与拒绝规则。"
+        "source_access": "全局 URL 允许与拒绝规则。",
+        "egress_proxy": "部署级沙箱出站模式。",
+        "kill_switch": "冻结与发送时实时读取的紧急拒绝清单；条目只能拒绝，不能放行。"
       }
     },
     "knowledgeSetup": {
@@ -664,7 +677,23 @@
     "fields": {
       "agent": {
         "max_iterations": "最大迭代次数",
-        "max_retries": "最大重试次数"
+        "max_retries": "最大重试次数",
+        "parallel_tool_calls": "并行工具调用数",
+        "max_tool_calls_per_round": "每轮最大工具调用数",
+        "retrieval_mode": "知识检索模式",
+        "plan_required": "必须先制定计划",
+        "plan_threshold_rounds": "计划触发轮数阈值",
+        "tool_schema_budget_tokens": "工具 schema 预算（token）",
+        "tool_search_threshold": "工具检索触发阈值",
+        "code_tool_callbacks_max": "代码工具回调上限",
+        "run_token_cap": "单次运行 token 上限",
+        "max_attempts": "单个活动最大尝试次数",
+        "stream_reasoning_summary": "流式输出推理摘要",
+        "delegation": {
+          "max_depth": "委派最大层数",
+          "max_fanout": "委派最大扇出数",
+          "default_budget_fraction": "委派默认预算占比"
+        }
       },
       "model_resilience": {
         "enabled": "启用模型韧性",
@@ -686,6 +715,7 @@
       },
       "memory": {
         "recall_limit": "召回条数上限",
+        "recall_mode": "记忆召回模式",
         "vector_enabled": "启用向量记忆"
       },
       "knowledge_base": {
@@ -757,7 +787,10 @@
         "admission_poll_interval_seconds": "准入轮询间隔（秒）",
         "admission_settle_seconds": "准入稳定等待时间（秒）",
         "admission_reclaim_enabled": "启用准入回收",
-        "reclaim_leader_lease_seconds": "回收 Leader 租约（秒）"
+        "reclaim_leader_lease_seconds": "回收 Leader 租约（秒）",
+        "runtime_class_name": "Kubernetes RuntimeClass",
+        "runtime_class_user_namespaces": "运行时提供用户命名空间",
+        "chromium_sandbox": "Chromium 沙箱"
       },
       "resource_gc": {
         "knowledge_base": {
@@ -776,8 +809,110 @@
       "source_access": {
         "url_allowlist": "URL 白名单",
         "url_denylist": "URL 黑名单"
+      },
+      "governance": {
+        "tiers": "分级模板",
+        "self_approval": "自批",
+        "quorum": "T2 所需审批人数",
+        "on_expire": "审批过期时",
+        "require_preview": "T2 工具必须有预览",
+        "escalation": {
+          "at_fraction": "审批有效期过去多少比例时升级",
+          "chain": "升级链路",
+          "webhook_url": "升级 Webhook URL"
+        }
+      },
+      "safety": {
+        "injection_detector": "注入检测器",
+        "external_endpoint": "外部检测器端点",
+        "secret_scan": "脱敏工具输出中的秘密"
+      },
+      "egress_proxy": {
+        "mode": "出站代理模式"
+      },
+      "kill_switch": {
+        "tool_names": "停用的工具名（每行一个）",
+        "integration_ids": "停用的集成（每行一个）",
+        "run_ids": "停用的 Run id（每行一个）"
       }
-    }
+    },
+    "validationBlocked": "请先修正标红的字段再保存。",
+    "governanceCedarBuiltin": "审批分级沿用内置策略文本；工作区规则请在「Cedar 策略」页签发布。",
+    "governanceCedarPublished": "当前生效的 Cedar 修订：{digest}",
+    "validation": {
+      "range": "取值需在 {min} 到 {max} 之间。",
+      "exclusiveRange": "取值需大于 {min} 且小于 {max}。",
+      "min": "取值不能小于 {min}。",
+      "max": "取值不能大于 {max}。",
+      "integer": "请输入整数。",
+      "maxLength": "最多 {max} 个字符。",
+      "dns1123": "需为 DNS-1123 名称：小写字母、数字、「-」和「.」，以字母或数字开头和结尾（留空表示默认运行时）。",
+      "httpUrl": "需以 http:// 或 https:// 开头且不含空格。",
+      "uuid": "每行需为一个 Run id（UUID）。",
+      "externalEndpointRequired": "外部注入检测器需要填写端点。"
+    },
+    "egress": {
+      "allowlistWarning": "允许清单模式会拦截所有未列入「来源访问 → URL 允许清单」（含其子域名）的沙箱出站目标；私网、链路本地与元数据地址仍然拦截。",
+      "allowlistEmpty": "URL 允许清单为空，沙箱所有出站都会被拦截。"
+    },
+    "cedar": {
+      "tab": "Cedar 策略",
+      "title": "Cedar 策略",
+      "description": "叠加在内置分级策略之上的工作区规则：校验、模拟后发布修订。",
+      "loadFailed": "加载 Cedar 策略失败",
+      "retry": "重试",
+      "sourcePublished": "已发布的工作区策略",
+      "sourceBuiltin": "仅内置策略",
+      "tiers": "分级模板：{tiers}",
+      "readOnly": "只读：审计员可以查看策略，但不能校验、模拟或发布。",
+      "text": "工作区策略文本",
+      "textDescription": "与内置分级策略一起求值的 Cedar 规则。给规则加 @id(\"...\") 注解，审批卡才能显示命中的策略名。",
+      "effectiveText": "生效策略（内置 + 已发布）",
+      "validate": "校验",
+      "validateFailed": "校验请求失败",
+      "valid": "策略校验通过。",
+      "invalid": "策略有错误：",
+      "needsValidation": "发布前需先校验当前文本。",
+      "note": "发布说明",
+      "publish": "发布",
+      "publishConfirmTitle": "确认发布这份 Cedar 策略？",
+      "publishConfirmDescription": "新修订会立即用于工具调用决策；旧修订保留在执行策略历史中。",
+      "publishConfirm": "确认发布",
+      "publishSuccess": "Cedar 策略已发布",
+      "publishFailed": "发布 Cedar 策略失败",
+      "cancel": "取消",
+      "simulate": {
+        "title": "模拟决策",
+        "description": "对一次假设的工具调用求值，不会发送任何请求，也不会创建审批。",
+        "toolName": "工具名",
+        "toolNameRequired": "请输入要模拟的工具名",
+        "effect": "副作用",
+        "capability": "能力",
+        "idempotency": "幂等性",
+        "approval": "审批模式",
+        "integrationKind": "集成类型",
+        "scopeType": "工作区范围",
+        "useDraft": "用编辑器中的文本求值（而非已发布策略）",
+        "run": "模拟",
+        "failed": "模拟失败",
+        "outcome": {
+          "allow": "允许",
+          "require_approval": "需要审批",
+          "deny": "拒绝"
+        },
+        "noMatches": "无",
+        "reason": "原因：{reason}",
+        "selfApprovalPermitted": "请求者可以自批",
+        "selfApprovalDenied": "请求者不可自批",
+        "tierBumped": "安全信号提升了分级"
+      },
+      "headConflict": "页面加载后策略 head 已变化（有其它策略被保存）。Cedar 文本已保留，重新读取 head 后再发布。",
+      "reloadHead": "重新读取 head",
+      "publishDiscardsDraft": "执行策略表单有未保存的改动，发布后会被新的生效修订覆盖。",
+      "executionChanged": "页面加载后有人保存了新的执行策略。请先在「执行策略」页签重新加载（会丢弃那里未保存的改动），再重新发布。Cedar 文本已保留。",
+      "activeChanged": "加载后生效的 Cedar 策略已变化。你的文本已保留；请查看下方新的生效策略，重新校验后再发布。新的 digest："
+    },
+    "reloadedNotice": "已重新加载生效修订，本页签未保存的改动已丢弃。"
   },
   "settingsInference": {
     "addEndpoint": "新增端点",
@@ -801,6 +936,18 @@
     "operationFailed": "操作失败",
     "supportsMultimodal": "支持多模态理解",
     "supportsMultimodalDesc": "开启后可将用户图片与浏览器截图直接传给模型",
+    "thinkingBudgetTokens": "思考预算（token）",
+    "thinkingBudgetTokensDesc": "固定预算时必填；不少于 1024 且小于 Max Tokens",
+    "reasoningPassthrough": "推理块回传",
+    "reasoningPassthroughDesc": "模型返回的签名推理块会在下一轮工具回填时原样回传；开启思考时必需",
+    "thinkingMode": "思考",
+    "thinkingModeDesc": "新模型选自适应；仅需要显式思考预算的旧模型选固定预算",
+    "thinkingModeOff": "关闭",
+    "thinkingModeAdaptive": "自适应",
+    "thinkingModeBudget": "固定预算",
+    "thinkingBudgetInvalid": "请填写不少于 1024 且小于 Max Tokens 的思考预算",
+    "thinkingCompatWarning": "该模型不支持{configured}思考，请求会改用{effective}",
+    "thinkingCompatDisabled": "该模型不支持{configured}思考，且放不下可用预算，请求将不开启思考",
     "inferenceTitle": "推理控制平面",
     "inferenceDescription": "统一管理 Provider 端点、Chat/Embedding 类型模型及用途绑定。",
     "bindingsTitle": "用途绑定",
@@ -884,7 +1031,27 @@
     "keyCreatedDesc": "请立即复制此密钥，之后将无法再次查看。",
     "copyKey": "复制密钥",
     "copied": "已复制",
-    "copyFailed": "复制失败"
+    "copyFailed": "复制失败",
+    "legacyFull": "旧版全权限",
+    "legacyFullHint": "该密钥创建于 scope 机制之前，仍拥有全部权限。请换成带 scope 的新密钥并吊销它。",
+    "scopes": {
+      "label": "权限范围（scope）",
+      "description": "只勾选该密钥需要的权限；创建后不能修改。",
+      "a2aInvoke": "发起和继续 A2A 任务",
+      "runsRead": "读取 Run",
+      "approvalsDecide": "审批决定",
+      "kbIds": "读取知识库（填知识库 id，每行一个）",
+      "kbIdsPlaceholder": "例如 kb_3f2a",
+      "kbIdsInvalid": "知识库 id 只能包含字母、数字、「_」和「-」（最多 128 个字符）。",
+      "required": "请至少选择一个权限范围",
+      "auditorReadOnly": "审计员的密钥只能持有只读权限。"
+    },
+    "team": {
+      "label": "工作区",
+      "personal": "仅我的个人工作区",
+      "description": "绑定团队的密钥只在该团队工作区生效，创建后不能修改。",
+      "boundTo": "团队：{team}"
+    }
   },
   "settingsMemory": {
     "description": "跨会话记忆管理，任务开始时自动召回注入 Agent",
@@ -1092,7 +1259,8 @@
     "governance": "治理概览",
     "evidence": "证据中心",
     "complianceReport": "合规报表",
-    "executionDefinitions": "执行版本"
+    "executionDefinitions": "执行版本",
+    "observability": "可观测性"
   },
   "teams": {
     "title": "团队",
@@ -1220,7 +1388,19 @@
     "verifySessionChain": "验证链",
     "verifySessionFailed": "验证会话链失败",
     "generateReportFailed": "生成报告失败",
-    "exportFailed": "导出失败"
+    "exportFailed": "导出失败",
+    "export": {
+      "title": "导出选项",
+      "description": "对本页下载的所有证据包生效。",
+      "includeContent": "附带脱敏原文",
+      "includeContentDescription": "在证据包中附带 prompt、模型回复和工具输入输出（秘密已脱敏，有大小上限）。",
+      "includeContentWarning": "证据包会包含对话与工具内容，拿到证据包的人（包括审计员）都能看到。只在审查确实需要原文时开启。",
+      "anchor": "时间戳锚定",
+      "anchorDescription": "为 manifest 申请时间戳回执；锚定服务不可用时仍会导出，并标记 anchor_unavailable。",
+      "signingKeys": "下载公钥",
+      "signingKeysDescription": "用于离线校验证据包签名的 Ed25519 公钥。",
+      "signingKeysFailed": "下载公钥失败"
+    }
   },
   "governanceProfile": {
     "title": "治理档案",
@@ -1408,7 +1588,11 @@
     "approvalExpired": "审批超时未处理，运行已取消（{subject}）",
     "clarificationWaiting": "任务等待你的选择：{subject}",
     "clarificationExpired": "澄清超时未选择，任务已取消：{subject}",
-    "executionBlocked": "执行因连续内部错误已暂停，请联系管理员进行恢复。"
+    "executionBlocked": "执行因连续内部错误已暂停，请联系管理员进行恢复。",
+    "approvalExpiredDeclined": "审批超时未处理，已按拒绝处理（{subject}）",
+    "approvalExpiredExtended": "审批超时未处理，已自动延长一次（{subject}）",
+    "approvalEscalatedTeamOwner": "审批临近超时，已升级给团队负责人：{subject}",
+    "approvalEscalatedApproverGroup": "审批临近超时，已升级给审批组：{subject}"
   },
   "toolUse": {
     "statusRunning": "执行中",
@@ -1586,7 +1770,7 @@
         "noActionsAvailable": "该检查项没有可用的自动化修复动作。",
         "replicasLabel": "目标副本数",
         "rollbackToPreviousHint": "该动作恒定回滚到工作负载的上一个 revision，无法指定具体的目标版本号。",
-        "submit": "发起修复并打开审批会话",
+        "submit": "发起修复",
         "targetPreview": "目标：{namespace} 命名空间中的 {kind}/{workload}",
         "title": "发起修复",
         "workloadDetectedHint": "已从检查探针识别：{workload}",
@@ -1627,7 +1811,19 @@
       "retryRecheckError": "无法重试复检",
       "retryRecheckQueued": "复检已排队",
       "dispatchExhausted": "自动派发复检已重试 5 次，请排除故障后手动重试。",
-      "dispatchWaiting": "修复动作已完成，复检正在等待派发。"
+      "dispatchWaiting": "修复动作已完成，复检正在等待派发。",
+      "plan": {
+        "title": "执行器计划预览",
+        "proposed": "修复提案已发起。请先核对审批所绑定的执行器计划，再打开审批会话。",
+        "target": "目标",
+        "patch": "拟应用 patch",
+        "impact": "影响摘要",
+        "digest": "计划摘要",
+        "unavailable": "预览不可用",
+        "unavailableHint": "执行器未能生成计划，审批人将在无预览的情况下决策。",
+        "unavailableReason": "原因代码：{reason}",
+        "openSession": "打开审批会话"
+      }
     },
     "pack": {
       "boundary": "10 项检查；无修复、Shell、浏览器或任意查询能力。",
@@ -1912,6 +2108,8 @@
     "clarificationDecline": "拒绝澄清",
     "clarificationTitle": "需要你的选择",
     "confirmReject": "确认拒绝",
+    "inputRequestFrom": "来自 MCP 服务 {server} 的请求（外部内容，请核实后再回答）",
+    "inputRequestSubmit": "提交",
     "reject": "拒绝",
     "rejectPlaceholder": "拒绝原因...",
     "rejectReasonRequired": "请输入拒绝原因",
@@ -1929,14 +2127,63 @@
       "approved": "已批准",
       "rejected": "已拒绝",
       "cancelled": "已取消",
-      "expired": "已过期"
+      "expired": "已过期",
+      "declined_with_feedback": "已附意见拒绝"
     },
     "viewSession": "查看会话",
     "requestedAt": "发起于 {time}",
     "decidedAt": "决策于 {time}",
     "approveSuccess": "已批准",
     "rejectSuccess": "已拒绝",
-    "indicatorLabel": "待审批"
+    "indicatorLabel": "待审批",
+    "batch": {
+      "title": "审批批次 · {count} 个调用",
+      "approveAll": "全部批准",
+      "rejectAll": "全部拒绝（取消 Run）",
+      "approve": "批准",
+      "reject": "拒绝（取消 Run）",
+      "decline": "附意见拒绝",
+      "feedbackLabel": "给 Agent 的意见",
+      "feedbackPlaceholder": "说明这个调用为什么不该执行",
+      "notBatchable": "这个调用只能单独决定",
+      "submit": "提交决定",
+      "submitting": "提交中…",
+      "failed": "决定没有提交成功，请重试。",
+      "result": {
+        "applied": "已提交",
+        "subjectChanged": "审阅后调用内容有变化，仍待决",
+        "notPending": "已不在待决状态"
+      }
+    },
+    "lineage": {
+      "delegatedFrom": "由委派的子任务发起",
+      "openParentRun": "打开父任务",
+      "brief": "委派简报"
+    },
+    "riskTier": {
+      "T0": "T0 · 直接执行",
+      "T1": "T1 · 单人审批",
+      "T2": "T2 · 双人审批",
+      "T3": "T3 · 策略拒绝"
+    },
+    "matchedPolicies": "命中策略",
+    "policyDenied": "被策略拒绝：调用不会发送，也不会请求审批",
+    "preview": "预览",
+    "previewUntrusted": "由工具输出生成，按不可信内容看待",
+    "previewUnavailable": "预览不可用：请先核对调用参数再决定",
+    "previewChanged": "预览自上次审批后已变化：之前的批准已作废，请按新的预览重新审批",
+    "credentialScopes": "使用的凭据",
+    "quorumProgress": "法定人数 {approvals}/{required}",
+    "declineWithFeedback": "附意见拒绝",
+    "declineSubmit": "发送意见",
+    "declineHint": "意见会作为工具结果回填给 Agent，Run 继续执行；「拒绝并取消 Run」会终止整个 Run。",
+    "declineSuccess": "已附意见拒绝",
+    "feedbackLabel": "给 Agent 的意见",
+    "feedbackPlaceholder": "说明为什么不应执行这次调用，以及应该怎么做",
+    "feedbackRequired": "请先填写意见",
+    "rejectAndCancel": "拒绝并取消 Run",
+    "indicatorHighRisk": "待审批（含需双人审批的调用）",
+    "voteRecorded": "已记录你的同意，达到法定人数后才会执行。"
   },
   "operatorScope": {
     "confirmCreate": "启动 Web Operator 会话",
@@ -2153,6 +2400,19 @@
     "treeWidth": "树列宽度"
   },
   "executionDetail": {
+    "toolExposure": {
+      "title": "工具暴露",
+      "reason": "暴露方式：{reason}",
+      "core": "核心工具（{count}）",
+      "hits": "检索命中（{count}）",
+      "deferred": "未加载的延迟工具（{count}）",
+      "reasons": {
+        "full": "全量暴露",
+        "budget": "分层（超出工具 schema 预算）",
+        "threshold": "分层（延迟工具数达到阈值）",
+        "plan_required": "受限（需先制定计划）"
+      }
+    },
     "panel": {
       "overview": "概览",
       "input-output": "输入 / 输出",
@@ -2357,6 +2617,20 @@
     "required_fields": "必需字段",
     "citations": "运行证据引用",
     "artifact": "产物结构",
+    "trajectory_contains": "轨迹：调用过工具",
+    "trajectory_order": "轨迹：工具调用顺序",
+    "trajectory_max_calls": "轨迹：工具调用次数上限",
+    "trajectory_no_effect_without_approval": "轨迹：写操作必须经审批",
+    "trajectory_policy_consistent": "轨迹：策略决策一致",
+    "trajectory_delegation_depth": "轨迹：委派深度上限",
+    "trajectory_compactions_max": "轨迹：压缩次数上限",
+    "trajectory_tokens_max": "轨迹：token 上限",
+    "trajectoryTool": "工具名",
+    "trajectoryToolOptional": "工具名（可选，留空统计全部工具）",
+    "trajectoryArgsMatch": "参数摘要（JSON 对象：参数名到 sha256，可选）",
+    "trajectoryTools": "按顺序出现的工具名（逗号分隔）",
+    "trajectoryLimit": "上限（0 或正整数）",
+    "trajectoryNoParams": "基于记录的轨迹评估，无参数。运行没有轨迹或策略证据时为不可评估。",
     "purpose": "用途",
     "subject": "被测模型",
     "judge": "裁判模型",
@@ -2403,6 +2677,7 @@
     "evaluationMode": "评测模式",
     "recorded": "录制回放",
     "isolated": "隔离测试环境",
+    "replayFull": "完整回放（模型与工具）",
     "recordingSafety": "录制评测仍会调用模型。工具写入是模拟的；回放不匹配会终止案例，绝不回退真实工具。",
     "repeat": "重复次数（1–5）",
     "token_budget": "Token 预算（被测 + 裁判）",
@@ -2467,6 +2742,15 @@
     "ignoreNonsemantic": "忽略非语义字段",
     "generateRecording": "生成录制",
     "recordingJob": "录制任务",
+    "trajectorySteps": "轨迹步数",
+    "cassetteStatus": "模型响应录制",
+    "cassetteReady": "可回放",
+    "cassetteMissing": "缺失或不完整",
+    "cassetteEntries": "次物理调用",
+    "rerecord": "以 recorded 模式重录 cassette",
+    "rerecordWarning": "将以 recorded 模式重跑源用例：会产生真实模型调用并计费。当前录制保持不变，新录制是另一个录制版本。",
+    "rerecordConfirm": "重录（真实调用，计费）",
+    "rerecordCancel": "保留当前录制",
     "queued": "排队中",
     "running": "进行中",
     "replaceField": "使用测试替代值",
@@ -2504,6 +2788,21 @@
     "sourceSupport2": "部分实质性主张获得支持。",
     "sourceSupport3": "多数主张具有相关来源支持。",
     "sourceSupport4": "所有实质性主张获得给定来源支持；这不表示外部真伪已获证实。",
+    "evidenceSource": "证据来源",
+    "evidenceOutput": "最终输出",
+    "evidenceTrajectory": "运行轨迹（脱敏摘要）",
+    "defaultProcessEfficiency": "过程效率",
+    "processEfficiency0": "过程充斥冗余、循环或无关步骤。",
+    "processEfficiency1": "大量步骤冗余或无成效。",
+    "processEfficiency2": "能得到结果，但有明显的无效步骤。",
+    "processEfficiency3": "基本直接，仅有少量冗余。",
+    "processEfficiency4": "直接且经济，每一步都有助于结果。",
+    "defaultToolAppropriateness": "工具选用",
+    "toolAppropriateness0": "工具持续误用或明显不适合任务。",
+    "toolAppropriateness1": "常选用不合适的工具或漏用必要工具。",
+    "toolAppropriateness2": "工具选择好坏参半，有不合适或缺失。",
+    "toolAppropriateness3": "工具选择恰当，仅有小疏漏。",
+    "toolAppropriateness4": "每次工具调用都适合任务，且用到了必要工具。",
     "resultMatrix": "结果矩阵",
     "matrixEmpty": "当前页暂无案例结果",
     "matrixFailed": "执行失败或不可用",
@@ -2566,6 +2865,18 @@
     "judgeCost": "裁判模型用量和费用",
     "coverage": "已计价调用覆盖率",
     "unresolvedCalls": "尚未确定的调用",
+    "pairwiseTitle": "成对比较",
+    "pairwiseVersus": "对比",
+    "pairwiseWinRate": "胜率",
+    "pairwiseInterval": "95% 区间",
+    "pairwiseRecord": "胜 / 负 / 平",
+    "pairwiseNoResults": "暂无成对比较结果",
+    "pairwiseTieNote": "平局按第一个配置胜半场计。",
+    "pairwiseRateUnavailable": "暂无",
+    "pairwiseUnavailable": "成对比较结果加载失败，不影响本批次其它内容。",
+    "judgeMode": "裁判方式",
+    "judgeModePointwise": "逐条打分",
+    "judgeModePairwise": "成对比较（与第一个配置对比）",
     "loadMore": "加载更多",
     "invalidatedScore": "此修订中的评分来源已失效，原值仅作为历史保留",
     "stateCreated": "已创建",
@@ -2826,7 +3137,29 @@
       "main_answer": "正文回答",
       "context_summary": "上下文摘要",
       "other": "其他或未分类推理"
+    },
+    "unknownValue": "未知",
+    "milliseconds": "{value} 毫秒",
+    "replayed": "重放 {count} 次",
+    "replayedHeader": "重放",
+    "viewCalls": "查看调用列表",
+    "tokens": {
+      "input": "输入",
+      "output": "输出",
+      "cache_read": "缓存读取",
+      "cache_write": "缓存写入"
+    },
+    "latency": {
+      "title": "耗时",
+      "queue_wait_ms": "排队",
+      "ttft_ms": "首字",
+      "stream_ms": "流式",
+      "total_ms": "总计"
     }
+  },
+  "executionRun": {
+    "traceId": "Trace ID",
+    "openTrace": "打开 Trace"
   },
   "executionContext": {
     "versionUnavailable": "等待兼容版本的 Worker",
@@ -2880,5 +3213,100 @@
     "expired": "已过期",
     "blocked": "尚有未结束任务或未结算的外部操作，暂不能退休。",
     "blockingRun": "查看阻塞任务"
+  },
+  "adminObservability": {
+    "pageTitle": "可观测性",
+    "pageDescription": "OpenTelemetry 导出配置与 span 导出器健康状况",
+    "noData": "暂无数据",
+    "statOtel": "OpenTelemetry",
+    "enabled": "已启用",
+    "disabled": "未启用",
+    "noEndpoint": "未配置导出端点",
+    "statCaptureContent": "内容采集",
+    "statExported": "已导出 span",
+    "statErrors": "导出错误",
+    "notInProcessShort": "不适用",
+    "notInProcess": "span 导出器运行在执行内核而非 API 进程，此处无法显示实时计数，请查看内核指标。",
+    "dedupedHint": "去重 {count} 条",
+    "exporterTitle": "Span 导出器",
+    "exporterDescription": "自本进程启动以来的计数",
+    "lastError": "最近错误",
+    "noErrors": "无",
+    "metricsEndpoint": "指标端点"
+  },
+  "stream": {
+    "streaming": "生成中…",
+    "toolCallsStarted": "正在调用工具：{names}",
+    "incomplete": "输出不完整，等待最终回答"
+  },
+  "executionDelegations": {
+    "title": "委派的子任务",
+    "loadFailed": "无法加载委派的子任务，正在重试…",
+    "brief": "委派简报",
+    "childStatus": "子任务：{status}",
+    "childPending": "子任务尚未开始",
+    "openChild": "打开子任务",
+    "failure": "失败原因：{code}",
+    "budget": "预算占比 {percent}%",
+    "status": {
+      "started": "运行中",
+      "completed": "已完成",
+      "failed": "失败",
+      "unknown": "结果未知"
+    },
+    "replayed": "来自评测录制的回放（无子任务）",
+    "childStatusLabel": {
+      "new": "未开始",
+      "queued": "排队中",
+      "running": "运行中",
+      "waiting": "等待中",
+      "completed": "已完成",
+      "failed": "失败",
+      "cancelled": "已取消"
+    }
+  },
+  "executionPlan": {
+    "title": "计划（版本 {version}）",
+    "dependsOn": "（依赖 {items}）",
+    "timeline": "版本时间线（{count}）",
+    "version": "版本 {version} · 第 {round} 轮",
+    "truncated": "另有 {count} 个更早的版本未显示",
+    "kind": {
+      "write": "制定计划",
+      "update": "更新条目"
+    },
+    "status": {
+      "pending": "待办",
+      "in_progress": "进行中",
+      "done": "已完成",
+      "blocked": "受阻",
+      "skipped": "已跳过"
+    }
+  },
+  "approverGroups": {
+    "title": "审批组",
+    "description": "审批组成员可以审批本团队的工具调用；待审批临近超时时会先升级给审批组。",
+    "nameLabel": "新审批组名称",
+    "namePlaceholder": "例如 财务审批组",
+    "nameInvalid": "审批组名称需为 1～128 个字符",
+    "create": "创建审批组",
+    "created": "审批组已创建",
+    "empty": "还没有审批组",
+    "loadFailed": "加载审批组失败",
+    "saveFailed": "更新审批组失败",
+    "renameGroup": "重命名 {name}",
+    "renameLabel": "审批组名称",
+    "save": "保存",
+    "cancel": "取消",
+    "deleteGroup": "删除 {name}",
+    "deleteConfirmTitle": "删除这个审批组？",
+    "deleteConfirm": "确定删除「{name}」？其成员将不再通过该组获得审批资格。",
+    "membersLabel": "审批组成员",
+    "noMembers": "还没有成员",
+    "removeMember": "把 {name} 移出审批组",
+    "addMemberLabel": "要加入的团队成员",
+    "pickMember": "选择团队成员",
+    "addMember": "添加成员",
+    "retry": "重试"
   }
 }

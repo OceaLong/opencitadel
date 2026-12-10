@@ -9,6 +9,12 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as SchemaValidationError
 
 from app.application.ports.execution_effect import EffectInvocationResult
+from app.application.ports.mcp_ports import (
+    MCP_TASK_RECEIPT,
+    McpTaskRef,
+    current_mcp_invocation,
+    mcp_task_journal,
+)
 from app.domain.errors import BadRequestError, ConflictError, NotFoundError, ValidationError
 from app.domain.execution.commands import ActivityLeaseProof, CommandEnvelope
 from app.domain.execution.effect import (
@@ -17,8 +23,11 @@ from app.domain.execution.effect import (
     EffectOperationSpec,
     EffectState,
 )
+from app.domain.external.sandbox_fault import SandboxFault
 
 MAX_EVIDENCE_BYTES = 1024 * 1024
+# Only an MCP pack's send may journal a started Task (P3-10).
+MCP_PROVIDER = "mcp"
 
 
 def result_object(spec, result):
@@ -256,7 +265,16 @@ class EffectService:
         return packages, result
 
     async def persist_observation(
-        self, spec, *, state, source, evidence, result=None, reason="", receipt_id=None
+        self,
+        spec,
+        *,
+        state,
+        source,
+        evidence,
+        result=None,
+        reason="",
+        receipt_id=None,
+        decision_data=None,
     ):
         evidence_ref = await self.objects.put_result(spec.activity_id, evidence, run_id=spec.run_id)
         result_ref = (
@@ -276,6 +294,7 @@ class EffectService:
             observed_at=datetime.now(UTC),
             result_ref=result_ref,
             result_digest=result_ref.rsplit("/", 1)[-1][:-5] if result_ref else None,
+            decision_data=decision_data or {},
             reason=reason[:2000],
         )
 
@@ -295,6 +314,12 @@ class EffectService:
             return EffectInvocationResult("unknown", spec.operation_id)
         if effect.state == "prepared":
             return None
+        if effect.state == "pending":
+            receipt = effect.latest_receipt.decision_data if effect.latest_receipt else None
+            task = McpTaskRef.from_receipt(dict(receipt) if receipt else None)
+            return EffectInvocationResult(
+                "pending", spec.operation_id, pending_task=task.receipt() if task else None
+            )
         result = None
         if effect.state == "applied" and effect.result_ref:
             try:
@@ -320,7 +345,14 @@ class EffectService:
                 raise ValidationError(
                     "Persisted effect result does not match its invocation"
                 ) from exc
-        return EffectInvocationResult(effect.state, spec.operation_id, result, effect.result_ref)
+        sandbox_fault = None
+        if effect.state == "not_applied" and effect.latest_receipt is not None:
+            recorded = effect.latest_receipt.decision_data.get("sandbox_fault")
+            if recorded is not None:
+                sandbox_fault = {"code": recorded["code"], "diagnostic": recorded["diagnostic"]}
+        return EffectInvocationResult(
+            effect.state, spec.operation_id, result, effect.result_ref, sandbox_fault=sandbox_fault
+        )
 
     async def recover(self, spec, context):
         """Read an exact invocation's journal without rediscovery or external IO."""
@@ -380,9 +412,100 @@ class EffectService:
         )
         if context.require_active_lease:
             context.require_active_lease()
+        return await self._send_and_observe(
+            spec, context, send_callable, interpret=interpret, expected_revision=effect.revision + 1
+        )
+
+    async def resume(self, spec, context, send_callable, *, task, interpret=None):
+        """Continue a dispatched operation whose receipt names still-running work.
+
+        Only a ``pending`` journal naming exactly ``task`` is resumed (no new
+        dispatch, no preflight: the operation was already sent). The send
+        follows that work (e.g. polls an MCP Task) and never repeats the
+        original request; a still-pending answer records nothing new.
+        """
+        spec = EffectOperationSpec.model_validate(spec)
+        self._require_context_binding(spec, context)
+        if context.require_active_lease:
+            context.require_active_lease()
+        row = await self.store.get(
+            operation_id=spec.operation_id, run_id=spec.run_id, scope=context.run.owner_scope
+        )
+        effect = EffectState.model_validate(row["body"])
+        recovered = await self._journal_result(spec, effect)
+        if (
+            recovered is None
+            or recovered.state != "pending"
+            or recovered.pending_task != dict(task)
+        ):
+            return recovered
+        return await self._send_and_observe(
+            spec, context, send_callable, interpret=interpret, expected_revision=effect.revision
+        )
+
+    @staticmethod
+    def _pending_receipt(result):
+        """The receipt of still-running work a trusted send declared (else None)."""
+        if not isinstance(result, dict) or MCP_TASK_RECEIPT not in result:
+            return None
+        task = McpTaskRef.from_receipt(result.get(MCP_TASK_RECEIPT))
+        if task is None:
+            raise ValueError("malformed pending receipt")
+        return task.receipt()
+
+    async def _send_and_observe(
+        self, spec, context, send_callable, *, interpret, expected_revision
+    ):
+        pending = None
+        sandbox_fault: dict | None = None
+        revision = {"expected": expected_revision}
+
+        async def journal_task(task):
+            """Make a started Task durable before any polling (one pending receipt).
+
+            Only for the invocation this operation journals: a Task started by
+            any other bound call is refused (never written to this journal).
+            """
+            bound = current_mcp_invocation()
+            if (
+                bound is None
+                or bound.invocation_id != spec.invocation_id
+                or bound.activity_id != spec.activity_id
+                or bound.run_id != spec.run_id
+            ):
+                raise ValueError("task does not belong to this operation")
+            observation = await self.persist_observation(
+                spec,
+                state="pending",
+                source="provider_receipt",
+                evidence={"operation_id": str(spec.operation_id), "task": task.receipt()},
+                decision_data=task.receipt(),
+            )
+            await self.store.worker_command(
+                command_envelope(
+                    spec=spec,
+                    name="RecordEffectObservation",
+                    payload={
+                        "operation_id": str(spec.operation_id),
+                        "expected_revision": revision["expected"],
+                        "observation": observation.model_dump(mode="json"),
+                    },
+                    context=context,
+                )
+            )
+            revision["expected"] += 1
+
         try:
-            result = await send_callable()
-            if interpret:
+            with mcp_task_journal(journal_task if spec.provider_identity == MCP_PROVIDER else None):
+                result = await send_callable()
+            pending = self._pending_receipt(result)
+            if pending is not None:
+                if await self._still_pending(spec, context, pending):
+                    return EffectInvocationResult(
+                        "pending", spec.operation_id, pending_task=pending
+                    )
+                state, complete = "pending", None
+            elif interpret:
                 state, complete = interpret(result)
             else:
                 Draft202012Validator(spec.output_schema).validate(result)
@@ -397,10 +520,34 @@ class EffectService:
                 source="provider_receipt",
                 evidence={"operation_id": str(spec.operation_id), "response": result},
                 result=complete,
+                decision_data=pending,
             )
         except asyncio.CancelledError:
             # Sending intent is durable; a new worker may only query/verify it.
             raise
+        except SandboxFault as fault:
+            # Raised only while provisioning the sandbox the send targets (e.g.
+            # its RuntimeClass is missing): the provider was never reached, so
+            # the outcome is proven not_applied. The typed fault is journaled
+            # with it so every claim (first or recovered) settles the same
+            # typed terminal failure: no retry, no unknown-outcome verification.
+            sandbox_fault = {"code": fault.code, "diagnostic": fault.diagnostic}
+            # source="provider_receipt", not "kernel_not_sent": the operation is
+            # already ``sending`` (dispatch authorized), and kernel_not_sent is
+            # reserved for trusted recovery of a still-``prepared`` operation.
+            # The receipt here is the trusted sandbox driver's own refusal --
+            # the same way code_execute's adapter proves a never-started script
+            # not_applied -- not a claim from the external provider.
+            observation = await self.persist_observation(
+                spec,
+                state="not_applied",
+                source="provider_receipt",
+                evidence={"operation_id": str(spec.operation_id), "sandbox_fault": fault.code},
+                reason=fault.diagnostic,
+                decision_data={"sandbox_fault": sandbox_fault},
+            )
+            complete = None
+            pending = None
         except Exception as exc:  # noqa: BLE001 - a sent write must retain unknown on any transport/decoder failure.
             observation = await self.persist_observation(
                 spec,
@@ -410,6 +557,7 @@ class EffectService:
                 reason="External outcome requires verification",
             )
             complete = None
+            pending = None
         try:
             await self.store.worker_command(
                 command_envelope(
@@ -417,7 +565,7 @@ class EffectService:
                     name="RecordEffectObservation",
                     payload={
                         "operation_id": str(spec.operation_id),
-                        "expected_revision": effect.revision + 1,
+                        "expected_revision": revision["expected"],
                         "observation": observation.model_dump(mode="json"),
                     },
                     context=context,
@@ -429,5 +577,19 @@ class EffectService:
             await self.store.defer_observation(spec, context, observation)
             return EffectInvocationResult("unknown", spec.operation_id)
         return EffectInvocationResult(
-            observation.state, spec.operation_id, complete, observation.result_ref
+            observation.state,
+            spec.operation_id,
+            complete,
+            observation.result_ref,
+            pending_task=pending,
+            sandbox_fault=sandbox_fault,
+        )
+
+    async def _still_pending(self, spec, context, pending):
+        """The journal already records exactly this pending work (nothing new to add)."""
+        recovered = await self.recover(spec, context)
+        return (
+            recovered is not None
+            and recovered.state == "pending"
+            and recovered.pending_task == pending
         )

@@ -372,10 +372,17 @@ class KnowledgeBaseRepository(Protocol):
         entity_ids: list[str],
     ) -> list[KnowledgeRelation]: ...
 
-    async def get_related_chunk_ids_for_version(
+    async def get_related_chunk_seeds_for_version(
         self,
         kb_id: str,
         version_id: str,
-        chunk_ids: list[str],
+        seed_chunk_ids: list[str],
         limit: int = 20,
-    ) -> list[str]: ...
+    ) -> list[tuple[str, str]]:
+        """Return ``(related_chunk_id, seed_chunk_id)`` pairs reachable via shared entities.
+
+        Relations are keyed by the PARENT chunk id that GraphBuilder extracted
+        from, so ``seed_chunk_ids`` must be parent-level ids. Seed ids are never
+        returned as related ids. Ordering is stable by related id, then seed id.
+        """
+        ...

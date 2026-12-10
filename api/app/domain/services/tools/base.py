@@ -2,8 +2,10 @@ import inspect
 from collections.abc import Callable
 from typing import Any
 
+from app.domain.execution.preview import PreviewBody, PreviewUnavailable
 from app.domain.models.tool_policy import (
     CONSERVATIVE_TOOL_POLICY,
+    ExposureTier,
     ToolDescriptor,
     ToolExecutionPolicy,
 )
@@ -29,8 +31,27 @@ def tool(
     parameters: dict[str, dict[str, Any]],
     required: list[str],
     policy: ToolExecutionPolicy = CONSERVATIVE_TOOL_POLICY,
+    *,
+    exposure_tier: ExposureTier | None = None,
+    activity_type: str | None = None,
+    preview_capability: str | None = None,
 ) -> Callable:
-    """定义OpenAI工具装饰器，用于将一个函数/方法添加上对应的工具声明"""
+    """定义OpenAI工具装饰器，用于将一个函数/方法添加上对应的工具声明
+
+    ``exposure_tier``/``activity_type`` 为逐工具覆盖：同一策略预设（如
+    READ_SAFE）下的工具可分属不同暴露层级；覆盖只作用于该工具的策略副本，
+    不修改共享预设。
+    """
+    overrides: dict[str, Any] = {}
+    if exposure_tier is not None:
+        overrides["exposure_tier"] = exposure_tier
+    if activity_type is not None:
+        overrides["activity_type"] = activity_type
+    if preview_capability is not None:
+        # The pack implements ``preview_<name>`` (phase-4 dry run).
+        overrides["preview_capability"] = preview_capability
+    if overrides:
+        policy = policy.model_copy(update=overrides)
 
     def decorator(func):
         """装饰器函数，用于将name/description/parameters/required转换成对应的属性"""
@@ -202,6 +223,42 @@ class BaseTool:
         # 3.如果没有找到工具则抛出错误
         raise ToolInvocationError(f"工具[{tool_name}]未找到", kind="not_found")
 
+    async def preview(self, tool_name: str, **kwargs) -> PreviewBody:
+        """Dry-run one tool (``preview_<tool_name>``) without performing its effect.
+
+        Only a tool whose policy declares a ``preview_capability`` previews; the
+        arguments pass the same schema filter as ``invoke``. The body's kind
+        must be the declared capability.
+        """
+        descriptor = self.get_tool_descriptor(tool_name)
+        if self._capability_policy is not None and not self._capability_policy.allows(
+            descriptor.policy,
+            tool_name=descriptor.name,
+        ):
+            raise CapabilityDeniedError(
+                f"当前会话策略禁止工具[{tool_name}]",
+                layer="execution",
+                tool_name=tool_name,
+            )
+        declared = descriptor.policy.preview_capability
+        method = getattr(self, f"preview_{tool_name}", None)
+        if declared == "none" or method is None:
+            raise PreviewUnavailable("not_previewable")
+        filtered = self._filter_parameters(self._get_tool_methods()[tool_name], kwargs)
+        body = await method(**filtered)
+        if not isinstance(body, PreviewBody) or body.kind != declared:
+            raise PreviewUnavailable("preview_kind_mismatch")
+        return body
+
+    def preview_reads(self, tool_name: str, arguments: dict[str, Any]) -> tuple[str, dict] | None:
+        """The read request a ``preview_<tool>`` performs, as ``(tool, arguments)``.
+
+        The catalog evaluates it through the read policy before the preview
+        runs, so a preview never reveals content a direct read would not.
+        ``None``: the preview reads nothing.
+        """
+        return None
+
     async def on_cancel(self) -> None:
         """协作式取消钩子：活动被取消时给工具一次释放外部资源的机会。
 
@@ -256,6 +313,19 @@ class PolicyBoundTool(BaseTool):
                 tool_name=tool_name,
             )
         return await self._wrapped.invoke(tool_name, **kwargs)
+
+    async def preview(self, tool_name: str, **kwargs) -> PreviewBody:
+        descriptor = self._wrapped.get_tool_descriptor(tool_name)
+        if not self._allows(descriptor):
+            raise CapabilityDeniedError(
+                f"当前会话策略禁止工具[{tool_name}]",
+                layer="execution",
+                tool_name=tool_name,
+            )
+        return await self._wrapped.preview(tool_name, **kwargs)
+
+    def preview_reads(self, tool_name: str, arguments: dict[str, Any]) -> tuple[str, dict] | None:
+        return self._wrapped.preview_reads(tool_name, arguments)
 
     async def on_cancel(self) -> None:
         # BaseTool 定义了默认 no-op，__getattr__ 不会触发，必须显式转发。

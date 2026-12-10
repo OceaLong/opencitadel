@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.application.execution.policy_evaluation import BUILTIN_ONLY_POLICY_EVALUATION
 from app.application.patrol_templates import load_patrol_template
 from app.application.services.patrol_remediation_service import PatrolRemediationService
 from app.domain.errors import ForbiddenError, NotFoundError
@@ -150,6 +151,7 @@ async def test_attacker_scope_get_remediation_is_indistinguishable_from_missing(
         run_admission_service=SimpleNamespace(admit=AsyncMock(return_value=uuid4())),
         policy_reader=POLICY_READER,
         governance_metrics=NoopGovernanceMetrics(),
+        policy_evaluation=BUILTIN_ONLY_POLICY_EVALUATION,
     )
     owner_scope = OwnerScope.personal("owner-a")
 

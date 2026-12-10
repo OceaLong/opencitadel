@@ -26,6 +26,9 @@ export type Skill = {
   visibility?: "global" | "private";
   owner_user_id?: string | null;
   team_id?: string | null;
+  /** agentskills.io SKILL.md metadata (round-tripped on import/export). */
+  metadata?: Record<string, unknown>;
+  license?: string | null;
   created_at?: string;
   updated_at?: string;
 };

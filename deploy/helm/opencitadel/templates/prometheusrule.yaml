@@ -43,6 +43,54 @@ spec:
             summary: "审计链验证失败（检测到 broken）"
             description: "过去 15m 出现 {{`{{ $value }}`}} 次审计 hash-chain broken 结果，需立即排查证据链完整性。"
 
+    # 第四阶段治理平面（P4-10）。计数器标签只有 tier/outcome/surface/kind 等有界取值，
+    # 不含 Run、会话、工具参数或任何凭据内容。
+    - name: opencitadel.governance-plane
+      rules:
+        # 已冻结/已批准的调用在发送时二次评估与冻结结论不符（POLICY_DRIFT），未发送。
+        # 指标由 policy_drift_total（execution-kernel projector）落地。
+        - alert: OpencitadelPolicyDrift
+          expr: sum(increase(policy_drift_total[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "策略漂移导致调用未发送"
+            description: "过去 5m 有 {{`{{ $value }}`}} 次调用因发送时策略与冻结结论不符而停靠（POLICY_DRIFT）。通常由 Run 中途发布策略或工具暴露层级变化引起；调用需重新发起审批。"
+
+        # 工具参数、模型工具调用、修复参数或 MCP 发送命中凭据模式而被拦截（CREDENTIAL_LEAK_BLOCKED）。
+        # 指标由 credential_leak_blocked_total{surface,kind}（api / execution-kernel）落地。
+        - alert: OpencitadelCredentialLeakBlocked
+          expr: sum by (surface, kind) (increase(credential_leak_blocked_total[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "发送前拦截到凭据外泄"
+            description: "过去 5m 在 {{`{{ $labels.surface }}`}} 拦截 {{`{{ $value }}`}} 次 {{`{{ $labels.kind }}`}} 模式的凭据。请检查对应会话是否存在提示注入或误把密钥写进参数；拦截时未发送。"
+
+        # 证据包请求锚定但拿不到回执（rfc3161 / transparency_log 不可用），包被标记 anchor_unavailable。
+        # 导出是稀疏事件，用 1h 窗口且不设 for（for 要求每次评估都 >0，稀疏事件下永不触发）。
+        # 指标由 evidence_anchor_unavailable_total{kind}（api）落地。
+        - alert: OpencitadelEvidenceAnchorUnavailable
+          expr: sum by (kind) (increase(evidence_anchor_unavailable_total[1h])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "证据锚定失败"
+            description: "过去 1h 有 {{`{{ $value }}`}} 次 {{`{{ $labels.kind }}`}} 锚定失败，导出的证据包标记为 anchor_unavailable（仍可导出、签名有效）。检查 EVIDENCE_ANCHOR_URL 连通性与 TSA/日志服务状态。"
+
+        # 审批审计 outbox 中被搁置（多次重试仍失败）的行，审计记录未投递。
+        # 指标由 execution_approval_audit_parked_rows（execution-kernel）落地。
+        - alert: OpencitadelApprovalAuditParked
+          expr: max(execution_approval_audit_parked_rows) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "审批审计记录投递被搁置"
+            description: "有 {{`{{ $value }}`}} 条审批审计记录重试耗尽后被搁置，审计链缺口需人工处理（决定本身已与审计行同事务提交）。"
+
     - name: opencitadel.execution
       rules:
         - alert: OpencitadelExternalWriteUnknown

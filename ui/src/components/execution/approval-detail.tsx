@@ -2,10 +2,12 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 
+import { ApprovalBatchCard } from "@/components/execution/approval-batch-card";
+import { ApprovalGovernance, RiskTierBadge } from "@/components/execution/approval-governance";
 import { ApprovalActionsBar } from "@/components/session/approval-actions-bar";
 import { ClarificationCard } from "@/components/session/clarification-card";
 
-import type { ApprovalInboxItem } from "@/lib/api/approvals";
+import { type ApprovalBatch, type ApprovalInboxItem, approvalsApi } from "@/lib/api/approvals";
 import { ApiError } from "@/lib/api/fetch";
 import type { PendingAskEventData } from "@/lib/api/types";
 import type { ViewPage } from "@/lib/api/types/execution-view";
@@ -19,7 +21,7 @@ export type ApprovalActionContext = {
   allowed: boolean;
   decide: (
     id: string,
-    decision: "approved" | "rejected",
+    decision: "approved" | "rejected" | "declined_with_feedback",
     feedback?: string,
     expectedSubjectActivityId?: string | null,
   ) => Promise<void>;
@@ -54,6 +56,7 @@ function ApprovalEvidence({
   const t = useTranslations("executionDetail");
   const [item, setItem] = useState<ApprovalInboxItem | null>(null);
   const [unavailable, setUnavailable] = useState(false);
+  const [batch, setBatch] = useState<ApprovalBatch | null>(null);
   const revoked = useRef(onRevoked);
   useLayoutEffect(() => {
     revoked.current = onRevoked;
@@ -88,6 +91,25 @@ function ApprovalEvidence({
       });
     return () => controller.abort();
   }, [allowed, sessionId, approval.approval_id, approval.subject_activity_id, runId, workspaceId]);
+  // 批次审批：同一 batch_id 的待决项在一张卡片里逐项决定、一次提交。
+  const batchId = item?.status === "pending" ? item.batch_id : null;
+  useLayoutEffect(() => {
+    if (!batchId) return;
+    const controller = new AbortController();
+    void approvalsApi
+      .pendingBatch(batchId, runId, {
+        workspaceId,
+        signal: controller.signal,
+        skipErrorHandler: true,
+      })
+      .then((items) => {
+        if (!controller.signal.aborted && items.length > 0) setBatch({ batchId, runId, items });
+      })
+      .catch(() => {
+        /* 读取批次失败时保留单项操作，不猜测其它项的状态。 */
+      });
+    return () => controller.abort();
+  }, [batchId, runId, workspaceId]);
   const result = context?.results[approval.approval_id];
   const status =
     result?.state === "settled"
@@ -103,7 +125,10 @@ function ApprovalEvidence({
     currentAsk?.ask_id === approval.approval_id && currentAsk?.run_id === runId ? currentAsk : null;
   return (
     <section className="space-y-2 border-b pb-3">
-      <h3 className="font-mono text-xs break-all">{approval.approval_id}</h3>
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="font-mono text-xs break-all">{approval.approval_id}</h3>
+        <RiskTierBadge tier={item?.tier ?? approval.tier} />
+      </div>
       <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
         <dt>{t("operation")}</dt>
         <dd>{approval.approval_kind}</dd>
@@ -131,6 +156,9 @@ function ApprovalEvidence({
           <p className="text-muted-foreground">{item.risk_summary}</p>
         </>
       )}
+      <ApprovalGovernance
+        item={item ?? { tier: approval.tier, quorum_progress: approval.quorum_progress }}
+      />
       {unavailable && <p role="status">{t("unavailable")}</p>}
       {result && <DecisionNotice result={result} />}
       {context &&
@@ -154,6 +182,8 @@ function ApprovalEvidence({
               }
             />
           )
+        ) : batch ? (
+          <ApprovalBatchCard batch={batch} disabled={!enabled} />
         ) : (
           <ApprovalActionsBar
             approval={{
@@ -161,6 +191,14 @@ function ApprovalEvidence({
               payload: { tool_name: item.subject_label, note: item.risk_summary },
             }}
             disabled={!enabled}
+            onDecline={(feedback) =>
+              context.decide(
+                approval.approval_id,
+                "declined_with_feedback",
+                feedback,
+                approval.subject_activity_id,
+              )
+            }
             onSend={(message, feedback) => {
               const reject = message.startsWith("reject");
               return context.decide(

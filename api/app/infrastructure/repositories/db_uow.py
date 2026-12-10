@@ -20,9 +20,11 @@ from app.domain.repositories.uow import (
     UnitOfWorkState,
     UnitOfWorkStateError,
 )
+from app.infrastructure.execution.postgres_approval_audit import PostgresApprovalAuditOutbox
 from app.infrastructure.execution.postgres_inbox import PostgresInbox
 from app.infrastructure.security.db_authorization import configure_session_authorization
 
+from .db_approver_group_repository import DBApproverGroupRepository
 from .db_artifact_provenance_repository import DBArtifactProvenanceRepository
 from .db_artifact_repository import DBArtifactRepository
 from .db_audit_repository import DBAuditRepository
@@ -51,6 +53,7 @@ from .db_file_repository import DBFileRepository
 from .db_inference_binding_repository import DBInferenceBindingRepository
 from .db_inference_endpoint_repository import DBInferenceEndpointRepository
 from .db_inference_model_repository import DBInferenceModelRepository
+from .db_integration_secret_repository import DBIntegrationSecretRepository
 from .db_integration_server_repository import (
     DBA2AServerRepository,
     DBMCPServerRepository,
@@ -193,6 +196,7 @@ class DBUnitOfWork(IUnitOfWork):
         self.refresh_token = DBRefreshTokenRepository(db_session=self.db_session)
         self.service_api_key = DBServiceApiKeyRepository(db_session=self.db_session)
         self.team = DBTeamRepository(db_session=self.db_session)
+        self.approver_groups = DBApproverGroupRepository(self.db_session)
         self.llm_token_usage = DBLLMTokenUsageRepository(db_session=self.db_session)
         self.user = DBUserRepository(db_session=self.db_session)
         self.execution_content = DBExecutionContentRepository(self.db_session)
@@ -250,6 +254,8 @@ class DBUnitOfWork(IUnitOfWork):
             cipher=self._secret_cipher,
         )
         self.a2a_server = DBA2AServerRepository(db_session=self.db_session)
+        # Integration credentials share the record's transaction (IntegrationSecretService.store(within=...)).
+        self.integration_secret = DBIntegrationSecretRepository(self.db_session, commit=self.commit)
         self.scheduled_job = DBScheduledJobRepository(db_session=self.db_session)
         self.notification = DBNotificationRepository(db_session=self.db_session)
         self.resource_bindings = DBSessionResourceBindingRepository(
@@ -257,6 +263,7 @@ class DBUnitOfWork(IUnitOfWork):
         )
         self.patrol = DBPatrolRepository(db_session=self.db_session)
         self.execution_commands = PostgresInbox(self.db_session)
+        self.approval_audit = PostgresApprovalAuditOutbox(self.db_session)
 
         return self
 

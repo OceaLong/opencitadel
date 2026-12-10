@@ -34,6 +34,52 @@ class Sandbox(Protocol):
         """根据传递的会话id杀死对应的进程"""
         ...
 
+    # --- code_execute callback queue (P3-09) -------------------------------
+    # The sandbox never connects to the kernel: a script's tool callbacks wait
+    # in a per-execution spool that the kernel drains over the data plane.
+    # Every call after the session opens carries the execution id and the
+    # kernel-only callback token. A refused call returns a failed ToolResult
+    # whose ``data["error_code"]`` is the sandbox's stable error code.
+
+    async def open_callbacks(
+        self,
+        *,
+        execution_id: str,
+        callback_token: str,
+        allowed_callbacks: list[str],
+        max_calls: int,
+        max_in_flight: int,
+        ttl_s: int,
+    ) -> ToolResult:
+        """Open the callback session of one code_execute script."""
+        ...
+
+    async def poll_callbacks(
+        self,
+        wait_s: int,
+        *,
+        execution_id: str,
+        callback_token: str,
+        redeliver: bool = False,
+    ) -> ToolResult:
+        """Long-poll (≤ 25 s) for new callback requests; ``data`` is the request list."""
+        ...
+
+    async def put_callback_result(
+        self,
+        callback_id: str,
+        result: dict,
+        *,
+        execution_id: str,
+        callback_token: str,
+    ) -> ToolResult:
+        """Return one callback's result to the waiting script."""
+        ...
+
+    async def clear_callbacks(self, *, execution_id: str, callback_token: str) -> ToolResult:
+        """Close the callback session and remove its spool."""
+        ...
+
     async def write_file(
         self,
         filepath: str,
@@ -151,7 +197,7 @@ class Sandbox(Protocol):
 
     @property
     def vnc_headers(self) -> dict[str, str]:
-        """VNC 反向代理需向沙箱数据面(:8080)携带的鉴权头（无 token 时为空）"""
+        """VNC(/vnc) 与 CDP(/cdp) 连接沙箱数据面(:8080)反代时须携带的鉴权头（无 token 时为空）"""
         return {}
 
     async def create_browser_profile_snapshot(self, snapshot_id: str) -> bytes:

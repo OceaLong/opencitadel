@@ -3,7 +3,7 @@
 from uuid import uuid5
 
 from app.application.execution.activity_types import MODEL_CALL
-from app.application.execution.decisions.base import activity_identity
+from app.application.execution.decisions.base import activity_identity, current_attempt
 from app.application.execution.decisions.context import context_enabled
 from app.domain.execution.run import RunFamily, RunStatus
 
@@ -34,6 +34,9 @@ def logical_model_invocation(
         raise ValueError("budget_logical_lineage_unavailable")
     for index in range(rounds):
         key = f"model:{index}"
-        if activity_identity(state, key) == activity_id:
-            return uuid5(root_run_id or state.run_id, key)
+        # Every attempt of one model round (activity-level retry) is the same
+        # logical invocation.
+        for attempt in range(current_attempt(state, key) + 1):
+            if activity_identity(state, key, attempt=attempt) == activity_id:
+                return uuid5(root_run_id or state.run_id, key)
     raise ValueError("budget_logical_lineage_unavailable")

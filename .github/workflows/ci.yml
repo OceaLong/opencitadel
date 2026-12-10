@@ -13,10 +13,10 @@ permissions:
   contents: read
 
 # Single source of truth for the uv pin in CI. Keep aligned with the
-# UV_VERSION ARG defaults in api/, sandbox/, ops-*/ Dockerfiles and
+# UV_VERSION ARG defaults in api/, sandbox/, mcp-runner/, ops-*/ Dockerfiles and
 # docker-compose.yml.
 env:
-  UV_VERSION: "0.11.33"
+  UV_VERSION: "0.13.6"
 
 jobs:
   patrol-collector-test:
@@ -106,6 +106,9 @@ jobs:
       API_KEY_SECRET: b153c2ae8da399ae6a90a2c20bb61f0eee23530a960c2c3630c66354afced9df # gitleaks:allow
       JWT_SECRET: ci-jwt-secret-with-at-least-32-chars!!
       SESSION_SECRET: ci-session-secret-32-chars-min!!
+      # The 100k-run export capture needs ~13s on a 16-core host and exceeds the
+      # 30s production default on 4-vCPU runners; production keeps 30s.
+      EXECUTION_EXPORT_ACCEPT_TIMEOUT_SECONDS: "120"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -114,7 +117,7 @@ jobs:
       - name: Install uv
         run: pip install "uv==${UV_VERSION}"
       - name: Install dependencies
-        run: uv sync --frozen --all-groups
+        run: uv sync --frozen --all-groups --extra anchor
       - name: Ruff lint and format (all first-party Python)
         working-directory: ${{ github.workspace }}
         run: make lint
@@ -153,6 +156,120 @@ jobs:
       - name: Backup and restore tooling tests
         run: uv run python -m unittest discover -s ../scripts/tests -v
 
+  eval-gate:
+    name: Evaluation gate (replay_full, zero provider)
+    runs-on: ubuntu-latest
+    needs: [api-test]
+    defaults:
+      run:
+        working-directory: api
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: opencitadel
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d opencitadel"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      ENV: test
+      # The gate refuses to run without the deployment physical caps.
+      PHYSICAL_GLOBAL_CONCURRENCY: "4"
+      PHYSICAL_USER_CONCURRENCY: "4"
+      PHYSICAL_PROVIDER_CONCURRENCY: "4"
+      POSTGRES_HOST: localhost
+      POSTGRES_USER: opencitadel_app
+      POSTGRES_PASSWORD: ci-postgres-app-password
+      POSTGRES_ADMIN_USER: postgres
+      POSTGRES_ADMIN_PASSWORD: postgres
+      POSTGRES_KERNEL_USER: opencitadel_execution_kernel_runtime
+      POSTGRES_KERNEL_PASSWORD: ci-kernel-postgres-password
+      POSTGRES_MIGRATION_USER: opencitadel_migration_runtime
+      POSTGRES_MIGRATION_PASSWORD: ci-migration-postgres-password
+      POSTGRES_DB: opencitadel
+      REDIS_HOST: localhost
+      REDIS_PORT: 6379
+      REDIS_DB: 0
+      API_KEY_SECRET: b153c2ae8da399ae6a90a2c20bb61f0eee23530a960c2c3630c66354afced9df # gitleaks:allow
+      JWT_SECRET: ci-jwt-secret-with-at-least-32-chars!!
+      SESSION_SECRET: ci-session-secret-32-chars-min!!
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        run: pip install "uv==${UV_VERSION}"
+      - name: Install dependencies
+        run: uv sync --frozen --all-groups
+      - name: Prepare non-superuser application database role
+        env:
+          POSTGRES_APP_USER: opencitadel_app
+          POSTGRES_APP_PASSWORD: ci-postgres-app-password
+        run: uv run python scripts/prepare_ci_database.py
+      - name: Run database migrations
+        env:
+          POSTGRES_ADMIN_USER: opencitadel_migration_runtime
+          POSTGRES_ADMIN_PASSWORD: ci-migration-postgres-password
+        run: uv run python -m app.migrate
+      # Called directly, not through `make eval-gate`: make folds every failure
+      # into exit 2, while the CLI distinguishes 1 (threshold) from 2 (replay
+      # mismatch / infrastructure). Any non-zero exit fails the job.
+      - name: Evaluation gate
+        run: |
+          mkdir -p ../tmp/eval-gate
+          uv run python -m app.eval_gate \
+            --bundle evaluation_gate/bundle \
+            --thresholds evaluation_gate/eval-gate.yaml \
+            --junit ../tmp/eval-gate/junit.xml \
+            --summary ../tmp/eval-gate/summary.md
+      # The gate imports the bundle into the database it runs on and cannot run
+      # twice on the same one, so the demonstration gets its own database.
+      - name: Verify the gate blocks (a required rule genuinely fails)
+        env:
+          POSTGRES_DB: opencitadel_gate_demo
+          PGPASSWORD: postgres
+        run: |
+          mkdir -p ../tmp/eval-gate-demo-fail
+          psql -h localhost -U postgres -d postgres -c 'CREATE DATABASE opencitadel_gate_demo'
+          POSTGRES_APP_USER=opencitadel_app POSTGRES_APP_PASSWORD=ci-postgres-app-password \
+            uv run python scripts/prepare_ci_database.py
+          POSTGRES_ADMIN_USER=opencitadel_migration_runtime \
+            POSTGRES_ADMIN_PASSWORD=ci-migration-postgres-password \
+            uv run python -m app.migrate
+          code=0
+          uv run python -m app.eval_gate \
+            --bundle evaluation_gate/bundle \
+            --thresholds evaluation_gate/eval-gate.demo-fail.yaml \
+            --junit ../tmp/eval-gate-demo-fail/junit.xml \
+            --summary ../tmp/eval-gate-demo-fail/summary.md || code=$?
+          if [ "$code" -ne 1 ]; then
+            echo "expected the demo-fail thresholds to block with exit 1, got $code"
+            exit 1
+          fi
+      - name: Archive evaluation gate report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: eval-gate-report
+          path: tmp/eval-gate*/
+          if-no-files-found: error
+
   ui-test:
     name: UI tests
     runs-on: ubuntu-latest
@@ -186,7 +303,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      matrix: ${{ github.event_name == 'pull_request' && fromJSON('{"include":[{"name":"api","context":"api","file":"api/Dockerfile","target":"api"},{"name":"execution-kernel","context":"api","file":"api/Dockerfile","target":"execution-kernel"},{"name":"migrate","context":"api","file":"api/Dockerfile","target":"api"},{"name":"ui","context":"ui","file":"ui/Dockerfile","target":"runner"},{"name":"sandbox-broker","context":"api","file":"api/Dockerfile","target":"sandbox-broker"},{"name":"sandbox","context":"sandbox","file":"sandbox/Dockerfile","target":""},{"name":"ops-collector","context":"ops-collector","file":"ops-collector/Dockerfile","target":""},{"name":"ops-actuator","context":"ops-actuator","file":"ops-actuator/Dockerfile","target":""}]}') || fromJSON('{"include":[{"name":"sandbox-broker","context":"api","file":"api/Dockerfile","target":"sandbox-broker"},{"name":"sandbox","context":"sandbox","file":"sandbox/Dockerfile","target":""},{"name":"ops-collector","context":"ops-collector","file":"ops-collector/Dockerfile","target":""},{"name":"ops-actuator","context":"ops-actuator","file":"ops-actuator/Dockerfile","target":""}]}') }}
+      matrix: ${{ github.event_name == 'pull_request' && fromJSON('{"include":[{"name":"api","context":"api","file":"api/Dockerfile","target":"api"},{"name":"execution-kernel","context":"api","file":"api/Dockerfile","target":"execution-kernel"},{"name":"migrate","context":"api","file":"api/Dockerfile","target":"api"},{"name":"ui","context":"ui","file":"ui/Dockerfile","target":"runner"},{"name":"sandbox-broker","context":"api","file":"api/Dockerfile","target":"sandbox-broker"},{"name":"sandbox","context":"sandbox","file":"sandbox/Dockerfile","target":""},{"name":"mcp-runner","context":"mcp-runner","file":"mcp-runner/Dockerfile","target":""},{"name":"ops-collector","context":"ops-collector","file":"ops-collector/Dockerfile","target":""},{"name":"ops-actuator","context":"ops-actuator","file":"ops-actuator/Dockerfile","target":""}]}') || fromJSON('{"include":[{"name":"sandbox-broker","context":"api","file":"api/Dockerfile","target":"sandbox-broker"},{"name":"sandbox","context":"sandbox","file":"sandbox/Dockerfile","target":""},{"name":"mcp-runner","context":"mcp-runner","file":"mcp-runner/Dockerfile","target":""},{"name":"ops-collector","context":"ops-collector","file":"ops-collector/Dockerfile","target":""},{"name":"ops-actuator","context":"ops-actuator","file":"ops-actuator/Dockerfile","target":""}]}') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
@@ -223,6 +340,24 @@ jobs:
       - name: Run sandbox tests
         run: uv run pytest -q
 
+  mcp-runner-test:
+    name: mcp-runner tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mcp-runner
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        run: pip install "uv==${UV_VERSION}"
+      - name: Install locked dependencies
+        run: uv sync --frozen
+      - name: Run mcp-runner tests
+        run: uv run pytest -q
+
   deployment-render:
     name: Deployment render
     runs-on: ubuntu-latest
@@ -234,12 +369,24 @@ jobs:
       - name: Validate Docker Compose
         run: docker compose --env-file .env config --quiet
       - name: Validate sandbox egress proxy policy
-        run: >-
-          docker run --rm
-          --entrypoint squid
-          -v "${{ github.workspace }}/deploy/squid/squid.conf:/etc/squid/squid.conf:ro"
-          ubuntu/squid:6.6-24.04_edge
-          -k parse -f /etc/squid/squid.conf
+        # squid.conf includes the entrypoint's active egress include; parse it
+        # with the denylist include and an allowlist-mode include.
+        run: |
+          include_dir="$RUNNER_TEMP/opencitadel.d"
+          mkdir -p "$include_dir"
+          for body in 'http_access allow all' \
+            $'acl opencitadel_egress_allowlist dstdomain -n .example.com\nhttp_access allow opencitadel_egress_allowlist\nhttp_access deny all'; do
+            printf '%s\n' "$body" > "$include_dir/allowlist.conf"
+            docker run --rm \
+              --entrypoint squid \
+              -v "${{ github.workspace }}/deploy/squid/squid.conf:/etc/squid/squid.conf:ro" \
+              -v "$include_dir/allowlist.conf:/tmp/opencitadel-egress/allowlist.conf:ro" \
+              ubuntu/squid:6.6-24.04_edge \
+              -k parse -f /etc/squid/squid.conf
+          done
+          bash -n deploy/squid/entrypoint.sh
+          cmp deploy/squid/squid.conf deploy/helm/opencitadel/files/squid/squid.conf
+          cmp deploy/squid/entrypoint.sh deploy/helm/opencitadel/files/squid/entrypoint.sh
       - name: Lint Helm chart
         run: >-
           helm lint deploy/helm/opencitadel
@@ -332,6 +479,7 @@ jobs:
       - api-test
       - ui-test
       - sandbox-test
+      - mcp-runner-test
       - patrol-collector-test
       - ops-actuator-test
     steps:

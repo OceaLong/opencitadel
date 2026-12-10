@@ -313,6 +313,30 @@ class DBEvaluationDatasetRepository:
             params(scope, id=import_id),
         )
 
+    async def identities_in_use(self, scope, *, case_ids, object_ids):
+        """Whether any case revision or case object identity already exists in this scope."""
+        return bool(
+            await self.db.scalar(
+                text(
+                    "SELECT EXISTS(SELECT 1 FROM evaluation_case_revisions WHERE scope_key=:scope AND id=ANY(CAST(:cases AS uuid[]))) OR EXISTS(SELECT 1 FROM evaluation_object_intents WHERE scope_key=:scope AND id=ANY(CAST(:objects AS uuid[])))"
+                ),
+                params(
+                    scope,
+                    cases=[str(value) for value in case_ids],
+                    objects=[str(value) for value in object_ids],
+                ),
+            )
+        )
+
+    async def add_object(self, scope, dataset_id, object_id, storage_key, digest):
+        """Bundle import: register already-written case bytes in the caller transaction."""
+        await self.db.execute(
+            text(
+                "INSERT INTO evaluation_object_intents(owner_user_id,team_id,created_by,id,dataset_id,storage_key,digest) VALUES (:owner,:team,:actor,:id,:dataset,:key,:digest)"
+            ),
+            params(scope, id=object_id, dataset=dataset_id, key=storage_key, digest=digest),
+        )
+
     async def replace_cases(self, scope, dataset_id, cases, *, expected_revision):
         result = await self.db.execute(
             text(

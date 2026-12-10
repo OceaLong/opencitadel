@@ -511,6 +511,27 @@ class DBEvaluationEnvironmentRepository:
         }:
             raise DatasetConflict("environment_binding_changed")
 
+    async def lease_runs_active(self, scope, lease_id):
+        """Whether any Run bound to this lease (a case or its delegated children) is not done.
+
+        Accepted Runs are judged by their accepted execution state; a bound Run whose
+        CreateRun is still queued in the inbox counts as active too.
+        """
+        return bool(
+            await self.db.scalar(
+                text(
+                    "SELECT EXISTS(SELECT 1 FROM evaluation_environment_bindings b "
+                    "LEFT JOIN evaluation_execution_leases l ON l.run_id=b.run_id "
+                    "WHERE b.scope_key=:scope AND b.lease_id=:lease AND ("
+                    "(l.state IS NOT NULL AND l.state->>'status' NOT IN ('completed','failed','cancelled')) "
+                    "OR (l.state IS NULL AND EXISTS(SELECT 1 FROM execution_command_inbox i "
+                    "WHERE i.stream_id=CAST(b.run_id AS text) AND i.command_type='CreateRun' "
+                    "AND i.status IN ('received','processing')))))"
+                ),
+                params(scope, lease=lease_id),
+            )
+        )
+
     async def binding(self, scope, run_id):
         row = (
             (

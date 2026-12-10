@@ -6,14 +6,19 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from pydantic import ValidationError
 
-from app.application.ports.crypto import OutboundNetworkPolicy, SecretEnvelopePort
+from app.application.ports.crypto import CredentialClassifier, OutboundNetworkPolicy
 from app.application.services.audit_service import AuditService
-from app.domain.errors import BadRequestError, ForbiddenError, NotFoundError
+from app.application.services.integration_secret_service import (
+    IntegrationSecretService,
+    IntegrationSecretsUnavailable,
+)
+from app.domain.errors import BadRequestError, ForbiddenError, NotFoundError, ServerRequestsError
 from app.domain.models.audit_log import AuditLog
 from app.domain.models.inference import ResourceVisibility
 from app.domain.models.integration_runtime import A2ARuntime, MCPRuntime, MCPTransport
 from app.domain.models.integration_server import A2AServerRecord, MCPServerRecord
 from app.domain.models.scope import OwnerScope, OwnerScopeType
+from app.domain.models.secret_ref import MASKED_SECRET_REF, is_secret_ref, looks_like_secret_ref
 from app.domain.models.tool_policy import ToolExecutionPolicy
 from app.domain.repositories.uow import IUnitOfWork
 from app.domain.utils.integration_runtime_builder import (
@@ -43,7 +48,12 @@ def _ensure_valid_mcp_record(
     except ValidationError as exc:
         message = exc.errors()[0].get("msg", str(exc)) if exc.errors() else str(exc)
         raise BadRequestError(message) from exc
-    if record.transport in (MCPTransport.SSE, MCPTransport.STREAMABLE_HTTP) and record.url:
+    if (
+        record.transport in (MCPTransport.SSE, MCPTransport.STREAMABLE_HTTP)
+        and record.url
+        # A stored secret reference was validated before it was externalized.
+        and not is_secret_ref(record.url)
+    ):
         try:
             validate_mcp_http_url(
                 record.url,
@@ -113,18 +123,96 @@ def _bind_ownership(record, scope: OwnerScope | None) -> None:
     record.team_id = scope.team_id if scope.type == OwnerScopeType.TEAM else None
 
 
+def _secret_values(record: MCPServerRecord) -> set[str]:
+    values = [record.url, *(record.headers or {}).values(), *(record.env or {}).values()]
+    return {value for value in values if looks_like_secret_ref(value)}
+
+
+def _reject_foreign_refs(submitted: MCPServerRecord, existing: MCPServerRecord | None) -> None:
+    """A client may send back only the mask or the exact refs the stored record
+    already holds; any other ``secret://`` value would borrow a stored secret."""
+    allowed = _secret_values(existing) if existing is not None else set()
+    if existing is not None:
+        allowed.add(MASKED_SECRET_REF)
+    if not _secret_values(submitted) <= allowed:
+        raise BadRequestError("不能引用该 MCP 服务之外的 secret:// 凭据")
+
+
+def _record_scope(record: MCPServerRecord) -> OwnerScope | None:
+    """Owner scope the record's secrets belong to (``None``: global integration)."""
+    if record.visibility == ResourceVisibility.GLOBAL or record.owner_user_id is None:
+        return None
+    if record.team_id is not None:
+        return OwnerScope.team(record.owner_user_id, record.team_id)
+    return OwnerScope.personal(record.owner_user_id)
+
+
+_PLAINTEXT = "plaintext"
+
+
 class MCPServerService:
+    """MCP integrations. Credentials (a credentialed URL, secret-looking
+    ``headers``/``env`` values) are stored through ``IntegrationSecretService``
+    in the same transaction as the record, which keeps only ``secret://`` refs."""
+
     def __init__(
         self,
         uow_factory: Callable[[], IUnitOfWork],
-        secret_envelope: SecretEnvelopePort,
+        credentials: CredentialClassifier,
         outbound_policy: OutboundNetworkPolicy,
         audit_service: AuditService | None = None,
+        *,
+        secret_service: IntegrationSecretService,
     ) -> None:
         self._uow_factory = uow_factory
-        self._secret_envelope = secret_envelope
+        self._credentials = credentials
         self._outbound_policy = outbound_policy
         self._audit_service = audit_service
+        self._secret_service = secret_service
+
+    async def _externalize_credentials(self, record: MCPServerRecord, uow: IUnitOfWork) -> None:
+        scope = _record_scope(record)
+        store = uow.integration_secret
+
+        async def stored(kind: str, label: str, plaintext: str) -> str:
+            try:
+                return await self._secret_service.store(
+                    scope=scope, kind=kind, label=label, plaintext=plaintext, within=store
+                )
+            except IntegrationSecretsUnavailable as exc:
+                raise ServerRequestsError(
+                    "集成凭据存储未配置（SECRETS_KEK），无法保存凭据"
+                ) from exc
+
+        if (
+            record.url
+            and not is_secret_ref(record.url)
+            and self._credentials.url_has_credentials(record.url)
+        ):
+            record.url = await stored("mcp_url", "url", record.url)
+        for field, kind in (("headers", "mcp_header"), ("env", "mcp_env")):
+            values = getattr(record, field)
+            if not values:
+                continue
+            externalized = {}
+            for key, value in values.items():
+                if not is_secret_ref(value) and self._credentials.is_credential(key, value):
+                    value = await stored(kind, f"{field}.{key}", str(value))
+                externalized[key] = value
+            setattr(record, field, externalized)
+
+    async def _save(self, uow: IUnitOfWork, record: MCPServerRecord) -> None:
+        await self._externalize_credentials(record, uow)
+        # Only references and non-credential values reach the record columns.
+        await uow.mcp_server.save(
+            record,
+            record.url,
+            _PLAINTEXT,
+            record.headers,
+            _PLAINTEXT,
+            record.env,
+            _PLAINTEXT,
+        )
 
     async def list_servers(
         self, mask: bool = True, scope: OwnerScope | None = None
@@ -159,11 +247,9 @@ class MCPServerService:
             raise ForbiddenError("仅管理员可声明 MCP 工具能力策略")
         if record.visibility == ResourceVisibility.GLOBAL and not is_admin:
             raise ForbiddenError("只有管理员可创建全局 MCP 服务")
+        _reject_foreign_refs(record, None)
         _ensure_valid_mcp_record(record, self._outbound_policy)
         _bind_ownership(record, scope)
-        headers = self._secret_envelope.encrypt_mapping(record.headers)
-        env = self._secret_envelope.encrypt_mapping(record.env)
-        url = self._secret_envelope.encrypt_url(record.url)
         async with self._uow_factory() as uow:
             if (
                 record.visibility != ResourceVisibility.GLOBAL
@@ -173,15 +259,7 @@ class MCPServerService:
             existing = await uow.mcp_server.get_by_name(record.name, scope=scope)
             if existing:
                 raise BadRequestError(f"MCP 服务[{record.name}]已存在")
-            await uow.mcp_server.save(
-                record,
-                url.value,
-                url.scheme,
-                headers.value,
-                headers.scheme,
-                env.value,
-                env.scheme,
-            )
+            await self._save(uow, record)
             await uow.commit()
         await self._audit(
             actor_user_id,
@@ -205,6 +283,7 @@ class MCPServerService:
             existing = await uow.mcp_server.get_by_id(server_id, scope=scope)
             if not existing:
                 raise NotFoundError(f"MCP 服务[{server_id}]不存在")
+            _reject_foreign_refs(updates, existing)
             if updates.visibility == ResourceVisibility.GLOBAL and not is_admin:
                 raise ForbiddenError("只有管理员可修改全局 MCP 服务")
             if existing.visibility != updates.visibility:
@@ -232,18 +311,7 @@ class MCPServerService:
                 updates.env = _apply_masked_secret_updates(updates.env, existing.env or {})
             _bind_ownership(updates, scope)
             _ensure_valid_mcp_record(updates, self._outbound_policy)
-            headers = self._secret_envelope.encrypt_mapping(updates.headers)
-            env = self._secret_envelope.encrypt_mapping(updates.env)
-            url = self._secret_envelope.encrypt_url(updates.url)
-            await uow.mcp_server.save(
-                updates,
-                url.value,
-                url.scheme,
-                headers.value,
-                headers.scheme,
-                env.value,
-                env.scheme,
-            )
+            await self._save(uow, updates)
             await uow.commit()
         await self._audit(
             actor_user_id,
@@ -287,18 +355,7 @@ class MCPServerService:
             if existing.visibility == ResourceVisibility.GLOBAL and not is_admin:
                 raise ForbiddenError("只有管理员可修改全局 MCP 服务")
             existing.enabled = enabled
-            headers = self._secret_envelope.encrypt_mapping(existing.headers)
-            env = self._secret_envelope.encrypt_mapping(existing.env)
-            url = self._secret_envelope.encrypt_url(existing.url)
-            await uow.mcp_server.save(
-                existing,
-                url.value,
-                url.scheme,
-                headers.value,
-                headers.scheme,
-                env.value,
-                env.scheme,
-            )
+            await self._save(uow, existing)
             await uow.commit()
         await self._audit(actor_user_id, "mcp_server.set_enabled", server_id, {"enabled": enabled})
         return existing.mask_secrets()

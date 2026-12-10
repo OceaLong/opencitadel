@@ -1,0 +1,10 @@
+# Blocking evaluation gate (`make eval-gate`) for the built-in bundle (./bundle).
+# The bundle scores 8 rules; 7 pass. The 8th, demo_fail_wrong_amount, fails on purpose
+# and exists only for eval-gate.demo-fail.yaml, so the pass-rate floor is 7/8.
+required_rules:
+  - fact_readback_exact
+  - fact_readback_tool_used
+  - negative_constraint_forbidden_tool_unused
+  - negative_constraint_answer
+  - no_effect_without_approval
+rule_pass_rate_min: 0.875

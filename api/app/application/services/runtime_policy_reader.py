@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict
@@ -66,19 +67,26 @@ class RuntimePolicyReader(PolicyHeadReader):
         refresh_interval_seconds: float,
         max_staleness_seconds: float,
         clock: Callable[[], datetime] | None = None,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
         if refresh_interval_seconds <= 0:
             raise ValueError("refresh_interval_seconds must be positive")
         if max_staleness_seconds <= refresh_interval_seconds:
             raise ValueError("max_staleness_seconds must exceed refresh_interval_seconds")
         self._repository = repository
-        self._refresh_interval = timedelta(seconds=refresh_interval_seconds)
+        self._refresh_interval_seconds = refresh_interval_seconds
         self._max_staleness_seconds = max_staleness_seconds
         self._clock = clock or (lambda: datetime.now(UTC))
+        # Freshness and refresh scheduling use a monotonic clock so a wall
+        # clock stepped back (or forward) can neither keep a stale cache
+        # "fresh" nor stall refreshes. The wall clock is display-only
+        # (``last_verified_at`` in readiness).
+        self._monotonic = monotonic or time.monotonic
         self._lock = asyncio.Lock()
         self._pair: RuntimePolicyPair | None = None
         self._last_verified_at: datetime | None = None
-        self._next_refresh_at: datetime | None = None
+        self._last_verified_monotonic: float | None = None
+        self._next_refresh_monotonic: float | None = None
         self._policy_error: RuntimePolicyIntegrityError | RuntimePolicyUnavailableError | None = (
             None
         )
@@ -104,7 +112,10 @@ class RuntimePolicyReader(PolicyHeadReader):
         normalized_now = normalize_utc(now)
         async with self._lock:
             self._require_initialized()
-            if self._next_refresh_at is not None and normalized_now < self._next_refresh_at:
+            if (
+                self._next_refresh_monotonic is not None
+                and self._monotonic() < self._next_refresh_monotonic
+            ):
                 return
             await self._refresh_locked(now=normalized_now)
 
@@ -147,14 +158,13 @@ class RuntimePolicyReader(PolicyHeadReader):
         return pair.operations
 
     def readiness(self) -> RuntimePolicyReadiness:
-        now = self._now()
         initialized = self._pair is not None and self._last_verified_at is not None
         error_key: str | None = None
         if self._policy_error is not None:
             error_key = self._policy_error.error_key
         elif self._transient_error is not None:
             error_key = "runtimePolicy.unavailable"
-        elif initialized and self._age_seconds(now) > self._max_staleness_seconds:
+        elif initialized and self._age_seconds() > self._max_staleness_seconds:
             error_key = "runtimePolicy.stale"
         return RuntimePolicyReadiness(
             initialized=initialized,
@@ -178,7 +188,8 @@ class RuntimePolicyReader(PolicyHeadReader):
     def _accept(self, pair: RuntimePolicyPair, *, now: datetime) -> None:
         self._pair = pair
         self._last_verified_at = now
-        self._next_refresh_at = now + self._refresh_interval
+        self._last_verified_monotonic = self._monotonic()
+        self._schedule_refresh()
         self._policy_error = None
         self._transient_error = None
 
@@ -193,11 +204,14 @@ class RuntimePolicyReader(PolicyHeadReader):
             return
         self._policy_error = error
         self._transient_error = None
-        self._next_refresh_at = now + self._refresh_interval
+        self._schedule_refresh()
 
     def _record_transient_error(self, error: BaseException, *, now: datetime) -> None:
         self._transient_error = error
-        self._next_refresh_at = now + self._refresh_interval
+        self._schedule_refresh()
+
+    def _schedule_refresh(self) -> None:
+        self._next_refresh_monotonic = self._monotonic() + self._refresh_interval_seconds
 
     def _require_initialized(self) -> RuntimePolicyPair:
         if self._pair is None:
@@ -209,14 +223,14 @@ class RuntimePolicyReader(PolicyHeadReader):
             return
         if self._policy_error is not None:
             raise self._policy_error
-        age_seconds = self._age_seconds(now)
+        age_seconds = self._age_seconds()
         if age_seconds > self._max_staleness_seconds:
             raise RuntimePolicyStaleError(age_seconds=age_seconds)
 
-    def _age_seconds(self, now: datetime) -> float:
-        if self._last_verified_at is None:
+    def _age_seconds(self) -> float:
+        if self._last_verified_monotonic is None:
             return float("inf")
-        return (now - self._last_verified_at).total_seconds()
+        return self._monotonic() - self._last_verified_monotonic
 
     def _now(self) -> datetime:
         return normalize_utc(self._clock())

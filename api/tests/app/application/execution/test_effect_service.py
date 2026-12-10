@@ -453,3 +453,134 @@ async def test_recover_fails_closed_for_misbound_or_invalid_persisted_result(cor
     )
     with pytest.raises(ValidationError, match="Persisted effect result"):
         await service.recover(spec, context)
+
+
+@pytest.mark.asyncio
+async def test_p3_pending_mcp_task_is_journaled_and_resumed_without_a_second_dispatch():
+    from app.application.ports.mcp_ports import MCP_TASK_RECEIPT
+
+    service, spec, context, store = await invocation_fixture()
+    receipt = {"mcp_server": "srv", "mcp_task_id": "task-1"}
+    send = AsyncMock(return_value={"success": False, MCP_TASK_RECEIPT: receipt})
+    first = await service.invoke(spec, context, send)
+    assert first.state == "pending"
+    assert first.pending_task == receipt
+    effect = store.state.effect_operations[0]
+    assert effect.state == "pending"
+    assert dict(effect.latest_receipt.decision_data) == receipt
+    # A worker's own pending receipt never parks the Run.
+    assert store.state.status.value == "running"
+    recovered = await service.recover(spec, context)
+    assert recovered.state == "pending"
+    assert recovered.pending_task == receipt
+
+    # A plain invoke never dispatches again.
+    again = await service.invoke(spec, context, AsyncMock())
+    assert again.state == "pending"
+
+    # Another Task name is never resumed.
+    other = AsyncMock()
+    mismatch = await service.resume(
+        spec, context, other, task={"mcp_server": "srv", "mcp_task_id": "task-2"}
+    )
+    assert mismatch.state == "pending"
+    other.assert_not_awaited()
+
+    # Still running: nothing new is recorded.
+    events = len(store.events)
+    still = await service.resume(spec, context, send, task=receipt)
+    assert still.state == "pending"
+    assert len(store.events) == events
+
+    done = AsyncMock(return_value={"success": True, "data": "report"})
+    final = await service.resume(spec, context, done, task=receipt)
+    assert final.state == "applied"
+    assert final.result == {"success": True, "data": "report"}
+    assert store.state.effect_operations[0].state == "applied"
+    assert [event.event_type for event in store.events].count("EffectDispatchStarted") == 1
+
+
+@pytest.mark.asyncio
+async def test_p3_malformed_pending_receipt_is_unknown():
+    from app.application.ports.mcp_ports import MCP_TASK_RECEIPT
+
+    service, spec, context, _ = await invocation_fixture()
+    send = AsyncMock(return_value={"success": False, MCP_TASK_RECEIPT: {"mcp_task_id": "x\n"}})
+    result = await service.invoke(spec, context, send)
+    assert result.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_p3_task_journal_is_bound_only_for_mcp_sends_of_this_invocation():
+    from datetime import timedelta
+
+    from app.application.ports.mcp_ports import (
+        InvocationRef,
+        McpTaskRef,
+        current_mcp_task_journal,
+        mcp_invocation,
+    )
+
+    service, spec, context, store = await invocation_fixture()
+    seen = []
+
+    async def send():
+        seen.append(current_mcp_task_journal())
+        return {"success": True}
+
+    await service.invoke(spec, context, send)
+    assert seen == [None]  # not an MCP pack's send
+
+    service, spec, context, store = await invocation_fixture()
+    spec = spec.model_copy(update={"provider_identity": "mcp"})
+    other = InvocationRef(
+        run_id=spec.run_id,
+        invocation_id=uuid4(),
+        activity_id=spec.activity_id,
+        deadline=datetime.now(UTC) + timedelta(seconds=60),
+    )
+    refused = []
+
+    async def foreign_send():
+        journal = current_mcp_task_journal()
+        assert journal is not None
+        with mcp_invocation(other):
+            try:
+                await journal(McpTaskRef(server="srv", task_id="t-1"))
+            except ValueError:
+                refused.append(True)
+        return {"success": True}
+
+    result = await service.invoke(spec, context, foreign_send)
+    assert refused == [True]
+    assert result.state == "applied"
+    assert [event.event_type for event in store.events].count("EffectReceiptRecorded") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["provider", "mcp"])
+@pytest.mark.parametrize("code", ["RUNTIME_CLASS_MISSING", "RUNTIME_CLASS_UNVERIFIABLE"])
+async def test_p4_sandbox_fault_before_send_is_not_applied_and_typed(provider, code):
+    from app.infrastructure.external.sandbox.admission import SandboxAdmissionError
+
+    service, spec, context, store = await invocation_fixture()
+    spec = spec.model_copy(update={"provider_identity": provider})
+    diagnostic = f"{code}: kubectl get runtimeclass"
+    send = AsyncMock(side_effect=SandboxAdmissionError(code, "gvisor", diagnostic=diagnostic))
+
+    result = await service.invoke(spec, context, send)
+
+    # Proven not applied (never transport_unknown / EXTERNAL_OUTCOME_UNKNOWN), typed.
+    assert result.state == "not_applied"
+    assert result.sandbox_fault == {"code": code, "diagnostic": diagnostic}
+    effect = store.state.effect_operations[0]
+    assert effect.state == "not_applied"
+    assert effect.latest_receipt.source == "provider_receipt"
+    assert effect.latest_receipt.reason == diagnostic
+    # A repeated claim reads the same typed fault from the journal, never re-sends.
+    again = await service.invoke(spec, context, send)
+    assert again.state == "not_applied"
+    assert again.sandbox_fault == result.sandbox_fault
+    recovered = await service.recover(spec, context)
+    assert recovered.sandbox_fault == result.sandbox_fault
+    send.assert_awaited_once()

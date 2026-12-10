@@ -44,7 +44,7 @@ export async function findCurrentApproval(
 }
 export async function decideCurrentApproval(v: {
   target: ApprovalTarget;
-  decision: "approved" | "rejected";
+  decision: "approved" | "rejected" | "declined_with_feedback";
   feedback?: string;
   isCurrent: () => boolean;
   onSubmit?: () => void;

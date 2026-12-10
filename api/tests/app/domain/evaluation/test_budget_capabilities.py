@@ -309,3 +309,114 @@ def test_native_profile_does_not_accept_configured_fixture_price_override():
         configured_price={"input": 0, "output": 0},
     )
     assert profile == inventory.profiles[0]
+
+
+SIGNED = {"type": "thinking", "thinking": "private", "signature": "opaque=="}
+REDACTED = {"type": "redacted_thinking", "data": "opaque"}
+
+
+def _anthropic(**change):
+    profile = registry().profiles[0]
+    payload = {
+        "model": profile.model,
+        "max_tokens": 4096,
+        "messages": [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "content": [
+                    SIGNED,
+                    REDACTED,
+                    {"type": "tool_use", "id": "c", "name": "f", "input": {}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "c", "content": "x"}],
+            },
+        ],
+        "thinking": {"type": "enabled", "budget_tokens": 2048},
+    }
+    return profile, {**payload, **change}
+
+
+def test_p3_anthropic_thinking_and_signed_blocks_only_for_passthrough_candidates():
+    profile, payload = _anthropic()
+    bound = profile.bound(payload, output=4096, reasoning_passthrough=True)
+    # Thinking tokens are inside max_tokens: the bound is the plain request bound.
+    assert bound.tokens == 204096
+    with pytest.raises(ValueError, match="budget_input_mode_unsupported"):
+        profile.bound(payload, output=4096)
+    no_param = {key: value for key, value in payload.items() if key != "thinking"}
+    with pytest.raises(ValueError, match="budget_input_mode_unsupported"):
+        profile.bound(no_param, output=4096)
+    # Current models: adaptive thinking, exactly this shape.
+    adaptive = {**payload, "thinking": {"type": "adaptive"}}
+    assert profile.bound(adaptive, output=4096, reasoning_passthrough=True).tokens == 204096
+    with pytest.raises(ValueError, match="budget_input_mode_unsupported"):
+        profile.bound(adaptive, output=4096)
+
+
+@pytest.mark.parametrize(
+    "thinking",
+    [
+        {"type": "enabled", "budget_tokens": 4096},
+        {"type": "enabled", "budget_tokens": 1023},
+        {"type": "enabled", "budget_tokens": "2048"},
+        {"type": "enabled"},
+        {"type": "disabled", "budget_tokens": 2048},
+        {"type": "enabled", "budget_tokens": 2048, "extra": 1},
+        "enabled",
+        2048,
+        None,
+        ["type", "budget_tokens"],
+        {"type": "adaptive", "budget_tokens": 2048},
+        {"type": "adaptive", "display": "summarized"},
+        {"type": "auto"},
+    ],
+)
+def test_p3_anthropic_thinking_parameter_is_bounded(thinking):
+    profile, payload = _anthropic(thinking=thinking)
+    with pytest.raises(ValueError, match="budget_input_mode_unsupported"):
+        profile.bound(payload, output=4096, reasoning_passthrough=True)
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"role": "user", "content": [SIGNED]}],
+        [{"role": "assistant", "content": [{**SIGNED, "cache_control": {"type": "ephemeral"}}]}],
+        [{"role": "assistant", "content": [{"type": "thinking", "thinking": "x"}]}],
+    ],
+)
+def test_p3_anthropic_reasoning_blocks_rejected_outside_assistant_shape(messages):
+    profile, payload = _anthropic(messages=messages)
+    with pytest.raises(ValueError, match="budget_input_mode_unsupported"):
+        profile.bound(payload, output=4096, reasoning_passthrough=True)
+
+
+def test_p3_openai_reasoning_items_only_for_passthrough_assistant_turns():
+    from app.domain.evaluation.budget_capabilities import BudgetProfile
+
+    profile = BudgetProfile.model_validate(
+        {"endpoint_id": "e", "model": "gpt-4.1-2025-04-14", "profile": "openai-gpt41-chat-v1"}
+    )
+    item = {"type": "reasoning", "id": "rs_1", "encrypted_content": "gA=="}
+    payload = {
+        "model": profile.model,
+        "max_completion_tokens": 100,
+        "messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "", "reasoning": [item]},
+        ],
+    }
+    assert profile.bound(payload, output=100, reasoning_passthrough=True).tokens == 1047676
+    with pytest.raises(ValueError, match="budget_input_mode_unsupported"):
+        profile.bound(payload, output=100)
+    for messages in (
+        [{"role": "user", "content": "q", "reasoning": [item]}],
+        [{"role": "assistant", "content": "", "reasoning": [{**item, "provider": "openai"}]}],
+        [{"role": "assistant", "content": "", "reasoning": "plain text"}],
+    ):
+        with pytest.raises(ValueError, match="budget_input_mode_unsupported"):
+            profile.bound({**payload, "messages": messages}, output=100, reasoning_passthrough=True)

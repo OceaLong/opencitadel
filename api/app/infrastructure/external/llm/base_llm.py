@@ -307,6 +307,9 @@ def normalize_usage(raw: dict[str, Any] | None, *, provider: str | None = None) 
         "completion_tokens": completion,
         "total_tokens": total,
         "cached_tokens": cached,
+        # Provider-reported cache reads; None when the provider did not report
+        # the category (unknown is never a zero).
+        "cache_read_tokens": cached,
         "cache_write_tokens": written,
         "reasoning_tokens": reasoning,
         "uncached_tokens": uncached,

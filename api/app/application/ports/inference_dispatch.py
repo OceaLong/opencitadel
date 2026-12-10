@@ -7,12 +7,17 @@ in provider kwargs. E05 can implement this protocol or compose the durable guard
 from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from app.application.evaluation.replay_transport import ReplayTransport
 
 
 class InferenceDispatchGuard(Protocol):
     async def before_send(self, model, payload: dict) -> str: ...
-    async def after_send(self, identity: str, usage: dict, revision: str | None) -> None: ...
+    async def after_send(
+        self, identity: str, usage: dict, revision: str | None, *, response: dict | None = None
+    ) -> None: ...
 
 
 current_dispatch = ContextVar("inference_dispatch", default=(None, None))
@@ -44,6 +49,22 @@ def dispatch_context(guard, model):
         yield
     finally:
         current_dispatch.reset(token)
+
+
+# Set only for replay_full model calls: the concrete transport still builds the
+# native payload and runs before_send, then serves the cassette instead of sending.
+current_replay_transport: "ContextVar[ReplayTransport | None]" = ContextVar(
+    "inference_replay_transport", default=None
+)
+
+
+@contextmanager
+def replay_transport_context(transport: "ReplayTransport"):
+    token = current_replay_transport.set(transport)
+    try:
+        yield transport
+    finally:
+        current_replay_transport.reset(token)
 
 
 @contextmanager
@@ -121,6 +142,9 @@ def auxiliary_activity_context(service, request, context):
 
 class _UnsupportedEvaluationAuxiliary:
     async def before_send(self, model, payload):
+        raise ValueError("budget_auxiliary_evaluation_profile_unavailable")
+
+    async def after_send(self, identity, usage, revision, *, response=None):
         raise ValueError("budget_auxiliary_evaluation_profile_unavailable")
 
 

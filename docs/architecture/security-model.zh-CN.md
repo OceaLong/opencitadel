@@ -35,6 +35,24 @@ Migration Role 负责 Schema；API 与执行内核只有所需 DML。Owner Scope
 Personal/Team 所有权。Event Store 还会把每次 Append Context 与现有 Stream 比较，即使系统
 授权的内核工作 Scope 不匹配也会拒绝。
 
+Run 授权（P4-05）在该元组旁增加一个独立签名的声明：内核在发送路径上绑定
+`app.run_grant_envelope` / `app.run_grant_signature`（HMAC 域 `opencitadel:p4:run-grant:v1:`，绑定该事务的
+`app.auth_signature`、`app.run_id` 与 `app.grant_digest`），并在物理发送返回前以 `FOR SHARE` 持有授权行、
+以 `FOR KEY SHARE` 持有请求者的 `users` 与 `team_members` 行，因此撤销、移出团队、删除团队或删除用户要么在
+发送检查前提交，要么等待发送结束（重置密码、修改成员角色等非键更新不受阻；经整行锁保存用户记录会等待该用户
+在途的发送，管理员删除用户在任何策略下都先锁用户行）。请求者状态每次发送检查读取一次，因此其他路径在发送
+中途提交的状态变化拦下的是下一次发送，而非在途这次。这些写者最多等待 5 秒，之后以 409 失败：重叠的发送可能
+推迟某用户的撤销（重试即可），而停止或取消 Run 总能进行。信封把事务绑定到一个 Run 的授权，而不是把每条写入
+行绑定到该 Run。执行根表写策略拒绝信封存在但无效的事务（伪造、改绑、过期、授权已撤销，或请求者已不活跃、已
+不在 Run 所属团队——因此停用请求者也会停止其定时与评测 Run 的发送）。空信封对合法的非发送写者（API、准入、
+投影器、对账器、维护任务）保持普通 Owner 谓词；由于持有应用连接的任何代码都能清空它，信封是防应用缺陷的完整
+性检查，而非针对被攻破应用角色的边界，且只有 run-grant 模块可以设置它（由测试强制）。
+
+授权子句只在执行根表上。其他执行表按设计不带 run-grant 子句：`execution_scope_head`、
+`execution_poisoned_runs`、`execution_poisoned_scopes`、`execution_recovery_requests` 与
+`execution_policy_revisions` 存放调度、恢复与策略状态，物理发送路径从不写入；发送的保护来自跨预检与发送
+持有授权行与请求者行，而非这些表的谓词。
+
 `AUDITOR` 全局角色只读。Admin 可管理全局资源，但全局权限不会让 Personal/Team Event Stream 失去 Owner。
 
 认证 Cookie 在未配置 Cookie `Domain` 时使用 `__Host-` 前缀（Secure、`Path=/`、无
@@ -91,8 +109,22 @@ Session Workspace。
 沙箱数据面 Bearer Token 无状态派生为 `HMAC(SANDBOX_TOKEN_SEED, sandbox_id)`。API 与执行
 内核用同一部署级 Seed 计算相同值，任何副本重新附着到运行中的沙箱都无需共享 Token 状态；
 Seed 本身绝不注入不可信沙箱容器。沙箱侧以恒定时间比较 Token，缺 Seed 时拒绝启动。Egress
-被限制到 Squid 正向代理：先拒绝私网/元数据目的地与不安全端口，再放行其他目的地；`egressProxy.allowedDomains` 是保留字段，不会渲染域名白名单（Compose 服务与 Helm
-`egress-proxy` Deployment），Kubernetes NetworkPolicy 只允许沙箱出站到该代理。
+被限制到 Squid 正向代理（Compose 服务与 Helm `egress-proxy` Deployment）：先拒绝私网/元数据目的地
+与不安全端口（解析到这些地址段的域名同样拒绝），其余由部署全局 Operations Policy `egress_proxy.mode`
+决定：`denylist`（默认）放行其他目的地；`allowlist` 只放行 `source_access.url_allowlist` 中的域名及其
+子域。API 把该模式渲染为严格校验的 Squid include（仅 LDH 主机名、punycode、拒绝 IP 字面量、原子写），
+经 Compose 共享卷或 ConfigMap 交给代理，代理仅在新配置可解析时 reconfigure。允许清单是部署全局而非按
+工作区。Kubernetes NetworkPolicy 只允许沙箱出站到该代理。
+
+更强隔离按需开启（第四阶段）：Docker 驱动可用其他运行时运行沙箱（`SANDBOX_RUNTIME`，如 `runsc`），
+Kubernetes 驱动按 Operations Policy 设置 Pod `runtimeClassName`（`sandbox.runtime_class_name`，如 gVisor
+或 Kata）；集群缺少该 RuntimeClass 时创建沙箱失败并给出诊断，不会回退到 runc。Chromium 在 runc 下保留
+`--no-sandbox`；`sandbox.chromium_sandbox=auto` 只在运维声明运行时提供用户命名空间时去掉该标志
+（`sandbox_chromium_sandbox_fallback_total` 统计回退）。stdio MCP 服务不再在执行内核内运行：每个集成有独立的
+`mcp-runner` 容器或 Pod（非 root、只读根文件系统、无 shell、出站只经沙箱代理），内核经认证 HTTP 连接；进程内
+启动只是开发开关（`MCP_STDIO_IN_PROCESS`）。在 Kubernetes 上，解析后的 stdio 凭据与 runner bearer token 经
+每个 runner 独立的 Secret 传入（属主为 runner Pod，随其删除）；除非配置了静态加密，Kubernetes 把 Secret 以明文
+存于 etcd，因此运行 stdio 集成的集群应开启静态加密。Docker 下这些值只存在于 runner 容器的环境变量中。
 
 出站 HTTP 校验 Scheme、Hostname、DNS/IP、Private Network 与 Port；DNS 解析使用异步
 `getaddrinfo`，不阻塞事件循环，Private Network 守卫还会拦截 NAT64 映射段
@@ -103,8 +135,13 @@ Server。
 ## Secret
 
 - 部署 Secret 存在环境变量/Secret Manager，不进入 Runtime Policy Revision 或 UI Event Payload。
-- 推理 Endpoint 与 Integration Secret 使用 `API_KEY_SECRET` 加密为版本化
-  `v2.<key-id>...` 信封。
+- 推理 Endpoint 凭据使用 `API_KEY_SECRET` 加密为版本化 `v2.<key-id>...` 信封。
+- 集成凭据（MCP url/headers/env）存于 `integration_secrets`，以 `SECRETS_KEK`（≥32 字节随机数，启动时
+  校验强度）加密，记录只保留 `secret://` 引用；每个 KEK id 存有 key check value，已知 id 下的错误密钥在
+  启动、写入与轮换时失败关闭。只有执行内核的 CredentialProxy（以及 mcp-runner 启动）在发送时解析明文；
+  参数命中凭据模式的发送以 `CREDENTIAL_LEAK_BLOCKED` 拒绝。
+- 证据包 Ed25519 签名私钥以 `SECRETS_KEK` 加密入库或经仅 API 可见的 `EVIDENCE_SIGNING_*` 预置，只有 API
+  进程持有；内核与其他进程不构建签名密钥环。
 - `API_KEY_PREVIOUS_SECRETS` 支持版本化信封的计划轮换。
 - Audit Signature 使用独立的 `AUDIT_SIGNING_KEY` Active/Previous Signing-Key Ring。
 - Session JWT 使用 `JWT_SECRET` 签名；`JWT_PREVIOUS_SECRETS` 在轮换窗口内保留已退役
@@ -114,6 +151,8 @@ Server。
   时回退 `SESSION_SECRET`（现有部署不变），独立配置时必须强且互不相同。
 - API Response 屏蔽存量 Secret；Blank/Masked Update 不会误覆盖凭据。
 - Log、Metric、Audit Metadata、Public Event 与 Evidence Package 均脱敏凭据。
+- 工具结果进入模型上下文前做秘密扫描脱敏（`safety.secret_scan`，正式结果不变），并以不可信横幅包裹；
+  Metric 标签只含类别（surface/kind/tier），从不含标识符或匹配到的文本。
 
 ## 审计与证据
 

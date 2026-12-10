@@ -61,6 +61,22 @@ class DBPhysicalRequesterRepository:
             return self._seal({**common, "kind": "system", "actor": authorization.system_actor})
         raise ValueError("physical_requester_authority_invalid")
 
+    def inherit(self, parent_sealed, *, scope, parent_run_id, run_id, requester_user_id):
+        """A delegated child's proof: its parent's requester, sealed for the child (P3-07).
+
+        ``requester_user_id`` is the requester Task P4-05 already inherits for
+        the child's principal (the parent principal's); the parent's verified
+        proof must name the same user, so both records agree on who acts.
+        A system-admitted parent stays a system requester for its children.
+        """
+        proof = self.verify(parent_sealed, scope=scope, run_id=parent_run_id)
+        if proof.get("kind") == "user":
+            if proof["principal"].get("user_id") != requester_user_id:
+                raise ValueError("physical_requester_inheritance_mismatch")
+        elif proof.get("kind") != "system":
+            raise ValueError("physical_requester_inheritance_invalid")
+        return self._seal({**proof, "run_id": str(run_id), "delegated_from": str(parent_run_id)})
+
     def _seal(self, proof):
         encoded = json.dumps(
             proof, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False

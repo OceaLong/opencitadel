@@ -68,6 +68,9 @@ function notificationHref(item: Notification): string | null {
 const NOTIFICATION_TYPE_ICONS: Record<string, LucideIcon> = {
   approval_waiting: ClipboardCheck,
   approval_expired: ClipboardX,
+  approval_expired_declined: ClipboardX,
+  approval_expired_extended: ClipboardCheck,
+  approval_escalated: ClipboardCheck,
   clarification_waiting: MessageCircleQuestion,
   clarification_expired: MessageCircleX,
   job_started: CalendarClock,

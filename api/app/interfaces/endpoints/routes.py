@@ -5,6 +5,7 @@ from app.interfaces.auth_dependencies import enforce_auditor_read_only
 from . import (
     admin_routes,
     approval_routes,
+    approver_group_routes,
     artifact_routes,
     auth_routes,
     capability_routes,
@@ -25,10 +26,13 @@ from . import (
     execution_view_routes,
     file_routes,
     inference_routes,
+    input_request_routes,
     integration_routes,
+    kek_rotation_routes,
     knowledge_base_routes,
     memory_routes,
     metrics_routes,
+    observability_admin_routes,
     patrol_routes,
     resource_binding_routes,
     runtime_policy_routes,
@@ -56,12 +60,16 @@ def create_api_routes() -> APIRouter:
 
     # 3.默认鉴权模块：新增业务接口若无明确公开需求，应放在这里。
     authenticated_router.include_router(admin_routes.router)
+    authenticated_router.include_router(observability_admin_routes.router)
+    authenticated_router.include_router(kek_rotation_routes.router)
     authenticated_router.include_router(team_routes.router)
     authenticated_router.include_router(team_routes.invitation_router)
+    authenticated_router.include_router(approver_group_routes.router)
     authenticated_router.include_router(service_api_key_routes.router)
     authenticated_router.include_router(file_routes.router)
     authenticated_router.include_router(execution_view_routes.router)
     authenticated_router.include_router(execution_effect_routes.router)
+    authenticated_router.include_router(input_request_routes.router)
     authenticated_router.include_router(execution_definition_routes.router)
     authenticated_router.include_router(execution_comparison_routes.router)
     authenticated_router.include_router(execution_analysis_routes.router)
@@ -89,8 +97,11 @@ def create_api_routes() -> APIRouter:
     authenticated_router.include_router(scheduling_routes.scheduled_router)
     authenticated_router.include_router(scheduling_routes.notification_router)
     authenticated_router.include_router(compliance_routes.router)
+    authenticated_router.include_router(compliance_routes.signing_keys_router)
     authenticated_router.include_router(patrol_routes.router)
     api_router.include_router(scheduling_routes.webhook_router)
+    # Service-key routes authenticate X-Api-Key themselves (scope-gated).
+    api_router.include_router(approval_routes.service_router)
     api_router.include_router(artifact_routes.share_router)
     api_router.include_router(authenticated_router)
 

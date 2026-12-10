@@ -11,7 +11,10 @@ import { renderComponent } from "@/test-utils/render";
 
 import { DetailPanel } from "./detail-panel";
 const scope = vi.hoisted(() => ({ revision: 1 }));
-vi.mock("next-intl", () => ({ useTranslations: () => (key: string) => key }));
+vi.mock("next-intl", () => ({
+  useLocale: () => "en",
+  useTranslations: () => (key: string) => key,
+}));
 vi.mock("@/providers/auth-provider", () => ({
   useAuth: () => ({ user: { id: "u" }, loading: false }),
 }));
@@ -511,4 +514,77 @@ test("artifact-only canonical citation is resolved through same-cut provenance w
   expect(r.container.textContent).toContain("v-original");
   expect(r.container.textContent).toContain("canonical source");
   await r.unmount();
+});
+test("live run overview shows the current tool exposure; steps and historical cuts do not read it", async () => {
+  const tools = vi.spyOn(executionViewApi, "getRunTools").mockResolvedValue({
+    reason: "threshold",
+    core: ["ask_user", "tool_search"],
+    deferred_hit: ["mcp_mail_send"],
+    deferred_catalog: [{ name: "mcp_crm_lookup", description: "Look up a customer" }],
+    deferred_by_pack: [{ pack: "mcp", count: 1 }],
+    deferred_total: 1,
+    truncated: 0,
+  });
+  const plan = vi.spyOn(executionViewApi, "getRunPlan").mockResolvedValue({
+    plan_id: "p",
+    version: 1,
+    items: [{ item_id: "a", title: "Collect", status: "pending", note: null, depends_on: [] }],
+    history: [],
+    truncated: 0,
+  });
+  const live = parseSelection("run=r&panel=overview").selection;
+  const r = await renderComponent(component({ detail: null, selection: live }));
+  expect(tools).toHaveBeenCalledWith("r", expect.objectContaining({ workspaceId: "w" }));
+  // P3-08: the plan panel sits beside it and refetches on the same revisions.
+  expect(plan).toHaveBeenCalledWith("r", expect.objectContaining({ workspaceId: "w" }));
+  expect(r.container.querySelector("[data-plan-panel]")).not.toBeNull();
+  const section = r.container.querySelector("[data-tool-exposure]")!;
+  expect(section.textContent).toContain("toolExposure.title");
+  expect(section.textContent).toContain("ask_user, tool_search");
+  expect(section.textContent).toContain("mcp_mail_send");
+  expect(section.textContent).toContain("mcp_crm_lookup: Look up a customer");
+  expect(section.textContent).toContain("mcp 1");
+  // A new live revision refetches without dropping the shown value.
+  await act(async () =>
+    r.root.render(
+      component({ detail: null, selection: live, page: { ...page, at: "cut-2", revision: 2 } }),
+    ),
+  );
+  expect(tools).toHaveBeenCalledTimes(2);
+  expect(plan).toHaveBeenCalledTimes(2);
+  expect(r.container.querySelector("[data-tool-exposure]")).not.toBeNull();
+  await r.unmount();
+
+  tools.mockClear();
+  plan.mockClear();
+  const stepView = await renderComponent(component());
+  const historical = await renderComponent(
+    component({ detail: null, selection: parseSelection("run=r&at=cut&panel=overview").selection }),
+  );
+  expect(tools).not.toHaveBeenCalled();
+  expect(plan).not.toHaveBeenCalled();
+  expect(stepView.container.querySelector("[data-tool-exposure]")).toBeNull();
+  expect(historical.container.querySelector("[data-tool-exposure]")).toBeNull();
+  await stepView.unmount();
+  await historical.unmount();
+});
+test("an unrecorded or failed tool exposure read renders nothing", async () => {
+  const live = parseSelection("run=r&panel=overview").selection;
+  vi.spyOn(executionViewApi, "getRunTools").mockResolvedValue({
+    reason: "unrecorded",
+    core: [],
+    deferred_hit: [],
+    deferred_catalog: [],
+    deferred_by_pack: [],
+    deferred_total: 0,
+    truncated: 0,
+  });
+  const unrecorded = await renderComponent(component({ detail: null, selection: live }));
+  expect(unrecorded.container.querySelector("[data-tool-exposure]")).toBeNull();
+  await unrecorded.unmount();
+  vi.spyOn(executionViewApi, "getRunTools").mockRejectedValue(new ApiError(403, "denied"));
+  const denied = await renderComponent(component({ detail: null, selection: live }));
+  expect(denied.container.querySelector("[data-tool-exposure]")).toBeNull();
+  expect(denied.container.textContent).not.toContain("unavailable");
+  await denied.unmount();
 });

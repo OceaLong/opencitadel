@@ -36,3 +36,35 @@ def test_model_round_identity_survives_run_retry_and_distinguishes_planned_round
         logical_model_invocation(retried, first, 0)
     with pytest.raises(ValueError, match="lineage"):
         logical_model_invocation(retried, uuid4(), 1)
+
+
+def test_p3_activity_retry_attempts_share_the_logical_model_invocation():
+    from app.application.evaluation.physical_lineage import logical_model_invocation
+    from app.application.execution.decisions.base import activity_identity
+    from app.domain.execution.run import RunFamily, RunState
+    from tests.app.execution_test_support import run_policy_snapshot_json
+
+    state = RunState(
+        run_id=uuid4(),
+        family=RunFamily.AGENT,
+        policy_snapshot=run_policy_snapshot_json(RunFamily.AGENT),
+        status="running",
+    )
+    first = activity_identity(state, "model:2")
+    retry = activity_identity(state, "model:2", attempt=1)
+    unscheduled = activity_identity(state, "model:2", attempt=2)
+    state = state.model_copy(
+        update={
+            "activity_attempts": (("model:2", 1),),
+            "requested_activities": (
+                (first, "model.call", 0),
+                (retry, "model.call", 0),
+                (unscheduled, "model.call", 0),
+            ),
+        }
+    )
+    logical = logical_model_invocation(state, first, 0)
+    assert logical_model_invocation(state, retry, 0) == logical
+    # An attempt the aggregate never scheduled has no logical lineage.
+    with pytest.raises(ValueError, match="lineage"):
+        logical_model_invocation(state, unscheduled, 0)

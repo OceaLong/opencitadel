@@ -16,11 +16,12 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.domain.models.scope import Principal
+from app.domain.models.scope import OwnerScope, Principal
+from app.domain.models.service_api_key import ServiceApiKey
 from app.domain.models.user import GlobalRole
-from app.interfaces.auth_dependencies import require_service_api_key
+from app.interfaces.auth_dependencies import ServiceKeyContext, require_service_api_key
 from app.interfaces.endpoints.a2a_routes import a2a_router
-from app.interfaces.service_dependencies import get_a2a_server_service
+from app.interfaces.service_dependencies import get_a2a_server_service, get_uow_factory
 
 
 @pytest.fixture
@@ -28,10 +29,17 @@ def a2a_client():
     service = AsyncMock()
     app = FastAPI()
     app.include_router(a2a_router, prefix="/api/a2a")
-    app.dependency_overrides[require_service_api_key] = lambda: Principal(
-        user_id="owner-1", global_role=GlobalRole.USER
+    # A pre-scope (legacy_full) key: dispatch is what is under test here;
+    # scope enforcement lives in tests/app/interfaces/test_service_key_scope_enforcement.py.
+    app.dependency_overrides[require_service_api_key] = lambda: ServiceKeyContext(
+        key=ServiceApiKey(
+            owner_user_id="owner-1", name="k", key_hash="h", prefix="p", legacy_full=True
+        ),
+        principal=Principal(user_id="owner-1", global_role=GlobalRole.USER),
+        owner_scope=OwnerScope.personal("owner-1"),
     )
     app.dependency_overrides[get_a2a_server_service] = lambda: service
+    app.dependency_overrides[get_uow_factory] = lambda: None
     with TestClient(app) as client:
         yield client, service
 

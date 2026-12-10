@@ -171,7 +171,12 @@ async def test_real_worker_catalog_captures_full_inputs_outputs_and_owned_fixed_
             "timeout_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
             "input_ref": input_ref,
             "input_digest": digest,
-            "input_payload": {"tool_call": tool_call, "subject": tool_call["subject"]},
+            # Planner payload shape: the verdict freeze_calls froze rides along.
+            "input_payload": {
+                "tool_call": tool_call,
+                "subject": tool_call["subject"],
+                "policy_decision": tool_call["policy_decision"],
+            },
             "subject_digest": ToolApprovalSubject.model_validate(tool_call["subject"]).digest,
             "invocation_id": tool_call["subject"]["invocation_id"],
         },

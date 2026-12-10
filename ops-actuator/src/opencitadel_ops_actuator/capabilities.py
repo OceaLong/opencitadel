@@ -15,6 +15,8 @@ from .contracts import (
     ActuatorEnvelope,
     GetOperationRequest,
     GetTargetRequest,
+    PlanEnvelope,
+    PlanOperationRequest,
     RestartRequest,
     RollbackRequest,
     ScaleRequest,
@@ -25,6 +27,7 @@ TOOL_INPUT_MODELS = {
     "get_capabilities": None,
     "get_operation": GetOperationRequest,
     "get_target": GetTargetRequest,
+    "plan_operation": PlanOperationRequest,
     "restart_workload": RestartRequest,
     "scale_workload": ScaleRequest,
     "rollback_workload": RollbackRequest,
@@ -47,6 +50,7 @@ def capability_manifest(target_ref: str) -> dict[str, Any]:
     input_hashes = {name: canonical_hash(schema) for name, schema in input_schemas.items()}
     output_hashes = {name: canonical_hash(output_schema) for name in TOOL_INPUT_MODELS}
     output_hashes["get_target"] = canonical_hash(TargetIdentity.model_json_schema())
+    output_hashes["plan_operation"] = canonical_hash(PlanEnvelope.model_json_schema())
     core = {
         "schema_version": 2,
         "actuator_version": __version__,
@@ -59,6 +63,9 @@ def capability_manifest(target_ref: str) -> dict[str, Any]:
             "execute": True,
             "resolve": "get_operation",
             "target_identity": "get_target",
+            "plan": "plan_operation",
+            "plan_semantics": "read-only; no workload patch, no journal entry",
+            "plan_digest_contract": "sha256 canonical UTF-8 JSON: action,target,capability_hash,baseline(uid,generation,replicas,template_sha256),planned_patch",
             "cancel": False,
             "idempotency_scope": "provider_namespace/target_ref/caller_authority/key",
             "key_retention": "indefinite; no receipt or key deletion",

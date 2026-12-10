@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.domain.models.service_api_key import ServiceApiKey
@@ -28,9 +28,18 @@ class ServiceApiKeyORM(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP(0)")
     )
+    # Bound team (NULL: the owner's personal workspace only).
+    team_id: Mapped[str | None] = mapped_column(
+        String(255), ForeignKey("teams.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    # Minted before scopes existed (0058 marks every pre-existing key).
+    legacy_full: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
 
     @classmethod
     def from_domain(cls, key: ServiceApiKey) -> "ServiceApiKeyORM":
+        # Scopes live in ``service_api_key_scopes`` (written by the repository).
         return cls(
             id=key.id,
             owner_user_id=key.owner_user_id,
@@ -41,6 +50,8 @@ class ServiceApiKeyORM(Base):
             revoked_at=key.revoked_at,
             expires_at=key.expires_at,
             created_at=key.created_at,
+            team_id=key.team_id,
+            legacy_full=key.legacy_full,
         )
 
     def update_from_domain(self, key: ServiceApiKey) -> None:
@@ -51,7 +62,7 @@ class ServiceApiKeyORM(Base):
         self.revoked_at = key.revoked_at
         self.expires_at = key.expires_at
 
-    def to_domain(self) -> ServiceApiKey:
+    def to_domain(self, scopes: tuple[str, ...] = ()) -> ServiceApiKey:
         return ServiceApiKey(
             id=self.id,
             owner_user_id=self.owner_user_id,
@@ -62,4 +73,37 @@ class ServiceApiKeyORM(Base):
             revoked_at=self.revoked_at,
             expires_at=self.expires_at,
             created_at=self.created_at,
+            scopes=scopes,
+            team_id=self.team_id,
+            legacy_full=self.legacy_full,
         )
+
+
+class ServiceApiKeyScopeORM(Base):
+    """One declared scope of a service key (fixed at creation)."""
+
+    __tablename__ = "service_api_key_scopes"
+
+    key_id: Mapped[str] = mapped_column(
+        String(255),
+        ForeignKey("service_api_keys.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    scope: Mapped[str] = mapped_column(Text, primary_key=True)
+
+
+class ServiceApiKeyTaskORM(Base):
+    """An A2A task (session) a service key started; an ``a2a:invoke``-only key reads only these."""
+
+    __tablename__ = "service_api_key_tasks"
+
+    key_id: Mapped[str] = mapped_column(
+        String(255),
+        ForeignKey("service_api_keys.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    session_id: Mapped[str] = mapped_column(
+        String(255),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )

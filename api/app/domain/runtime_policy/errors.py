@@ -57,7 +57,20 @@ class RuntimePolicyHeadConflictError(AppException):
         )
 
 
+class CedarPolicyInvalidError(AppException):
+    def __init__(self, errors: tuple[str, ...]) -> None:
+        self.errors = errors
+        super().__init__(
+            code=422,
+            status_code=422,
+            msg="Cedar policy text is invalid",
+            data={"errors": list(errors)},
+            error_key="runtimePolicy.cedarInvalid",
+        )
+
+
 __all__ = [
+    "CedarPolicyInvalidError",
     "RuntimePolicyHeadConflictError",
     "RuntimePolicyIntegrityError",
     "RuntimePolicyStaleError",

@@ -10,6 +10,7 @@ from app.core.middleware import (
     auto_extend_timeout_middleware,
     require_sandbox_token_middleware,
 )
+from app.interfaces.endpoints import proxy
 from app.interfaces.endpoints.routes import router
 from app.interfaces.errors.exception_handler import register_exception_handlers
 
@@ -74,6 +75,10 @@ openapi_tags = [
         "name": "Supervisor模块",
         "description": "使用接口+Supervisor实现管理沙箱系统的程序逻辑",
     },
+    {
+        "name": "数据面代理",
+        "description": "受 token 保护的 VNC(`/vnc`) 与 Chrome DevTools(`/cdp`) 反向代理",
+    },
 ]
 
 # 3.实例化FastAPI项目实例
@@ -100,5 +105,6 @@ app.add_middleware(
 # 5.注册错误并处理
 register_exception_handlers(app)
 
-# 6.集成路由
+# 6.集成路由（VNC/CDP 反代挂在根路径：api 侧按 ws://<ip>:8080/vnc、http://<ip>:8080/cdp 访问）
 app.include_router(router, prefix="/api")
+app.include_router(proxy.router)

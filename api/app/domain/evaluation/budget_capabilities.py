@@ -55,6 +55,12 @@ PROFILES = {
 }
 
 
+_ANTHROPIC_REASONING = {
+    "thinking": {"type", "thinking", "signature"},
+    "redacted_thinking": {"type", "data"},
+}
+
+
 @dataclass(frozen=True)
 class RequestBound:
     tokens: int
@@ -85,7 +91,7 @@ class BudgetProfile(ImmutableModel):
             raise ValueError("budget_profile_identity_mismatch")
         return self
 
-    def bound(self, payload, *, output):
+    def bound(self, payload, *, output, reasoning_passthrough=False):
         provider, model, _, ceiling, maximum, source = PROFILES[self.profile]
         if type(output) is not int or not 0 < output <= maximum:
             raise ValueError("budget_output_bound_invalid")
@@ -164,7 +170,12 @@ class BudgetProfile(ImmutableModel):
                 if tool.get("type") != "function" or set(tool) - {"type", "function"}:
                     raise ValueError("budget_server_tools_forbidden")
             for message in payload.get("messages", ()):
-                if set(message) - {"role", "content", "name", "tool_calls", "tool_call_id"}:
+                keys = {"role", "content", "name", "tool_calls", "tool_call_id"}
+                if reasoning_passthrough and message.get("role") == "assistant":
+                    # Encrypted reasoning items, only for a declared passthrough model.
+                    keys.add("reasoning")
+                    self._openai_reasoning(message.get("reasoning", ()))
+                if set(message) - keys:
                     raise ValueError("budget_input_mode_unsupported")
                 content = message.get("content")
                 if (
@@ -198,13 +209,31 @@ class BudgetProfile(ImmutableModel):
                 or payload.get("max_tokens") != output
             ):
                 raise ValueError("budget_payload_bound_mismatch")
+            if "thinking" in payload:
+                thinking = payload["thinking"]
+                # Thinking tokens are part of max_tokens; the request bound is unchanged.
+                # Exactly two shapes: adaptive, or enabled with a fitting budget.
+                adaptive = thinking == {"type": "adaptive"}
+                budgeted = (
+                    isinstance(thinking, dict)
+                    and set(thinking) == {"type", "budget_tokens"}
+                    and thinking.get("type") == "enabled"
+                    and type(thinking.get("budget_tokens")) is int
+                    and 1024 <= thinking["budget_tokens"] < output
+                )
+                if not reasoning_passthrough or not (adaptive or budgeted):
+                    raise ValueError("budget_input_mode_unsupported")
             if any(
                 set(t) - {"name", "description", "input_schema", "cache_control"}
                 for t in payload.get("tools", ())
             ):
                 raise ValueError("budget_server_tools_forbidden")
-            for message in [*payload.get("messages", ()), {"content": payload.get("system", "")}]:
-                self._anthropic_content(message.get("content"))
+            for message in payload.get("messages", ()):
+                self._anthropic_content(
+                    message.get("content"),
+                    reasoning=reasoning_passthrough and message.get("role") == "assistant",
+                )
+            self._anthropic_content(payload.get("system", ""))
         else:
             if set(payload) - {
                 "contents",
@@ -271,20 +300,32 @@ class BudgetProfile(ImmutableModel):
             return False
         return True
 
+    @staticmethod
+    def _openai_reasoning(items):
+        if not isinstance(items, (list, tuple)) or any(
+            not isinstance(item, dict)
+            or set(item) != {"type", "id", "encrypted_content"}
+            or item["type"] != "reasoning"
+            or not isinstance(item["id"], str)
+            or not isinstance(item["encrypted_content"], str)
+            for item in items
+        ):
+            raise ValueError("budget_input_mode_unsupported")
+
     @classmethod
-    def _anthropic_content(cls, content):
+    def _anthropic_content(cls, content, *, reasoning=False):
         if isinstance(content, str) or content is None:
             return
         if not isinstance(content, (list, tuple)):
             raise ValueError("budget_input_mode_unsupported")  # noqa: TRY004 - unsupported wire mode
         for block in content:
-            if block.get("type") not in {
-                "text",
-                "tool_use",
-                "tool_result",
-                "thinking",
-                "redacted_thinking",
-            }:
+            kind = block.get("type")
+            if kind in _ANTHROPIC_REASONING:
+                # Signed reasoning only on a passthrough model's assistant turns.
+                if not reasoning or set(block) != _ANTHROPIC_REASONING[kind]:
+                    raise ValueError("budget_input_mode_unsupported")
+                continue
+            if kind not in {"text", "tool_use", "tool_result"}:
                 raise ValueError("budget_input_mode_unsupported")
             if block.get("type") == "tool_result":
                 cls._anthropic_content(block.get("content"))

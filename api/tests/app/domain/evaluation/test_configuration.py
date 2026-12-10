@@ -34,7 +34,7 @@ def test_rubric_defaults_all_anchors_and_conditional_reference_validation():
     from app.domain.evaluation.rubric import RubricDefinition, validate_references
 
     rubric = RubricDefinition(judge_config_version=uuid4())
-    assert len(rubric.dimensions) == 3
+    assert len(rubric.dimensions) == 5
     assert all(len(d.anchors) == 5 and all(d.anchors) for d in rubric.dimensions)
     no_reference = CaseRevision(
         case_key="one", input="question", applicable_dimensions=("completeness",)
@@ -139,3 +139,35 @@ def test_judge_configuration_cannot_select_agent_family():
 
     with pytest.raises(ValueError, match="judge_requires_ask"):
         ConfigSelection(model_id="m", purpose="evaluation_judge", mode="agent")
+
+
+def _suite_definition(**overrides):
+    from uuid import UUID
+
+    from app.domain.evaluation.configuration import SuiteDefinition, SuiteSettings
+
+    base = {
+        "dataset_version": UUID(int=1),
+        "config_versions": (UUID(int=2),),
+        "rubric_version": UUID(int=3),
+        "mode": "recorded",
+        "recording_versions": (UUID(int=4),),
+        "settings": SuiteSettings(token_budget=100),
+    }
+    return SuiteDefinition(**{**base, **overrides})
+
+
+def test_replay_full_requires_recordings_and_forbids_environment():
+    assert _suite_definition(mode="replay_full").mode == "replay_full"
+    with pytest.raises(ValueError, match="replay_full_recording_required"):
+        _suite_definition(mode="replay_full", recording_versions=())
+    with pytest.raises(ValueError, match="replay_full_environment_forbidden"):
+        _suite_definition(mode="replay_full", environment_version=uuid4())
+
+
+def test_replay_full_changes_fingerprint():
+    from app.domain.evaluation.configuration import digest
+
+    recorded = _suite_definition(mode="recorded").model_dump(mode="json")
+    replay = _suite_definition(mode="replay_full").model_dump(mode="json")
+    assert digest(recorded) != digest(replay)

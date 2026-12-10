@@ -11,6 +11,13 @@ from .exceptions import AppException
 logger = logging.getLogger(__name__)
 
 
+def _error_data(e: AppException) -> dict:
+    """只透出稳定的机器可读错误码（如 SHELL_COMMAND_NOT_STARTED），不回显其它异常数据。"""
+    if isinstance(e.data, dict) and isinstance(e.data.get("error_code"), str):
+        return {"error_code": e.data["error_code"]}
+    return {}
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppException)
     async def app_exception_handler(req: Request, e: AppException) -> JSONResponse:
@@ -18,7 +25,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         logger.error("AppException: %s", e.msg)
         return JSONResponse(
             status_code=e.status_code,
-            content=Response(code=e.status_code, msg=e.msg, data={}).model_dump(),
+            content=Response(code=e.status_code, msg=e.msg, data=_error_data(e)).model_dump(),
         )
 
     @app.exception_handler(HTTPException)

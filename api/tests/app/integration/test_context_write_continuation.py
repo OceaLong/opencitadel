@@ -13,6 +13,7 @@ from app.composition.kernel_runtime import build_execution_kernel_runtime
 from app.domain.models.tool_result import ToolResult
 from app.domain.services.tools.base import BaseTool, tool
 from app.domain.services.tools.capability_policy import EXTERNAL_WRITE
+from app.domain.services.tools.untrusted import unwrap_untrusted_text
 from app.infrastructure.execution.postgres_effect_store import PostgresEffectStore
 from app.infrastructure.execution.verified_run_loader import PostgresVerifiedRunLoader
 from tests.app.infrastructure.repositories.test_context_physical_dispatch import (
@@ -150,19 +151,29 @@ async def test_a02_approved_write_survives_restart_and_compaction_without_resend
         for _ in range(20):
             await tick(r.kernel)
             waiting = await state()
-            if waiting.pending_approval_id is not None:
+            if waiting.pending_approvals:
                 break
-        assert waiting.pending_approval_id is not None
+        assert len(waiting.pending_approvals) == 1
+        # This definition declares no round batches, so tool results are named
+        # in completion order: the approved write settles after every tool
+        # result already present while it waits for approval.
+        settled_tools = {
+            identity
+            for identity, generation, *_rest in waiting.activity_results
+            if (identity, "tool.call", generation) in waiting.requested_activities
+        }
+        r.responses.original_source = f"tool:{len(settled_tools)}"
+        pending = waiting.pending_approvals[0]
         assert writes == []
         async with r.api_uow() as work:
             subject_digest = await work.execution_usage.approval_subject(
-                r.scope, r.binding.run_id, waiting.pending_approval_id
+                r.scope, r.binding.run_id, pending.approval_id
             )
-        assert subject_digest == waiting.pending_approval_subject_digest
+        assert subject_digest == pending.subject_digest
         await r.command(
             "DecideApproval",
             {
-                "approval_id": str(waiting.pending_approval_id),
+                "approval_id": str(pending.approval_id),
                 "decision": "approved",
                 "actor_user_id": r.principal.user_id,
                 "expected_subject_digest": subject_digest,
@@ -189,7 +200,10 @@ async def test_a02_approved_write_survives_restart_and_compaction_without_resend
                     break
         finally:
             await redis.aclose()
-        assert current.status.value == "completed", current.activity_failure_codes
+        assert current.status.value == "completed", (
+            current.failure_code,
+            current.activity_failure_codes,
+        )
         assert len(writes) == 1
         assert len(current.effect_operations) == 1
         effect = current.effect_operations[0]
@@ -199,11 +213,15 @@ async def test_a02_approved_write_survives_restart_and_compaction_without_resend
         final = r.responses.main[-1]
         assert not final.get("tools")
         evidence = "\n".join(item.get("content", "") for item in final["messages"])
-        assert str(effect.spec.operation_id) in evidence
+        # The operation reaches the model by its Activity handle, not its id.
+        assert '"operation":"tool:' in evidence
+        assert str(effect.spec.operation_id) not in evidence
         assert effect.spec.contract_digest in evidence
         assert '"state":"applied"' in evidence
         late = next(item for item in final["messages"] if item.get("tool_call_id") == "read-11-1")
-        original = json.loads(json.loads(late["content"])["data"]["text"])
+        page, fenced = unwrap_untrusted_text(json.loads(late["content"])["data"]["text"])
+        assert fenced  # P4-07: original pages are fenced.
+        original = json.loads(page)
         assert original["data"] == {**writes[0], "receipt": "R-1931"}
         assert all(item.get("tool_call_id") != "read-0-0" for item in final["messages"])
         async with r.uow(r.auth) as work:

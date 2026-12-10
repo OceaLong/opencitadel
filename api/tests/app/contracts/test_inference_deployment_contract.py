@@ -59,6 +59,8 @@ EXPECTED_RELEASE_IMAGES = {
     "sandbox-broker",
     "ui",
     "sandbox",
+    # stdio MCP servers run in per-integration mcp-runner containers (P4-A22).
+    "mcp-runner",
     "ops-collector",
     "ops-actuator",
 }

@@ -9,6 +9,12 @@ from app.domain.models.integration_runtime import (
     MCPTransport,
     normalize_integration_tool_policies,
 )
+from app.domain.models.secret_ref import (
+    MASKED_SECRET_REF,
+    is_secret_ref,
+    looks_like_secret_ref,
+    validate_secret_ref_value,
+)
 from app.domain.models.tool_policy import ToolExecutionPolicy
 from app.domain.utils.secret_masking import mask_url
 from app.domain.utils.time_utils import utc_now
@@ -40,11 +46,23 @@ class MCPServerRecord(BaseModel):
     def validate_tool_policies(cls, value):
         return normalize_integration_tool_policies(value)
 
+    @field_validator("headers", "env")
+    @classmethod
+    def validate_secret_refs(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        # A value may be a ``secret://`` reference to integration_secrets.
+        for item in (value or {}).values():
+            validate_secret_ref_value(item)
+        return value
+
     @model_validator(mode="after")
     def validate_transport_fields(self) -> "MCPServerRecord":
         if self.transport in (MCPTransport.SSE, MCPTransport.STREAMABLE_HTTP):
             if not self.url:
                 raise ValueError("sse/streamable_http 模式必须提供 url")
+            if looks_like_secret_ref(self.url):
+                # A URL carrying credentials is stored whole as a secret reference.
+                validate_secret_ref_value(self.url)
+                return self
             parsed = urlparse(self.url.strip())
             if parsed.scheme not in ("http", "https"):
                 raise ValueError("MCP URL 必须以 http:// 或 https:// 开头")
@@ -55,7 +73,7 @@ class MCPServerRecord(BaseModel):
     def mask_secrets(self) -> "MCPServerRecord":
         masked = self.model_copy(deep=True)
         if masked.url:
-            masked.url = mask_url(masked.url)
+            masked.url = MASKED_SECRET_REF if is_secret_ref(masked.url) else mask_url(masked.url)
         if masked.headers:
             masked.headers = {k: _mask_value(v) for k, v in masked.headers.items()}
         if masked.env:
@@ -85,6 +103,8 @@ class A2AServerRecord(BaseModel):
 def _mask_value(value: Any) -> Any:
     if not isinstance(value, str) or not value:
         return value
+    if is_secret_ref(value):
+        return MASKED_SECRET_REF
     if len(value) <= 8:
         return "****"
     return value[:4] + "****" + value[-4:]

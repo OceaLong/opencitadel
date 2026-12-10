@@ -27,11 +27,14 @@ async def publish_completed_checkpoints(work, state, boundary, *, scope, objects
     ).all()
     done = {identity for identity, _ in published}
     revision = max((value + 1 for _, value in published), default=boundary.checkpoint_revision or 0)
-    for identity, generation, ref, _, _ in state.activity_results:
+    for identity, generation, ref, status, _ in state.activity_results:
         if (
             generation != state.retry_generation
             or (identity, activity_types.CONTEXT_PREPARE, generation)
             not in state.requested_activities
+            # A ready (or failed) prepare (formal result summary) is never a
+            # plan: loading it on every prepare read all earlier manifests.
+            or status in {"ready", "failed"}
         ):
             continue
         request_id = uuid5(state.run_id, f"context-checkpoint:{identity}")

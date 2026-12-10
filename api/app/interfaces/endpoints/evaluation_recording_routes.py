@@ -14,6 +14,10 @@ from app.domain.models.scope import WorkspaceContext
 from app.interfaces.auth_dependencies import get_workspace_context
 from app.interfaces.endpoints.evaluation_dataset_routes import DatasetRoute, authorize
 from app.interfaces.schemas.base import Response
+from app.interfaces.schemas.evaluation_dataset import (
+    RecordingCassetteSummary,
+    RecordingTrajectorySummary,
+)
 from app.interfaces.service_dependencies import get_recording_service
 
 router = APIRouter(
@@ -29,11 +33,18 @@ class CreateRecordingRequest(BaseModel):
     selections: tuple[RecordingSelection, ...] = Field(min_length=1, max_length=1000)
 
 
+class RerecordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(min_length=1, max_length=255)
+
+
 class RecordingResult(BaseModel):
     version_id: UUID
     revision: int
     slot_count: int
     tool_names: list[str]
+    trajectory: RecordingTrajectorySummary | None = None
+    cassette: RecordingCassetteSummary
 
 
 @router.get("", response_model=Response[RecordingPage])
@@ -87,6 +98,23 @@ async def create_recording(
             payload.run_id,
             payload.selections,
             request_id=payload.request_id,
+        ),
+    )
+
+
+@router.post("/{job_id}/rerecord", response_model=Response[RecordingJob], status_code=202)
+async def rerecord_recording(
+    job_id: UUID,
+    payload: RerecordRequest,
+    ctx: WorkspaceContext = Depends(get_workspace_context),
+    service: RecordingService = Depends(get_recording_service),
+):
+    """Re-run the recording's source case in recorded mode: real model calls, billed."""
+    authorize(ctx, True)
+    return Response(
+        code=202,
+        data=await service.rerecord(
+            ctx.scope, ctx.principal, job_id, request_id=payload.request_id
         ),
     )
 

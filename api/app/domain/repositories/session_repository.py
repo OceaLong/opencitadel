@@ -4,6 +4,7 @@ from typing import Protocol
 from app.domain.models.file import File
 from app.domain.models.scope import OwnerScope
 from app.domain.models.session import Session, SessionStatus
+from app.domain.models.skill import SkillBinding
 
 
 class SessionRepository(Protocol):
@@ -132,8 +133,9 @@ class SessionRepository(Protocol):
         operator_domains: list[str] | None = None,
         clear_model: bool = False,
         clear_skill: bool = False,
+        skill_bindings: list[SkillBinding] | None = None,
     ) -> None:
-        """更新会话级模型、Skill、思考模式与网络边界配置。"""
+        """更新会话级模型、Skill（skill_id 与 skill_bindings 同步写）、思考模式与网络边界配置。"""
         ...
 
     async def add_file(self, session_id: str, file: File) -> None:

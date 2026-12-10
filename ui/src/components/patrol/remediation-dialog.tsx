@@ -6,6 +6,7 @@ import { useTranslations } from "next-intl";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
+import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -30,11 +31,71 @@ import { patrolsApi } from "@/lib/api/patrols";
 import type {
   PatrolFinding,
   PatrolPackConfig,
+  PatrolRemediation,
   PatrolRemediationAction,
+  PatrolRemediationPlanPreview,
   PatrolRunDetail,
 } from "@/lib/api/types";
 
 type ProbeCheck = PatrolPackConfig["checks"][number];
+
+/**
+ * The Ops Actuator plan the remediation approval is bound to (P4-04): target,
+ * planned patch, impact summary and the first 12 characters of its digest, or
+ * a preview_unavailable badge when no usable plan exists.
+ */
+export function RemediationPlanCard({ plan }: { plan?: PatrolRemediationPlanPreview | null }) {
+  const t = useTranslations("patrol");
+  if (!plan || plan.status !== "ready" || !plan.plan_digest) {
+    return (
+      <div className="grid gap-2 rounded-lg border p-3 text-sm" data-testid="remediation-plan">
+        <div className="flex items-center gap-2">
+          <span className="font-medium">{t("remediation.plan.title")}</span>
+          <StatusBadge variant="warning" data-testid="preview-unavailable">
+            {t("remediation.plan.unavailable")}
+          </StatusBadge>
+        </div>
+        <p className="text-muted-foreground text-xs">{t("remediation.plan.unavailableHint")}</p>
+        {plan?.reason && (
+          <p
+            className="text-muted-foreground/80 font-mono text-[11px]"
+            data-testid="preview-reason"
+          >
+            {t("remediation.plan.unavailableReason", { reason: plan.reason })}
+          </p>
+        )}
+      </div>
+    );
+  }
+  const target = plan.target ?? {};
+  return (
+    <div className="grid gap-2 rounded-lg border p-3 text-sm" data-testid="remediation-plan">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium">{t("remediation.plan.title")}</span>
+        <span className="text-muted-foreground font-mono text-xs" title={plan.plan_digest}>
+          {t("remediation.plan.digest")}: {plan.plan_digest.slice(0, 12)}
+        </span>
+      </div>
+      <p className="text-xs">
+        <span className="text-muted-foreground">{t("remediation.plan.target")}: </span>
+        {String(target.kind ?? "")}/{String(target.workload ?? "")} ·{" "}
+        {String(target.namespace ?? "")} · {String(target.uid ?? "")}
+      </p>
+      {plan.impact_summary && (
+        <p className="text-xs">
+          <span className="text-muted-foreground">{t("remediation.plan.impact")}: </span>
+          {plan.impact_summary}
+        </p>
+      )}
+      <div className="grid gap-1">
+        <span className="text-muted-foreground text-xs">{t("remediation.plan.patch")}</span>
+        <pre className="bg-muted max-h-48 overflow-auto rounded p-2 font-mono text-xs">
+          {JSON.stringify(plan.planned_patch ?? {}, null, 2)}
+        </pre>
+      </div>
+    </div>
+  );
+}
 
 export function RemediationDialog({
   open,
@@ -59,9 +120,11 @@ export function RemediationDialog({
   const [workloadOverride, setWorkloadOverride] = useState("");
   const [impactConfirmed, setImpactConfirmed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [proposed, setProposed] = useState<PatrolRemediation | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    setProposed(null);
     setCheck(null);
     setAction("");
     setReplicas("1");
@@ -120,16 +183,43 @@ export function RemediationDialog({
         params,
         workload: workloadOverride.trim() || undefined,
       });
-      onOpenChange(false);
-      if (remediation.session_id) {
-        router.push(`/sessions/${remediation.session_id}`);
-      }
+      // Show the plan the approval is bound to before leaving for the session.
+      setProposed(remediation);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("remediation.errors.propose"));
     } finally {
       setSubmitting(false);
     }
   };
+
+  const openSession = () => {
+    onOpenChange(false);
+    if (proposed?.session_id) router.push(`/sessions/${proposed.session_id}`);
+  };
+
+  if (proposed) {
+    return (
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("remediation.dialog.title")}</DialogTitle>
+          </DialogHeader>
+          <div className="grid gap-4">
+            <p className="text-sm">{t("remediation.plan.proposed")}</p>
+            <RemediationPlanCard plan={proposed.plan_preview} />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => onOpenChange(false)}>
+              {t("actions.cancel")}
+            </Button>
+            <Button onClick={openSession} disabled={!proposed.session_id}>
+              {t("remediation.plan.openSession")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
+  }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

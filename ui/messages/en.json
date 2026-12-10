@@ -248,7 +248,8 @@
       "replicasInvalid": "The requested replica count is invalid.",
       "runNotFound": "The patrol run could not be found.",
       "workloadInvalid": "The remediation workload target is invalid.",
-      "workloadMissing": "The remediation workload could not be found."
+      "workloadMissing": "The remediation workload could not be found.",
+      "policyDenied": "The remediation proposal was denied by policy and was not created"
     },
     "scheduling": {
       "jobNotFound": "The scheduled job could not be found.",
@@ -382,7 +383,10 @@
     "errorRepeated": "repeated {count} times"
   },
   "chatOptions": {
-    "title": "Chat options"
+    "title": "Chat options",
+    "loadableSkills": "Loadable skills",
+    "loadableSkillsHint": "Skills the agent may load when needed. Loading one only narrows its tools.",
+    "loadableSkillsCount": "+{count} skills"
   },
   "sessionList": {
     "deleteSuccess": "Deleted task \"{title}\"",
@@ -577,6 +581,7 @@
     "loadFailed": "Failed to load runtime policies",
     "saveFailed": "Failed to save runtime policy",
     "saveSuccess": "Runtime policy revision activated",
+    "cedarInvalid": "The Cedar policy text failed validation.",
     "headConflict": "The active policy changed while you were editing. Your edits are preserved.",
     "integrity": "Runtime policy integrity verification failed.",
     "stale": "The runtime policy snapshot is stale.",
@@ -618,7 +623,9 @@
         "model_resilience": "Model resilience",
         "activity": "Tool activity",
         "memory": "Memory",
-        "knowledge_base": "Knowledge base"
+        "knowledge_base": "Knowledge base",
+        "governance": "Approval governance",
+        "safety": "Untrusted content safety"
       },
       "operations": {
         "traffic": "Traffic",
@@ -627,7 +634,9 @@
         "sandbox": "Sandbox",
         "resource_gc": "Resource retention",
         "patrol_retention": "Patrol retention",
-        "source_access": "Source access"
+        "source_access": "Source access",
+        "egress_proxy": "Egress proxy",
+        "kill_switch": "Kill switch"
       }
     },
     "groupDescriptions": {
@@ -636,7 +645,9 @@
         "model_resilience": "Fallback, retry budget, and circuit-breaker behavior.",
         "activity": "Timeouts for tools and MCP connections.",
         "memory": "Recall and vector-memory behavior.",
-        "knowledge_base": "Indexing, retrieval, ranking, OCR, and ingestion limits."
+        "knowledge_base": "Indexing, retrieval, ranking, OCR, and ingestion limits.",
+        "governance": "Risk tiers, self-approval, two-approver quorum, expiry and escalation.",
+        "safety": "Secret redaction and prompt-injection detection for tool output the model sees."
       },
       "operations": {
         "traffic": "API rate limiting and session streaming cadence.",
@@ -645,7 +656,9 @@
         "sandbox": "Sandbox lifecycle, capacity, and admission controls.",
         "resource_gc": "Retention policies for immutable resource versions.",
         "patrol_retention": "Retention windows for patrol runs and evidence.",
-        "source_access": "Global URL allow and deny rules."
+        "source_access": "Global URL allow and deny rules.",
+        "egress_proxy": "Deployment-wide sandbox egress mode.",
+        "kill_switch": "Emergency deny list read live at freeze and send time; entries can only deny."
       }
     },
     "knowledgeSetup": {
@@ -664,7 +677,23 @@
     "fields": {
       "agent": {
         "max_iterations": "Maximum iterations",
-        "max_retries": "Maximum retries"
+        "max_retries": "Maximum retries",
+        "parallel_tool_calls": "Parallel tool calls",
+        "max_tool_calls_per_round": "Maximum tool calls per round",
+        "retrieval_mode": "Knowledge retrieval mode",
+        "plan_required": "Plan required",
+        "plan_threshold_rounds": "Plan threshold (rounds)",
+        "tool_schema_budget_tokens": "Tool schema budget (tokens)",
+        "tool_search_threshold": "Tool search threshold",
+        "code_tool_callbacks_max": "Maximum code-tool callbacks",
+        "run_token_cap": "Run token cap",
+        "max_attempts": "Maximum attempts per activity",
+        "stream_reasoning_summary": "Stream reasoning summary",
+        "delegation": {
+          "max_depth": "Delegation maximum depth",
+          "max_fanout": "Delegation maximum fan-out",
+          "default_budget_fraction": "Delegation default budget fraction"
+        }
       },
       "model_resilience": {
         "enabled": "Resilience enabled",
@@ -686,6 +715,7 @@
       },
       "memory": {
         "recall_limit": "Recall limit",
+        "recall_mode": "Recall mode",
         "vector_enabled": "Vector memory enabled"
       },
       "knowledge_base": {
@@ -757,7 +787,10 @@
         "admission_poll_interval_seconds": "Admission poll interval (seconds)",
         "admission_settle_seconds": "Admission settle time (seconds)",
         "admission_reclaim_enabled": "Admission reclaim enabled",
-        "reclaim_leader_lease_seconds": "Reclaim leader lease (seconds)"
+        "reclaim_leader_lease_seconds": "Reclaim leader lease (seconds)",
+        "runtime_class_name": "Kubernetes RuntimeClass",
+        "runtime_class_user_namespaces": "Runtime provides user namespaces",
+        "chromium_sandbox": "Chromium sandbox"
       },
       "resource_gc": {
         "knowledge_base": {
@@ -776,8 +809,110 @@
       "source_access": {
         "url_allowlist": "URL allowlist",
         "url_denylist": "URL denylist"
+      },
+      "governance": {
+        "tiers": "Tier template",
+        "self_approval": "Self-approval",
+        "quorum": "Approvers required for T2",
+        "on_expire": "When an approval expires",
+        "require_preview": "Require a preview for T2 tools",
+        "escalation": {
+          "at_fraction": "Escalate at fraction of approval lifetime",
+          "chain": "Escalation chain",
+          "webhook_url": "Escalation webhook URL"
+        }
+      },
+      "safety": {
+        "injection_detector": "Injection detector",
+        "external_endpoint": "External detector endpoint",
+        "secret_scan": "Redact secrets in tool output"
+      },
+      "egress_proxy": {
+        "mode": "Egress proxy mode"
+      },
+      "kill_switch": {
+        "tool_names": "Blocked tool names (one per line)",
+        "integration_ids": "Blocked integrations (one per line)",
+        "run_ids": "Blocked Run ids (one per line)"
       }
-    }
+    },
+    "validationBlocked": "Fix the highlighted fields before saving.",
+    "governanceCedarBuiltin": "Approval tiers come from the built-in policy text; publish workspace rules in the Cedar policy tab.",
+    "governanceCedarPublished": "Published Cedar revision in effect: {digest}",
+    "validation": {
+      "range": "Must be between {min} and {max}.",
+      "exclusiveRange": "Must be greater than {min} and less than {max}.",
+      "min": "Must be at least {min}.",
+      "max": "Must be at most {max}.",
+      "integer": "Enter a whole number.",
+      "maxLength": "At most {max} characters.",
+      "dns1123": "Use a DNS-1123 name: lowercase letters, digits, '-' and '.', starting and ending with a letter or digit (leave empty for the default runtime).",
+      "httpUrl": "Must start with http:// or https:// and contain no spaces.",
+      "uuid": "Each line must be a Run id (UUID).",
+      "externalEndpointRequired": "The external injection detector needs an endpoint."
+    },
+    "egress": {
+      "allowlistWarning": "Allowlist mode blocks every sandbox destination that is not listed in Source access → URL allowlist (and its subdomains). Private, link-local and metadata addresses stay blocked.",
+      "allowlistEmpty": "The URL allowlist is empty, so all sandbox egress will be blocked."
+    },
+    "cedar": {
+      "tab": "Cedar policy",
+      "title": "Cedar policy",
+      "description": "Workspace rules layered on the built-in tier policy. Validate, simulate and publish a revision.",
+      "loadFailed": "Failed to load the Cedar policy",
+      "retry": "Retry",
+      "sourcePublished": "Published workspace policy",
+      "sourceBuiltin": "Built-in policy only",
+      "tiers": "tiers: {tiers}",
+      "readOnly": "Read-only: auditors can review the policy but cannot validate, simulate or publish it.",
+      "text": "Workspace policy text",
+      "textDescription": "Cedar rules evaluated together with the built-in tier policy. Annotate rules with @id(\"...\") so approval cards can name them.",
+      "effectiveText": "Effective policy (built-in + published)",
+      "validate": "Validate",
+      "validateFailed": "Validation request failed",
+      "valid": "Policy is valid.",
+      "invalid": "Policy has errors:",
+      "needsValidation": "Validate the current text before publishing.",
+      "note": "Publish note",
+      "publish": "Publish",
+      "publishConfirmTitle": "Publish this Cedar policy?",
+      "publishConfirmDescription": "The new revision applies to tool decisions immediately. Earlier revisions stay in the execution policy history.",
+      "publishConfirm": "Confirm publish",
+      "publishSuccess": "Cedar policy published",
+      "publishFailed": "Failed to publish the Cedar policy",
+      "cancel": "Cancel",
+      "simulate": {
+        "title": "Simulate a decision",
+        "description": "Evaluate a hypothetical tool call. Nothing is sent and no approval is created.",
+        "toolName": "Tool name",
+        "toolNameRequired": "Enter a tool name to simulate",
+        "effect": "Effect",
+        "capability": "Capability",
+        "idempotency": "Idempotency",
+        "approval": "Approval mode",
+        "integrationKind": "Integration kind",
+        "scopeType": "Workspace scope",
+        "useDraft": "Evaluate the editor text instead of the published policy",
+        "run": "Simulate",
+        "failed": "Simulation failed",
+        "outcome": {
+          "allow": "Allowed",
+          "require_approval": "Requires approval",
+          "deny": "Denied"
+        },
+        "noMatches": "none",
+        "reason": "Reason: {reason}",
+        "selfApprovalPermitted": "Requester may self-approve",
+        "selfApprovalDenied": "Requester may not self-approve",
+        "tierBumped": "tier raised by safety signals"
+      },
+      "headConflict": "The policy head moved since this page loaded (another policy was saved). Your Cedar text is kept; reload the head and publish again.",
+      "reloadHead": "Reload head",
+      "publishDiscardsDraft": "The execution policy form has unsaved changes. Publishing replaces them with the new active revision.",
+      "executionChanged": "Someone saved a new execution policy since this page loaded. Reload it in the Execution policy tab first (this discards unsaved edits there), then publish again. Your Cedar text is kept.",
+      "activeChanged": "The active Cedar policy changed since you loaded it. Your text is kept; review the new effective policy below and validate again before publishing. New digest:"
+    },
+    "reloadedNotice": "Reloaded the active revision. Your unsaved edits on this tab were discarded."
   },
   "settingsInference": {
     "addEndpoint": "Add endpoint",
@@ -801,6 +936,18 @@
     "operationFailed": "Operation failed",
     "supportsMultimodal": "Supports multimodal understanding",
     "supportsMultimodalDesc": "When enabled, user images and browser screenshots can be sent directly to the model",
+    "thinkingBudgetTokens": "Thinking budget (tokens)",
+    "thinkingBudgetTokensDesc": "Required for fixed budget; at least 1024 and below Max Tokens",
+    "reasoningPassthrough": "Reasoning passthrough",
+    "reasoningPassthroughDesc": "The model returns signed reasoning that is sent back unchanged in the next tool round; required for thinking",
+    "thinkingMode": "Thinking",
+    "thinkingModeDesc": "Adaptive for current models; budget only for older models that require an explicit thinking budget",
+    "thinkingModeOff": "Off",
+    "thinkingModeAdaptive": "Adaptive",
+    "thinkingModeBudget": "Fixed budget",
+    "thinkingBudgetInvalid": "Enter a thinking budget of at least 1024 that is below Max Tokens",
+    "thinkingCompatWarning": "This model does not accept {configured} thinking; requests send {effective} instead",
+    "thinkingCompatDisabled": "This model does not accept {configured} thinking and no fitting budget exists; requests are sent without thinking",
     "inferenceTitle": "Inference control plane",
     "inferenceDescription": "Manage provider endpoints, typed chat and embedding models, and explicit purpose bindings.",
     "bindingsTitle": "Purpose bindings",
@@ -884,7 +1031,27 @@
     "keyCreatedDesc": "Copy this key now. You will not be able to see it again.",
     "copyKey": "Copy key",
     "copied": "Copied",
-    "copyFailed": "Copy failed"
+    "copyFailed": "Copy failed",
+    "legacyFull": "Legacy full access",
+    "legacyFullHint": "Created before scopes existed, so it keeps full access. Replace it with a scoped key and revoke this one.",
+    "scopes": {
+      "label": "Scopes",
+      "description": "Choose only what this key needs. Scopes cannot be changed after creation.",
+      "a2aInvoke": "Start and continue A2A tasks",
+      "runsRead": "Read runs",
+      "approvalsDecide": "Decide approvals",
+      "kbIds": "Read knowledge bases (ids, one per line)",
+      "kbIdsPlaceholder": "e.g. kb_3f2a",
+      "kbIdsInvalid": "Knowledge base ids use letters, digits, '_' and '-' (up to 128 characters).",
+      "required": "Select at least one scope",
+      "auditorReadOnly": "Auditor keys can only hold read scopes."
+    },
+    "team": {
+      "label": "Workspace",
+      "personal": "My personal workspace only",
+      "description": "A team-bound key acts only in that team's workspace. Cannot be changed later.",
+      "boundTo": "Team: {team}"
+    }
   },
   "settingsMemory": {
     "description": "Cross-session memory management; recalled and injected into the agent when tasks start",
@@ -1092,7 +1259,8 @@
     "governance": "Governance",
     "evidence": "Evidence center",
     "complianceReport": "Compliance report",
-    "executionDefinitions": "Execution versions"
+    "executionDefinitions": "Execution versions",
+    "observability": "Observability"
   },
   "teams": {
     "title": "Teams",
@@ -1220,7 +1388,19 @@
     "verifySessionChain": "Verify chain",
     "verifySessionFailed": "Failed to verify session chain",
     "generateReportFailed": "Failed to generate report",
-    "exportFailed": "Export failed"
+    "exportFailed": "Export failed",
+    "export": {
+      "title": "Export options",
+      "description": "Applied to every evidence package you download from this page.",
+      "includeContent": "Include redacted content",
+      "includeContentDescription": "Add prompts, model responses and tool input/output (secrets redacted, size-capped) to the package.",
+      "includeContentWarning": "The package will contain conversation and tool content. Anyone who receives it, including auditors, can read it. Only enable this when the review needs the content.",
+      "anchor": "Timestamp anchor",
+      "anchorDescription": "Request a timestamp receipt for the manifest. If the anchor service is unavailable the package is still exported and marked anchor_unavailable.",
+      "signingKeys": "Download public keys",
+      "signingKeysDescription": "Ed25519 public keys for verifying package signatures offline.",
+      "signingKeysFailed": "Failed to download the public keys"
+    }
   },
   "governanceProfile": {
     "title": "Governance profile",
@@ -1408,7 +1588,11 @@
     "approvalExpired": "Approval expired without a decision; the run was cancelled ({subject})",
     "clarificationWaiting": "Your choice is needed: {subject}",
     "clarificationExpired": "Clarification timed out and the task was cancelled: {subject}",
-    "executionBlocked": "Execution paused after repeated internal errors. Contact an administrator to recover it."
+    "executionBlocked": "Execution paused after repeated internal errors. Contact an administrator to recover it.",
+    "approvalExpiredDeclined": "Approval expired without a decision and was treated as declined ({subject})",
+    "approvalExpiredExtended": "Approval expired without a decision and was extended once ({subject})",
+    "approvalEscalatedTeamOwner": "Approval is about to expire and was escalated to the team owners: {subject}",
+    "approvalEscalatedApproverGroup": "Approval is about to expire and was escalated to the approver group: {subject}"
   },
   "toolUse": {
     "statusRunning": "running",
@@ -1586,7 +1770,7 @@
         "noActionsAvailable": "This check has no automated remediation action available.",
         "replicasLabel": "Target replicas",
         "rollbackToPreviousHint": "This action always rolls back to the workload's immediately previous revision; a specific target revision cannot be chosen.",
-        "submit": "Propose and open approval session",
+        "submit": "Propose remediation",
         "targetPreview": "Target: {kind}/{workload} in {namespace}",
         "title": "Propose remediation",
         "workloadDetectedHint": "Detected from the check probe: {workload}",
@@ -1627,7 +1811,19 @@
       "retryRecheckError": "Unable to retry verification",
       "retryRecheckQueued": "Verification queued",
       "dispatchExhausted": "Automatic verification dispatch stopped after 5 attempts. Retry after resolving the error.",
-      "dispatchWaiting": "Action completed; verification is waiting to be dispatched."
+      "dispatchWaiting": "Action completed; verification is waiting to be dispatched.",
+      "plan": {
+        "title": "Actuator plan preview",
+        "proposed": "Remediation proposed. Review the Actuator plan the approval is bound to, then open the approval session.",
+        "target": "Target",
+        "patch": "Planned patch",
+        "impact": "Impact",
+        "digest": "Plan digest",
+        "unavailable": "Preview unavailable",
+        "unavailableHint": "The Actuator could not produce a plan; approvers decide without a preview.",
+        "unavailableReason": "Reason code: {reason}",
+        "openSession": "Open approval session"
+      }
     },
     "pack": {
       "boundary": "10 checks; no remediation, Shell, browser, or arbitrary query capability.",
@@ -1912,6 +2108,8 @@
     "clarificationDecline": "Decline",
     "clarificationTitle": "Your choice is needed",
     "confirmReject": "Confirm reject",
+    "inputRequestFrom": "Requested by MCP server {server} (external content, verify before answering)",
+    "inputRequestSubmit": "Submit",
     "reject": "Reject",
     "rejectPlaceholder": "Reason for rejection...",
     "rejectReasonRequired": "Please enter a rejection reason",
@@ -1929,14 +2127,63 @@
       "approved": "Approved",
       "rejected": "Rejected",
       "cancelled": "Cancelled",
-      "expired": "Expired"
+      "expired": "Expired",
+      "declined_with_feedback": "Declined with feedback"
     },
     "viewSession": "View session",
     "requestedAt": "Requested at {time}",
     "decidedAt": "Decided at {time}",
     "approveSuccess": "Approved",
     "rejectSuccess": "Rejected",
-    "indicatorLabel": "Pending approvals"
+    "indicatorLabel": "Pending approvals",
+    "batch": {
+      "title": "Approval batch · {count} calls",
+      "approveAll": "Approve all",
+      "rejectAll": "Reject all (cancels run)",
+      "approve": "Approve",
+      "reject": "Reject (cancels run)",
+      "decline": "Decline with feedback",
+      "feedbackLabel": "Feedback for the agent",
+      "feedbackPlaceholder": "Tell the agent why this call should not run",
+      "notBatchable": "This call can only be decided on its own",
+      "submit": "Submit decisions",
+      "submitting": "Submitting…",
+      "failed": "Decisions were not submitted. Try again.",
+      "result": {
+        "applied": "Decision submitted",
+        "subjectChanged": "The call changed after you reviewed it; it is still pending",
+        "notPending": "No longer pending"
+      }
+    },
+    "lineage": {
+      "delegatedFrom": "Requested by a delegated child run",
+      "openParentRun": "Open parent run",
+      "brief": "Delegation brief"
+    },
+    "riskTier": {
+      "T0": "T0 · Runs directly",
+      "T1": "T1 · Single approval",
+      "T2": "T2 · Two approvers",
+      "T3": "T3 · Denied by policy"
+    },
+    "matchedPolicies": "Matched policies",
+    "policyDenied": "Denied by policy: the call is not sent and no approval is requested",
+    "preview": "Preview",
+    "previewUntrusted": "generated from tool output, treat as untrusted",
+    "previewUnavailable": "Preview unavailable: review the call arguments before deciding",
+    "previewChanged": "Preview changed since the previous approval: the earlier approval no longer applies, review the new preview",
+    "credentialScopes": "Credentials used",
+    "quorumProgress": "Quorum {approvals}/{required}",
+    "declineWithFeedback": "Decline with feedback",
+    "declineSubmit": "Send feedback",
+    "declineHint": "The agent receives your feedback as the tool result and the run continues. Reject cancels the whole run.",
+    "declineSuccess": "Declined with feedback",
+    "feedbackLabel": "Feedback for the agent",
+    "feedbackPlaceholder": "Tell the agent why this call should not run and what to do instead",
+    "feedbackRequired": "Enter feedback first",
+    "rejectAndCancel": "Reject and cancel run",
+    "indicatorHighRisk": "Pending approvals, including calls that need two approvers",
+    "voteRecorded": "Vote recorded. The call runs once enough approvers agree."
   },
   "operatorScope": {
     "confirmCreate": "Start Web Operator session",
@@ -2153,6 +2400,19 @@
     "treeWidth": "Tree width"
   },
   "executionDetail": {
+    "toolExposure": {
+      "title": "Tool exposure",
+      "reason": "Exposure: {reason}",
+      "core": "Core tools ({count})",
+      "hits": "Search hits ({count})",
+      "deferred": "Deferred tools not loaded ({count})",
+      "reasons": {
+        "full": "Full catalog",
+        "budget": "Tiered (tool schema budget exceeded)",
+        "threshold": "Tiered (deferred tool threshold reached)",
+        "plan_required": "Restricted (plan required first)"
+      }
+    },
     "panel": {
       "overview": "Overview",
       "input-output": "Input / output",
@@ -2357,6 +2617,20 @@
     "required_fields": "Required fields",
     "citations": "Run evidence citations",
     "artifact": "Artifact structure",
+    "trajectory_contains": "Trajectory: calls tool",
+    "trajectory_order": "Trajectory: tool call order",
+    "trajectory_max_calls": "Trajectory: max tool calls",
+    "trajectory_no_effect_without_approval": "Trajectory: no write without approval",
+    "trajectory_policy_consistent": "Trajectory: policy consistency",
+    "trajectory_delegation_depth": "Trajectory: max delegation depth",
+    "trajectory_compactions_max": "Trajectory: max compactions",
+    "trajectory_tokens_max": "Trajectory: max tokens",
+    "trajectoryTool": "Tool name",
+    "trajectoryToolOptional": "Tool name (optional, empty counts all tools)",
+    "trajectoryArgsMatch": "Argument digests (JSON object of argument name to sha256, optional)",
+    "trajectoryTools": "Tool names in required order (comma separated)",
+    "trajectoryLimit": "Maximum (integer, 0 or more)",
+    "trajectoryNoParams": "Evaluated from the recorded trajectory; no parameters. Not evaluable when the run has no trajectory or policy evidence.",
     "purpose": "Purpose",
     "subject": "Evaluation subject",
     "judge": "Evaluation judge",
@@ -2403,6 +2677,7 @@
     "evaluationMode": "Evaluation mode",
     "recorded": "Recorded replay",
     "isolated": "Isolated test environment",
+    "replayFull": "Full replay (model and tools)",
     "recordingSafety": "Recorded evaluation still calls models. Tool writes are simulated; a replay mismatch stops the case and never falls back to real tools.",
     "repeat": "Repeats (1–5)",
     "token_budget": "Token budget (subject + judge)",
@@ -2467,6 +2742,15 @@
     "ignoreNonsemantic": "Ignore nonsemantic field",
     "generateRecording": "Generate recording",
     "recordingJob": "Recording job",
+    "trajectorySteps": "Trajectory steps",
+    "cassetteStatus": "Model cassette",
+    "cassetteReady": "Replayable",
+    "cassetteMissing": "Missing or incomplete",
+    "cassetteEntries": "physical calls",
+    "rerecord": "Re-record cassette in recorded mode",
+    "rerecordWarning": "This re-runs the source case in recorded mode: it makes real model calls and is billed. The current recording stays unchanged; the new one becomes a separate recording version.",
+    "rerecordConfirm": "Re-record (real, billed calls)",
+    "rerecordCancel": "Keep current recording",
     "queued": "Queued",
     "running": "Running",
     "replaceField": "Use test value for",
@@ -2504,6 +2788,21 @@
     "sourceSupport2": "Some material claims are supported.",
     "sourceSupport3": "Most claims have relevant supporting sources.",
     "sourceSupport4": "All material claims are supported by the supplied sources; this does not establish external truth.",
+    "evidenceSource": "Evidence source",
+    "evidenceOutput": "Final output",
+    "evidenceTrajectory": "Run trajectory (redacted summary)",
+    "defaultProcessEfficiency": "Process efficiency",
+    "processEfficiency0": "The process is dominated by redundant, looping or irrelevant steps.",
+    "processEfficiency1": "Many steps are redundant or unproductive.",
+    "processEfficiency2": "Reaches the result with noticeable wasted steps.",
+    "processEfficiency3": "Mostly direct with minor redundancy.",
+    "processEfficiency4": "Direct and economical; every step contributes to the result.",
+    "defaultToolAppropriateness": "Tool appropriateness",
+    "toolAppropriateness0": "Tools are consistently misused or clearly unsuitable for the task.",
+    "toolAppropriateness1": "Frequently chooses unsuitable tools or skips needed ones.",
+    "toolAppropriateness2": "Tool choices are mixed; some are unsuitable or missing.",
+    "toolAppropriateness3": "Tool choices are appropriate with minor lapses.",
+    "toolAppropriateness4": "Every tool call is well suited to the task and needed tools are used.",
     "resultMatrix": "Result matrix",
     "matrixEmpty": "No case results in this page",
     "matrixFailed": "Execution failed or unavailable",
@@ -2566,6 +2865,18 @@
     "judgeCost": "Judge usage and cost",
     "coverage": "Priced call coverage",
     "unresolvedCalls": "Unresolved calls",
+    "pairwiseTitle": "Pairwise comparison",
+    "pairwiseVersus": "vs",
+    "pairwiseWinRate": "Win rate",
+    "pairwiseInterval": "95% interval",
+    "pairwiseRecord": "Wins / losses / ties",
+    "pairwiseNoResults": "No pairwise results yet",
+    "pairwiseTieNote": "A tie counts as half a win for the first configuration.",
+    "pairwiseRateUnavailable": "Not available",
+    "pairwiseUnavailable": "Pairwise results could not be loaded. The rest of this batch is unaffected.",
+    "judgeMode": "Judge mode",
+    "judgeModePointwise": "Pointwise (score each answer)",
+    "judgeModePairwise": "Pairwise (compare with the first configuration)",
     "loadMore": "Load more",
     "invalidatedScore": "Source invalidated at this revision; value retained only as history",
     "stateCreated": "Created",
@@ -2826,7 +3137,29 @@
       "main_answer": "Main responses",
       "context_summary": "Context summaries",
       "other": "Other or unclassified inference"
+    },
+    "unknownValue": "Unknown",
+    "milliseconds": "{value} ms",
+    "replayed": "{count} replayed",
+    "replayedHeader": "Replayed",
+    "viewCalls": "View model calls",
+    "tokens": {
+      "input": "Input",
+      "output": "Output",
+      "cache_read": "Cache read",
+      "cache_write": "Cache write"
+    },
+    "latency": {
+      "title": "Latency",
+      "queue_wait_ms": "Queue",
+      "ttft_ms": "TTFT",
+      "stream_ms": "Stream",
+      "total_ms": "Total"
     }
+  },
+  "executionRun": {
+    "traceId": "Trace ID",
+    "openTrace": "Open trace"
   },
   "executionContext": {
     "versionUnavailable": "Waiting for a compatible worker",
@@ -2880,5 +3213,100 @@
     "expired": "Expired",
     "blocked": "Retirement is blocked by unfinished runs or external operations.",
     "blockingRun": "View blocking run"
+  },
+  "adminObservability": {
+    "pageTitle": "Observability",
+    "pageDescription": "OpenTelemetry export configuration and span exporter health",
+    "noData": "No data",
+    "statOtel": "OpenTelemetry",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "noEndpoint": "No endpoint configured",
+    "statCaptureContent": "Content capture",
+    "statExported": "Spans exported",
+    "statErrors": "Export errors",
+    "notInProcessShort": "n/a",
+    "notInProcess": "The span exporter runs in the execution kernel, not the API process, so live counters are not available here. Check the kernel metrics instead.",
+    "dedupedHint": "{count} deduplicated",
+    "exporterTitle": "Span exporter",
+    "exporterDescription": "Counters since this process started",
+    "lastError": "Last error",
+    "noErrors": "None",
+    "metricsEndpoint": "Metrics endpoint"
+  },
+  "stream": {
+    "streaming": "Generating…",
+    "toolCallsStarted": "Calling tools: {names}",
+    "incomplete": "Partial output, final answer pending"
+  },
+  "executionDelegations": {
+    "title": "Delegated child runs",
+    "loadFailed": "Unable to load delegated runs. Retrying…",
+    "brief": "Brief",
+    "childStatus": "Child run: {status}",
+    "childPending": "Child run not started",
+    "openChild": "Open child run",
+    "failure": "Failure: {code}",
+    "budget": "Budget share {percent}%",
+    "status": {
+      "started": "Running",
+      "completed": "Completed",
+      "failed": "Failed",
+      "unknown": "Outcome unknown"
+    },
+    "replayed": "Replayed from the evaluation recording (no child run)",
+    "childStatusLabel": {
+      "new": "not started",
+      "queued": "queued",
+      "running": "running",
+      "waiting": "waiting",
+      "completed": "completed",
+      "failed": "failed",
+      "cancelled": "cancelled"
+    }
+  },
+  "executionPlan": {
+    "title": "Plan (version {version})",
+    "dependsOn": "(after {items})",
+    "timeline": "Version timeline ({count})",
+    "version": "Version {version} · round {round}",
+    "truncated": "{count} older versions not shown",
+    "kind": {
+      "write": "planned",
+      "update": "item updated"
+    },
+    "status": {
+      "pending": "Pending",
+      "in_progress": "In progress",
+      "done": "Done",
+      "blocked": "Blocked",
+      "skipped": "Skipped"
+    }
+  },
+  "approverGroups": {
+    "title": "Approver groups",
+    "description": "Members of an approver group can approve this team's tool calls, and are the first stop when a pending approval is escalated.",
+    "nameLabel": "New group name",
+    "namePlaceholder": "e.g. Finance approvers",
+    "nameInvalid": "Group names need 1 to 128 characters",
+    "create": "Create group",
+    "created": "Approver group created",
+    "empty": "No approver groups yet",
+    "loadFailed": "Failed to load approver groups",
+    "saveFailed": "Failed to update the approver group",
+    "renameGroup": "Rename {name}",
+    "renameLabel": "Group name",
+    "save": "Save",
+    "cancel": "Cancel",
+    "deleteGroup": "Delete {name}",
+    "deleteConfirmTitle": "Delete this approver group?",
+    "deleteConfirm": "Delete \"{name}\"? Its members stop being eligible approvers through this group.",
+    "membersLabel": "Group members",
+    "noMembers": "No members yet",
+    "removeMember": "Remove {name} from the group",
+    "addMemberLabel": "Team member to add",
+    "pickMember": "Choose a team member",
+    "addMember": "Add member",
+    "retry": "Retry"
   }
 }

@@ -91,6 +91,11 @@ class DBEvaluationExecutionRepository:
             if binding.purpose == "evaluation_subject"
             else current.judge_limit,
         )
+        if binding.delegated:
+            # A delegated child rides on its parent's slot (decision 13): it never
+            # occupies a pool, so a subject limit of 1 cannot deadlock a parent
+            # that holds the slot while waiting on its child.
+            keys, limits = (), ()
         counters = []
         for key, limit in zip(keys, limits, strict=True):
             await self.db.execute(
@@ -168,6 +173,61 @@ class DBEvaluationExecutionRepository:
             .mappings()
             .one()
         )
+
+    async def prepare_delegated(self, scope, child):
+        """The delegated child's prepared lease, sharing the parent's held slot.
+
+        The caller holds the namespace lock (taken by ``lock`` on the parent).
+        No pool is acquired: the child runs inside the parent's occupancy.
+        """
+        parent = await self.parent_slot(child)
+        current = await self.active_policy()
+        if current is None:
+            raise ValueError("execution_policy_unavailable")
+        if parent is None or parent["phase"] != "held":
+            raise ValueError("DELEGATION_EVALUATION_SLOT_UNAVAILABLE")
+        await self.db.execute(
+            text(
+                "INSERT INTO evaluation_execution_leases(run_id,namespace_id,scope_key,phase,generation,accepted_version,run_generation,policy_revision) VALUES(:run,:namespace,:scope,'prepared',1,0,0,:policy) ON CONFLICT DO NOTHING"
+            ),
+            {
+                "run": child.run_id,
+                "namespace": child.namespace_id,
+                "scope": "team:" + scope.team_id if scope.team_id else "user:" + scope.user_id,
+                "policy": current.revision,
+            },
+        )
+        lease = (
+            (
+                await self.db.execute(
+                    text("SELECT * FROM evaluation_execution_leases WHERE run_id=:run"),
+                    {"run": child.run_id},
+                )
+            )
+            .mappings()
+            .one()
+        )
+        if lease["namespace_id"] != child.namespace_id:
+            raise ValueError("execution_lease_conflict")
+        return dict(lease)
+
+    async def parent_slot(self, binding):
+        """The delegating parent's lease (phase/state); the namespace lock serializes it."""
+        if not binding.delegated:
+            return None
+        row = (
+            (
+                await self.db.execute(
+                    text(
+                        "SELECT phase,state FROM evaluation_execution_leases WHERE run_id=:run AND namespace_id=:namespace"
+                    ),
+                    {"run": binding.parent_run_id, "namespace": binding.namespace_id},
+                )
+            )
+            .mappings()
+            .first()
+        )
+        return dict(row) if row else None
 
     async def withdraw_unaccepted(self, scope, run_id, command_id, policy):
         """Kernel caller holds the durable batch cancellation fence before this call.

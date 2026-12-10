@@ -203,7 +203,7 @@ export const sessionApi = {
 
   decideApproval: async (
     approvalId: string,
-    decision: "approved" | "rejected",
+    decision: "approved" | "rejected" | "declined_with_feedback",
     feedback = "",
     options?: RequestOptions,
   ): Promise<{ run_id: string; approval_id: string; decision: string }> => {

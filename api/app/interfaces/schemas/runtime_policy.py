@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.application.services.runtime_policy_service import CurrentCedarPolicy
 from app.domain.runtime_policy import (
     ActiveExecutionPolicy,
     ActiveOperationsPolicy,
@@ -16,6 +18,7 @@ from app.domain.runtime_policy import (
     OperationsPolicyRevision,
     RuntimePolicyHead,
 )
+from app.domain.services.policy.model import PolicyDecision
 
 
 class _ClosedModel(BaseModel):
@@ -135,15 +138,79 @@ class OperationsPolicyRevisionListResponse(_ClosedModel):
     offset: int
 
 
+class CedarPolicyTextRequest(_ClosedModel):
+    # Byte limit (256 KiB) and syntax are enforced by validation, which reports
+    # them as structured errors rather than a request-shape failure.
+    text: str
+
+
+class PublishCedarPolicyRequest(_MutationRequest):
+    text: str
+
+
+class CedarValidationResponse(_ClosedModel):
+    valid: bool
+    errors: list[str]
+
+
+class CurrentCedarPolicyResponse(_ClosedModel):
+    source: Literal["builtin", "published"]
+    tiers: Literal["baseline", "template"]
+    # Editable published workspace text; null while only the built-in text applies.
+    workspace_text: str | None
+    # Read-only: built-in text of ``tiers`` followed by the workspace text.
+    effective_text: str
+    digest: str
+    schema_digest: str
+    created_by: str | None
+    note: str | None
+    created_at: datetime | None
+
+    @classmethod
+    def from_domain(cls, current: CurrentCedarPolicy) -> CurrentCedarPolicyResponse:
+        revision = current.revision
+        return cls(
+            source=current.source,
+            tiers=current.tiers,
+            workspace_text=current.workspace_text,
+            effective_text=current.effective_text,
+            digest=current.digest,
+            schema_digest=current.schema_digest,
+            created_by=revision.created_by if revision else None,
+            note=revision.note if revision else None,
+            created_at=revision.created_at if revision else None,
+        )
+
+
+class PolicyDecisionResponse(_ClosedModel):
+    outcome: Literal["allow", "require_approval", "deny"]
+    tier: Literal["T0", "T1", "T2", "T3"]
+    reason: str | None
+    matched_policy_ids: list[str]
+    policy_revision_digest: str
+    policy_input_digest: str
+    self_approval_permitted: bool
+    tier_bumped_by_safety: bool
+
+    @classmethod
+    def from_domain(cls, decision: PolicyDecision) -> PolicyDecisionResponse:
+        return cls.model_validate(decision.model_dump(mode="json"))
+
+
 __all__ = [
     "ActiveExecutionPolicyResponse",
     "ActiveOperationsPolicyResponse",
+    "CedarPolicyTextRequest",
+    "CedarValidationResponse",
     "CreateExecutionPolicyRevisionRequest",
     "CreateOperationsPolicyRevisionRequest",
+    "CurrentCedarPolicyResponse",
     "ExecutionPolicyRevisionListResponse",
     "ExecutionPolicyRevisionResponse",
     "OperationsPolicyRevisionListResponse",
     "OperationsPolicyRevisionResponse",
+    "PolicyDecisionResponse",
+    "PublishCedarPolicyRequest",
     "RestorePolicyRevisionRequest",
     "RuntimePolicyHeadResponse",
 ]

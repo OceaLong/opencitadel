@@ -8,7 +8,45 @@ metadata:
 data:
   # Sourced verbatim from deploy/squid/squid.conf so the K8s egress policy
   # stays identical to the compose sandbox-egress proxy (private-range/metadata
-  # blacklist + Safe_ports, then allow). Update both copies together.
+  # blacklist + Safe_ports, then the allowlist include). Update both copies
+  # together; entrypoint.sh likewise mirrors deploy/squid/entrypoint.sh.
   squid.conf: |-
 {{ .Files.Get "files/squid/squid.conf" | indent 4 }}
+  entrypoint.sh: |-
+{{ .Files.Get "files/squid/entrypoint.sh" | indent 4 }}
+---
+{{- $mode := .Values.egressProxy.mode | default "denylist" }}
+{{- if not (has $mode (list "denylist" "allowlist")) }}
+{{- fail "egressProxy.mode must be denylist or allowlist" }}
+{{- end }}
+{{- $name := printf "%s-egress-proxy-allowlist" (include "opencitadel.fullname" .) }}
+{{- $managed := and .Values.rbac.create (.Values.egressProxy.allowlist | default dict).managedByApi }}
+{{- $existing := dict }}
+{{- if $managed }}
+{{- $existing = (lookup "v1" "ConfigMap" .Release.Namespace $name) | default dict }}
+{{- end }}
+# Deployment-global egress include, mounted as a directory (not subPath) at
+# /etc/squid/opencitadel.d so updates propagate; the proxy entrypoint polls it
+# and reconfigures Squid on change. With managedByApi the API owns the content
+# (Operations Policy egress_proxy.mode) and upgrades keep what it wrote.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/component: egress-proxy
+data:
+  {{- if and $existing ($existing.data | default dict) (hasKey ($existing.data | default dict) "allowlist.conf") }}
+  allowlist.conf: {{ index $existing.data "allowlist.conf" | quote }}
+  {{- else if eq $mode "allowlist" }}
+  allowlist.conf: |
+    # opencitadel-egress-policy mode=allowlist version=0
+    # Helm seed: deny everything until the API publishes the allowlist.
+    http_access deny all
+  {{- else }}
+  allowlist.conf: |
+    # opencitadel-egress-policy mode=denylist version=0
+    # Helm seed: destinations not denied by squid.conf are allowed.
+    http_access allow all
+  {{- end }}
 {{- end }}

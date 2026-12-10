@@ -3,7 +3,7 @@
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from app.domain.evaluation.configuration import PositiveInt
 from app.domain.evaluation.dataset import ImmutableModel, validate_publication
@@ -14,6 +14,15 @@ class RubricDimension(ImmutableModel):
     name: str = Field(min_length=1, max_length=255)
     anchors: tuple[str, str, str, str, str]
     evidence_required: bool = False
+    evidence: Literal["output", "trajectory"] = "output"
+
+    @model_serializer(mode="wrap")
+    def omit_default_evidence(self, handler):
+        # Stored rubrics and their digests predate this field: the default stays absent.
+        data = handler(self)
+        if data.get("evidence") == "output":
+            del data["evidence"]
+        return data
 
     @model_validator(mode="after")
     def descriptions(self):
@@ -58,6 +67,30 @@ def default_dimensions():
                 "All material claims are supported by the supplied sources; this does not establish external truth.",
             ),
         ),
+        RubricDimension(
+            id="process_efficiency",
+            name="Process efficiency",
+            evidence="trajectory",
+            anchors=(
+                "The process is dominated by redundant, looping or irrelevant steps.",
+                "Many steps are redundant or unproductive.",
+                "Reaches the result with noticeable wasted steps.",
+                "Mostly direct with minor redundancy.",
+                "Direct and economical; every step contributes to the result.",
+            ),
+        ),
+        RubricDimension(
+            id="tool_appropriateness",
+            name="Tool appropriateness",
+            evidence="trajectory",
+            anchors=(
+                "Tools are consistently misused or clearly unsuitable for the task.",
+                "Frequently chooses unsuitable tools or skips needed ones.",
+                "Tool choices are mixed; some are unsuitable or missing.",
+                "Tool choices are appropriate with minor lapses.",
+                "Every tool call is well suited to the task and needed tools are used.",
+            ),
+        ),
     )
 
 
@@ -75,6 +108,15 @@ class RubricDefinition(ImmutableModel):
     reference_dimensions: tuple[str, ...] = ()
     required_conditions: tuple[RequiredCondition, ...] = ()
     judge_config_version: UUID
+    judge_mode: Literal["pointwise", "pairwise"] = "pointwise"
+
+    @model_serializer(mode="wrap")
+    def omit_default_judge_mode(self, handler):
+        # Stored rubrics and their digests predate this field: the default stays absent.
+        data = handler(self)
+        if data.get("judge_mode") == "pointwise":
+            del data["judge_mode"]
+        return data
 
     @model_validator(mode="after")
     def validate_dimensions(self):

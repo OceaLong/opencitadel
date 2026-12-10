@@ -23,6 +23,8 @@ from app.application.execution.orchestrator import CommandResult
 from app.application.execution.progress import ActivityProgressRecord, ActivityProgressSink
 from app.application.execution.run_context import RunContextSource, RunContextUnavailableError
 from app.application.ports.inference_dispatch import activity_lease_context
+from app.application.ports.observability import GovernanceCounter
+from app.application.ports.trace_context import RootRunResolver, resolve_root_run_id
 from app.domain.evaluation.errors import ReplayMismatch
 from app.domain.execution.activity import (
     ActivityClaim,
@@ -33,12 +35,64 @@ from app.domain.execution.activity import (
 from app.domain.execution.commands import CommandContext, RegisteredCommand
 from app.domain.execution.context import RunExecutionContext
 from app.domain.execution.definition import DefinitionIntegrityError, DefinitionUnavailable
+from app.domain.execution.trace_identity import SpanKind, span_id_for, trace_id_for
 from app.domain.models.scope import OwnerScopeType
 from app.domain.runtime_policy.errors import RuntimePolicyIntegrityError
+from app.domain.services.tools.credential_patterns import redact_credentials
 from core.otel import get_tracer
 
 logger = logging.getLogger(__name__)
 _tracer = get_tracer("opencitadel.execution.activity")
+_CREDENTIAL_REDACTIONS = GovernanceCounter("credential_redactions_total")
+
+
+def _redacted(value, *, surface: str):
+    """P4-06: credential spans never reach an event or the public feed."""
+    redacted, kinds = redact_credentials(value)
+    for kind in kinds:
+        _CREDENTIAL_REDACTIONS.add(1, {"surface": surface, "kind": kind})
+    return redacted
+
+
+def _redacted_outcome(outcome: ActivityOutcome) -> ActivityOutcome:
+    public_data = _redacted(outcome.public_data, surface="activity_public_data")
+    summary = (
+        _redacted(outcome.result_summary, surface="activity_result_summary")
+        if outcome.result_summary is not None
+        else None
+    )
+    if public_data is outcome.public_data and summary is outcome.result_summary:
+        return outcome
+    return ActivityOutcome.model_validate(
+        {
+            **outcome.model_dump(),
+            "public_data": public_data,
+            "result_summary": summary[:4096] if summary is not None else None,
+        }
+    )
+
+
+def _genai_link(trace_root: UUID, kind: SpanKind, identity: str) -> list:
+    """Link an internal kernel span to the GenAI span the projector derives.
+
+    ``trace_root`` is the resolved root Run (the claim's own Run only when the
+    parent chain cannot be resolved).
+    """
+    try:
+        from opentelemetry.trace import Link, SpanContext, TraceFlags
+    except ImportError:  # pragma: no cover - opentelemetry-api is a hard dependency
+        return []
+    return [
+        Link(
+            SpanContext(
+                trace_id=int(trace_id_for(trace_root), 16),
+                span_id=int(span_id_for(kind, identity), 16),
+                is_remote=False,
+                trace_flags=TraceFlags(TraceFlags.SAMPLED),
+            )
+        )
+    ]
+
 
 # Exception types treated as transient worker infrastructure faults (K2-2/D5):
 # before an unsafe external call, these defer with backoff rather than settle
@@ -167,6 +221,7 @@ class ActivityWorker:
         infrastructure_errors: tuple[type[Exception], ...] = DEFAULT_INFRASTRUCTURE_ERRORS,
         cancellation_grace_seconds: float = 1.0,
         lease_observer: Callable[[str], None] | None = None,
+        root_run_resolver: RootRunResolver | None = None,
     ) -> None:
         if not worker_id.strip():
             raise ValueError("worker_id must not be empty")
@@ -190,6 +245,7 @@ class ActivityWorker:
         self._infrastructure_errors = infrastructure_errors
         self._cancellation_grace_seconds = cancellation_grace_seconds
         self._lease_observer = lease_observer
+        self._root_runs = root_run_resolver
         self._run_lock = asyncio.Lock()
         self._quarantined: set[asyncio.Task] = set()
         self._drainers: set[asyncio.Task] = set()
@@ -523,7 +579,15 @@ class ActivityWorker:
         *,
         now: datetime,
     ) -> str:
-        with _tracer.start_as_current_span("activity.execute") as span:
+        trace_root = await resolve_root_run_id(self._root_runs, UUID(claim.request.aggregate_id))
+        with _tracer.start_as_current_span(
+            "activity.execute",
+            links=_genai_link(
+                trace_root,
+                "activity",
+                str(claim.request.activity_id),
+            ),
+        ) as span:
             span.set_attribute("opencitadel.run_id", claim.request.aggregate_id)
             span.set_attribute("opencitadel.activity_id", str(claim.request.activity_id))
             span.set_attribute("opencitadel.activity_type", claim.request.activity_type)
@@ -794,6 +858,9 @@ class ActivityWorker:
         now: datetime,
         content_citations=(),
     ) -> CommandResult:
+        # Outputs are scanned where they are produced, before the command (and
+        # its event) is written: credential spans are redacted, never stored.
+        outcome = _redacted_outcome(outcome)
         if outcome.status == "succeeded":
             command_type = "CompleteActivity"
             payload = {
@@ -815,8 +882,8 @@ class ActivityWorker:
                 "claim_generation": claim.claim_generation,
                 "failure_code": outcome.failure_code,
             }
-            if outcome.status == "failed":
-                payload["public_data"] = outcome.public_data
+            # FailActivity v3 / MarkActivityOutcomeUnknown v3 carry public data.
+            payload["public_data"] = outcome.public_data
         return await self._submit(
             claim,
             command_type=command_type,
@@ -840,6 +907,10 @@ class ActivityWorker:
         async def report(payload: dict) -> bool:
             nonlocal sequence
             sequence += 1
+            payload = dict(payload)
+            for key, limit in (("message", 1024), ("text", 4096)):
+                if isinstance(payload.get(key), str):
+                    payload[key] = _redacted(payload[key], surface="activity_progress")[:limit]
             try:
                 record = ActivityProgressRecord(
                     run_id=run_context.run_id,
@@ -900,7 +971,9 @@ class ActivityWorker:
             RegisteredCommand(
                 command_id=command_id,
                 command_type=command_type,
-                command_schema_version=3 if command_type == "FailActivity" else 2,
+                command_schema_version=(
+                    3 if command_type in {"FailActivity", "MarkActivityOutcomeUnknown"} else 2
+                ),
                 run_id=claim.request.aggregate_id,
                 expected_stream_version=None,
                 payload=payload,

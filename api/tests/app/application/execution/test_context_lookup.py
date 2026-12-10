@@ -1,6 +1,6 @@
 import pytest
 
-from app.application.execution.context_lookup import ContextLexicalIndex
+from app.application.execution.context_lookup import ContextLexicalIndex, terms
 from tests.app.application.execution.test_context_compiler import BOUNDARY, source
 
 
@@ -83,16 +83,19 @@ async def test_original_evidence_spans_retain_authority_without_executable_roles
         return raw[offset:end].decode(), end if end < len(raw) else None, len(raw)
 
     await lookup.add_original(ref, read)
-    matches, record = lookup.search("ARCHIVE-Z19 exact prohibition")
+    matches, record = lookup.search("ARCHIVE-Z19 exact prohibition", lambda _ref: "tool:3")
     assert len(offsets) > 1
     assert matches[0].ref == ref
     assert matches[0].protected
     assert matches[0].messages[0].role == "user"
     assert not matches[0].messages[0].tool_calls
     assert "exact=7341; do not renew." in matches[0].messages[0].content
+    # The excerpt names its source by handle, never the internal source id.
+    assert matches[0].messages[0].content.startswith("[Original source tool:3; bytes ")
+    assert ref.source_id not in matches[0].messages[0].content
     assert record["matches"][0]["offset"] > 8192
     if kind == "knowledge":
-        assert lookup.search("QUERY-ECHO-ONLY")[0] == []
+        assert lookup.search("QUERY-ECHO-ONLY", lambda _ref: "tool:3")[0] == []
 
 
 @pytest.mark.asyncio
@@ -110,3 +113,14 @@ async def test_original_lookup_rejects_gaps_truncation_and_wrong_lengths(value, 
 
     with pytest.raises(ValueError, match="CONTEXT_LOOKUP_SPAN_INVALID"):
         await lookup.add_original(source(1, "seed").ref, read)
+
+
+def test_escaped_line_breaks_in_serialized_originals_separate_terms():
+    # A fenced value serialized as JSON: its body follows "\n" after the banner.
+    assert {"ord83", "amount"} <= terms('"=== BANNER ===\\nORD83 amount\\t5749"')
+    assert "nord83" not in terms('"=== BANNER ===\\nORD83"')
+    # An escaped backslash followed by "n" is literal text, not a line break:
+    # JSON text c:\\new (escaped backslash) keeps "new"; c:\new is a break + "ew".
+    assert "new" in terms('"c:\\\\new"')
+    assert "ew" in terms('"c:\\new"')
+    assert "new" not in terms('"c:\\new"')

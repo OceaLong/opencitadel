@@ -477,84 +477,9 @@ class SuiteService:
                 "revision": row["revision"],
                 "name": row["name"],
             }
-            if kind == "config":
-                snapshot = await self.resolved(
-                    uow, scope, definition, principal, policy_pair=policy_pair
-                )
-                result = ConfigVersion(
-                    **common, selection=definition, snapshot=snapshot, fingerprint=digest(snapshot)
-                )
-            elif kind == "rubric":
-                judge = ConfigVersion.model_validate(
-                    await repo.get_version(scope, "config", definition.judge_config_version)
-                )
-                if judge.selection.purpose != "evaluation_judge" or judge.selection.tool_names:
-                    raise ValueError("independent_judge_required")
-                result = RubricVersion(
-                    **common,
-                    **definition.model_dump(),
-                    fingerprint=digest(definition.model_dump(mode="json")),
-                )
-            else:
-                definition.settings.validate_limits(self.limits())
-                dataset = await self.datasets.get_version_in_uow(
-                    uow, scope, principal, definition.dataset_version
-                )
-                rubric = RubricVersion.model_validate(
-                    await repo.get_version(scope, "rubric", definition.rubric_version)
-                )
-                validate_references(rubric, dataset.cases)
-                dataset_metadata = await uow.evaluation_dataset.get_version(
-                    scope, definition.dataset_version
-                )
-                proof = DatasetProof(
-                    revision=dataset.revision,
-                    membership_digest=dataset_membership_digest(dataset_metadata),
-                    resources=dataset.pins,
-                    reference_evidence=tuple(
-                        (
-                            str(case.id),
-                            bool(case.reference_answer and case.reference_confirmed),
-                            case.applicable_dimensions,
-                        )
-                        for case in dataset.cases
-                    ),
-                )
-                for config_id in definition.config_versions:
-                    config = ConfigVersion.model_validate(
-                        await repo.get_version(scope, "config", config_id)
-                    )
-                    if (
-                        config.selection.purpose != "evaluation_subject"
-                        or config_id == rubric.judge_config_version
-                    ):
-                        raise ValueError("independent_judge_required")
-                    reference = config.selection.external_contract_ref
-                    if reference and not (
-                        (
-                            reference.kind == "recording"
-                            and definition.mode == "recorded"
-                            and reference.version_id in definition.recording_versions
-                        )
-                        or (
-                            reference.kind == "environment"
-                            and definition.mode == "isolated"
-                            and reference.version_id == definition.environment_version
-                        )
-                    ):
-                        raise ValueError("contract_source_mismatch")
-                quantity = validate_matrix(
-                    len(dataset.cases), len(definition.config_versions), definition.settings.repeat
-                )
-                if quantity > definition.settings.max_results:
-                    raise ValueError("max_results_exceeded")
-                result = SuiteVersion(
-                    **common,
-                    **definition.model_dump(),
-                    quantity=quantity,
-                    dataset_proof=proof,
-                    fingerprint=digest(definition.model_dump(mode="json")),
-                )
+            result = await self.build_version(
+                uow, scope, principal, kind, common, definition, policy_pair=policy_pair
+            )
             await repo.publish(scope, kind, result)
             if kind == "config":
                 await uow.resource_pins.acquire(
@@ -563,3 +488,86 @@ class SuiteService:
             return await self._finish(
                 uow, scope, principal, request_id, fp, kind, "publish", result
             )
+
+    async def build_version(self, uow, scope, principal, kind, common, definition, *, policy_pair):
+        """Validate a definition against current scoped authority; build, never persist."""
+        repo = uow.evaluation_configuration
+        if kind == "config":
+            snapshot = await self.resolved(
+                uow, scope, definition, principal, policy_pair=policy_pair
+            )
+            result = ConfigVersion(
+                **common, selection=definition, snapshot=snapshot, fingerprint=digest(snapshot)
+            )
+        elif kind == "rubric":
+            judge = ConfigVersion.model_validate(
+                await repo.get_version(scope, "config", definition.judge_config_version)
+            )
+            if judge.selection.purpose != "evaluation_judge" or judge.selection.tool_names:
+                raise ValueError("independent_judge_required")
+            result = RubricVersion(
+                **common,
+                **definition.model_dump(),
+                fingerprint=digest(definition.model_dump(mode="json")),
+            )
+        else:
+            definition.settings.validate_limits(self.limits())
+            dataset = await self.datasets.get_version_in_uow(
+                uow, scope, principal, definition.dataset_version
+            )
+            rubric = RubricVersion.model_validate(
+                await repo.get_version(scope, "rubric", definition.rubric_version)
+            )
+            validate_references(rubric, dataset.cases)
+            dataset_metadata = await uow.evaluation_dataset.get_version(
+                scope, definition.dataset_version
+            )
+            proof = DatasetProof(
+                revision=dataset.revision,
+                membership_digest=dataset_membership_digest(dataset_metadata),
+                resources=dataset.pins,
+                reference_evidence=tuple(
+                    (
+                        str(case.id),
+                        bool(case.reference_answer and case.reference_confirmed),
+                        case.applicable_dimensions,
+                    )
+                    for case in dataset.cases
+                ),
+            )
+            for config_id in definition.config_versions:
+                config = ConfigVersion.model_validate(
+                    await repo.get_version(scope, "config", config_id)
+                )
+                if (
+                    config.selection.purpose != "evaluation_subject"
+                    or config_id == rubric.judge_config_version
+                ):
+                    raise ValueError("independent_judge_required")
+                reference = config.selection.external_contract_ref
+                if reference and not (
+                    (
+                        reference.kind == "recording"
+                        and definition.mode in {"recorded", "replay_full"}
+                        and reference.version_id in definition.recording_versions
+                    )
+                    or (
+                        reference.kind == "environment"
+                        and definition.mode == "isolated"
+                        and reference.version_id == definition.environment_version
+                    )
+                ):
+                    raise ValueError("contract_source_mismatch")
+            quantity = validate_matrix(
+                len(dataset.cases), len(definition.config_versions), definition.settings.repeat
+            )
+            if quantity > definition.settings.max_results:
+                raise ValueError("max_results_exceeded")
+            result = SuiteVersion(
+                **common,
+                **definition.model_dump(),
+                quantity=quantity,
+                dataset_proof=proof,
+                fingerprint=digest(definition.model_dump(mode="json")),
+            )
+        return result

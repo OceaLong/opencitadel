@@ -1,0 +1,26 @@
+{{- if and .Values.rbac.create (.Values.mcpRunner | default dict).enabled }}
+# mcp-runner Pods take their environment (the integration's credentials and
+# the runner token) from a per-runner Secret owned by the Pod, so it is
+# garbage-collected with it. The kernel may only create Secrets: no get/list
+# (it cannot read other Secrets in the namespace) and no delete.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "opencitadel.fullname" . }}-execution-kernel-mcp-runner
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "opencitadel.fullname" . }}-execution-kernel-mcp-runner
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "opencitadel.fullname" . }}-execution-kernel
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "opencitadel.fullname" . }}-execution-kernel-mcp-runner
+{{- end }}

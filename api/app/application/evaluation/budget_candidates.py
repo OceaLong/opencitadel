@@ -3,7 +3,7 @@
 from app.application.evaluation.budget_service import BudgetAuthority
 from app.domain.evaluation.configuration import digest
 from app.domain.json_values import deep_freeze_json
-from app.domain.models.inference import ChatModelSettings
+from app.domain.models.inference import ChatModelSettings, fit_thinking_budget
 
 
 class FrozenBudgetCandidates:
@@ -54,6 +54,10 @@ class FrozenBudgetCandidates:
             if output_tokens > PROFILES[profile.profile][4]:
                 raise ValueError("CONTEXT_OUTPUT_PROFILE_UNSUPPORTED")
             candidate["settings"]["max_output_tokens"] = output_tokens
+            # Summaries never think; a model call keeps a budget only if it still fits.
+            candidate["settings"] = fit_thinking_budget(
+                candidate["settings"], keep=purpose == "model"
+            )
             candidate.update(authority.configuration(candidate))
         proof["context_subpurpose"] = purpose
         proof["parent_candidate_proof_digest"] = parent
@@ -93,9 +97,23 @@ class FrozenBudgetCandidates:
         return resolved
 
     async def resolve(self, service, scope, primary, *, require_vision, thinking_enabled):
-        if require_vision or thinking_enabled or service is None:
-            raise ValueError("budget_input_mode_unsupported")
         candidates = self.proof["candidates"]
+        if (
+            require_vision
+            or service is None
+            or (
+                # Thinking replays signed reasoning: every frozen candidate must
+                # declare passthrough and a thinking mode, otherwise the whole
+                # combination is refused.
+                thinking_enabled
+                and any(
+                    (item.get("capabilities") or {}).get("reasoning_passthrough") is not True
+                    or item["settings"].get("thinking_mode") is None
+                    for item in candidates
+                )
+            )
+        ):
+            raise ValueError("budget_input_mode_unsupported")
         self.validate(primary, candidates[0], effective=True)
         chain = []
         for candidate in candidates:
@@ -128,13 +146,16 @@ class BudgetPayloadGuard:
             raise ValueError("budget_candidate_changed")
         self.candidates.validate(model, candidate, effective=True)
         BudgetProfile.model_validate(candidate["profile"]).bound(
-            payload, output=candidate["output"]
+            payload,
+            output=candidate["output"],
+            reasoning_passthrough=(candidate.get("capabilities") or {}).get("reasoning_passthrough")
+            is True,
         )
         return await self.downstream.before_send(model, payload)
 
-    async def after_send(self, identity, usage, revision):
-        await self.downstream.after_send(identity, usage, revision)
+    async def after_send(self, identity, usage, revision, *, response=None):
+        await self.downstream.after_send(identity, usage, revision, response=response)
 
-    async def after_completion(self, identity, revision):
+    async def after_completion(self, identity, revision, **evidence):
         if hasattr(self.downstream, "after_completion"):
-            await self.downstream.after_completion(identity, revision)
+            await self.downstream.after_completion(identity, revision, **evidence)

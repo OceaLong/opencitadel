@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   batch: vi.fn(),
   batchEnvironments: vi.fn(),
   summary: vi.fn(),
+  pairwise: vi.fn(),
   scores: vi.fn(),
   version: vi.fn(),
   review: vi.fn(),
@@ -33,6 +34,7 @@ const access = {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.batchEnvironments.mockResolvedValue({ items: [], next_cursor: null });
+  mocks.pairwise.mockResolvedValue({ pairs: [], results: [] });
   mocks.search = new URLSearchParams("result=r");
   mocks.batch.mockResolvedValue({
     id: "b",
@@ -468,4 +470,80 @@ test("environment current reuse and retained quarantine stay distinct after repa
   expect(text).toContain("environmentPriorQuarantine");
   expect(text).not.toContain("environmentNotReusable");
   await repaired.unmount();
+});
+
+const pairwiseRubric = {
+  id: "rubric",
+  name: "Rubric",
+  judge_mode: "pairwise",
+  dimensions: [{ id: "correctness", name: "Correctness", anchors: ["a", "b", "c", "d", "e"] }],
+};
+
+test("pointwise batch never requests pairwise results", async () => {
+  const view = await renderComponent(<BatchOverview id="b" access={access} />);
+  expect(mocks.version).toHaveBeenCalledWith("rubrics", "rubric", expect.anything());
+  expect(mocks.pairwise).not.toHaveBeenCalled();
+  expect(view.container.textContent).not.toContain("pairwiseTitle");
+  await view.unmount();
+});
+
+test("pairwise win rate and interval are shown per configuration pair", async () => {
+  mocks.version.mockResolvedValue(pairwiseRubric);
+  mocks.pairwise.mockResolvedValue({
+    pairs: [
+      {
+        config_a: "config",
+        config_b: "other",
+        wins: 6,
+        losses: 3,
+        ties: 1,
+        rate: 0.65,
+        ci_low: 0.35,
+        ci_high: 0.9,
+      },
+      {
+        config_a: "config",
+        config_b: "empty",
+        wins: 0,
+        losses: 0,
+        ties: 0,
+        rate: null,
+        ci_low: null,
+        ci_high: null,
+      },
+    ],
+    results: [],
+  });
+  const view = await renderComponent(<BatchOverview id="b" access={access} />);
+  expect(mocks.pairwise).toHaveBeenCalledWith("b", expect.anything());
+  const pair = view.container.querySelector('[data-pair="config:other"]');
+  expect(pair?.textContent).toContain("Config pairwiseVersus other");
+  expect(pair?.textContent).toContain("65.0%");
+  expect(pair?.textContent).toContain("35.0% – 90.0%");
+  expect(pair?.textContent).toContain("6 / 3 / 1");
+  const empty = view.container.querySelector('[data-pair="config:empty"]');
+  expect(empty?.textContent).toContain("pairwiseRateUnavailable");
+  expect(empty?.textContent).not.toContain("unknownCost");
+  await view.unmount();
+});
+
+test("pairwise rubric without results shows an empty panel", async () => {
+  mocks.version.mockResolvedValue(pairwiseRubric);
+  const view = await renderComponent(<BatchOverview id="b" access={access} />);
+  expect(view.container.textContent).toContain("pairwiseNoResults");
+  await view.unmount();
+});
+
+test("failing pairwise endpoint keeps the overview and shows a local error", async () => {
+  mocks.version.mockResolvedValue(pairwiseRubric);
+  mocks.pairwise.mockRejectedValue(new ApiError(500, "pairwise down"));
+  const view = await renderComponent(<BatchOverview id="b" access={access} />);
+  expect(view.container.textContent).toContain("pairwiseUnavailable");
+  expect(view.container.textContent).not.toContain("pairwiseNoResults");
+  expect(view.container.textContent).not.toContain("pairwise down");
+  expect(view.container.querySelector('[role="alert"]')).toBeNull();
+  // The rest of the overview is intact.
+  expect(view.container.textContent).toContain("executionState");
+  expect(view.container.textContent).toContain("Original accepted reason");
+  await view.unmount();
 });

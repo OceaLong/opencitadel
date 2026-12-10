@@ -130,3 +130,27 @@ test("removing A retains B's invalid draft and native submit block through edita
   ]);
   await view.unmount();
 });
+
+test("trajectory kinds emit complete defaults and numeric limits", async () => {
+  const change = vi.fn();
+  const { container, unmount } = await renderComponent(
+    <RuleEditor rules={[{ kind: "text_exact", id: "r", expected: "ok" }]} onChange={change} />,
+  );
+  const kind = container.querySelector("select")!;
+  await act(async () => {
+    kind.value = "trajectory_max_calls";
+    kind.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(change).toHaveBeenLastCalledWith([{ kind: "trajectory_max_calls", id: "r", n: 10 }]);
+  await act(async () => {
+    kind.value = "trajectory_order";
+    kind.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(change).toHaveBeenLastCalledWith([{ kind: "trajectory_order", id: "r", tools: [] }]);
+  await act(async () => {
+    kind.value = "trajectory_policy_consistent";
+    kind.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(change).toHaveBeenLastCalledWith([{ kind: "trajectory_policy_consistent", id: "r" }]);
+  await unmount();
+});

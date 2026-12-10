@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -20,6 +21,9 @@ from app.domain.execution.run import RunStatus
 from app.domain.models.scope import OwnerScope, Principal
 
 logger = logging.getLogger(__name__)
+
+# Called with the id of a session (A2A task) the request just created.
+SessionCreated = Callable[[str], Awaitable[None]]
 A2A_MODEL_UNAVAILABLE_CODE = -32001
 # JSON-RPC / A2A protocol error codes (see the A2A specification).
 A2A_INVALID_PARAMS_CODE = -32602
@@ -179,18 +183,22 @@ class A2AServerService:
         payload: dict[str, Any],
         *,
         principal: Principal,
+        scope: OwnerScope | None = None,
+        on_session_created: SessionCreated | None = None,
     ) -> dict[str, Any]:
         request_id = payload.get("id")
         query = extract_text_from_a2a_params(payload.get("params") or {})
         if not query:
             return build_a2a_error_response(request_id, "message.parts requires text")
-        scope = OwnerScope.personal(principal.user_id)
+        scope = scope or OwnerScope.personal(principal.user_id)
         guard = await self._precheck_model(scope)
         if guard:
             guard["id"] = request_id
             return guard
 
-        session, lookup_error = await self._session_for_message(payload, scope, title="A2A Request")
+        session, lookup_error = await self._session_for_message(
+            payload, scope, title="A2A Request", on_created=on_session_created
+        )
         if lookup_error is not None:
             lookup_error["id"] = request_id
             return lookup_error
@@ -223,20 +231,24 @@ class A2AServerService:
         payload: dict[str, Any],
         *,
         principal: Principal,
+        scope: OwnerScope | None = None,
+        on_session_created: SessionCreated | None = None,
     ):
         request_id = payload.get("id")
         query = extract_text_from_a2a_params(payload.get("params") or {})
         if not query:
             yield json.dumps(build_a2a_error_response(request_id, "message.parts requires text"))
             return
-        scope = OwnerScope.personal(principal.user_id)
+        scope = scope or OwnerScope.personal(principal.user_id)
         guard = await self._precheck_model(scope)
         if guard:
             guard["id"] = request_id
             yield json.dumps(guard)
             return
 
-        session, lookup_error = await self._session_for_message(payload, scope, title="A2A Stream")
+        session, lookup_error = await self._session_for_message(
+            payload, scope, title="A2A Stream", on_created=on_session_created
+        )
         if lookup_error is not None:
             lookup_error["id"] = request_id
             yield json.dumps(lookup_error)
@@ -282,12 +294,12 @@ class A2AServerService:
             yield json.dumps(build_a2a_error_response(request_id, str(error)))
 
     @staticmethod
-    def _task_id_from_params(payload: dict[str, Any]) -> str | None:
+    def task_id_from_params(payload: dict[str, Any]) -> str | None:
         task_id = (payload.get("params") or {}).get("id")
         return task_id if isinstance(task_id, str) and task_id else None
 
     @staticmethod
-    def _context_id_from_params(payload: dict[str, Any]) -> str | None:
+    def context_id_from_params(payload: dict[str, Any]) -> str | None:
         """A follow-up turn addresses its session via message.contextId/taskId."""
         params = payload.get("params") or {}
         message = params.get("message") or {}
@@ -306,12 +318,13 @@ class A2AServerService:
         scope: OwnerScope,
         *,
         title: str,
+        on_created: SessionCreated | None = None,
     ):
         """Reuse the addressed session for multi-turn, or create a fresh one.
 
         Returns ``(session, error_response)``; exactly one is None.
         """
-        context_id = self._context_id_from_params(payload)
+        context_id = self.context_id_from_params(payload)
         if context_id is not None:
             session = await self._session_service.get_session(context_id, scope=scope)
             if not session:
@@ -322,6 +335,9 @@ class A2AServerService:
                 )
             return session, None
         session = await self._session_service.create_session(title=title, scope=scope)
+        if on_created is not None:
+            # e.g. the calling service key records the task it started.
+            await on_created(session.id)
         return session, None
 
     async def _resolve_task_state(
@@ -358,16 +374,17 @@ class A2AServerService:
         payload: dict[str, Any],
         *,
         principal: Principal,
+        scope: OwnerScope | None = None,
     ) -> dict[str, Any]:
         request_id = payload.get("id")
-        task_id = self._task_id_from_params(payload)
+        task_id = self.task_id_from_params(payload)
         if task_id is None:
             return build_a2a_error_response(
                 request_id,
                 "params.id is required",
                 A2A_INVALID_PARAMS_CODE,
             )
-        scope = OwnerScope.personal(principal.user_id)
+        scope = scope or OwnerScope.personal(principal.user_id)
         session = await self._session_service.get_session(task_id, scope=scope)
         if not session:
             return build_a2a_error_response(
@@ -383,16 +400,17 @@ class A2AServerService:
         payload: dict[str, Any],
         *,
         principal: Principal,
+        scope: OwnerScope | None = None,
     ) -> dict[str, Any]:
         request_id = payload.get("id")
-        task_id = self._task_id_from_params(payload)
+        task_id = self.task_id_from_params(payload)
         if task_id is None:
             return build_a2a_error_response(
                 request_id,
                 "params.id is required",
                 A2A_INVALID_PARAMS_CODE,
             )
-        scope = OwnerScope.personal(principal.user_id)
+        scope = scope or OwnerScope.personal(principal.user_id)
         session = await self._session_service.get_session(task_id, scope=scope)
         if not session:
             return build_a2a_error_response(

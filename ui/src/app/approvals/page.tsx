@@ -1,13 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
-import { Check, ShieldAlert, X } from "lucide-react";
+import { Check, MessageSquareReply, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
 
 import { AsyncBoundary } from "@/components/async-boundary";
 import { EmptyState } from "@/components/empty-state";
+import { ApprovalGovernance, RiskTierBadge } from "@/components/execution/approval-governance";
+import { ApprovalLineage } from "@/components/execution/approval-lineage";
 import { LoadingSpinner } from "@/components/loading-spinner";
 import { PageHeader } from "@/components/page-header";
 import { ScrollablePageContent } from "@/components/scrollable-page-content";
@@ -36,6 +38,7 @@ function approvalStatusVariant(status: string): StatusBadgeVariant {
   if (status === "pending") return "warning";
   if (status === "approved") return "success";
   if (status === "rejected") return "destructive";
+  if (status === "declined_with_feedback") return "info";
   return "secondary";
 }
 
@@ -52,32 +55,59 @@ function ApprovalInboxRow({
   const tActions = useTranslations("approvalActions");
   const tCommon = useTranslations("common");
   const locale = useLocale();
-  const [rejectOpen, setRejectOpen] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
 
-  const decide = async (decision: "approved" | "rejected", reason = "") => {
+  const decide = async (
+    decision: "approved" | "rejected" | "declined_with_feedback",
+    reason = "",
+  ): Promise<boolean> => {
     setSubmitting(true);
+    setDecisionError(null);
     try {
       await sessionApi.decideApproval(item.approval_id, decision, reason);
-      toast.success(decision === "approved" ? t("approveSuccess") : t("rejectSuccess"));
+      // 决定接口不返回法定人数进度，卡片上的进度可能已过期：T2 的同意只说「已记票」，
+      // 是否已达到法定人数以刷新后的列表为准。
+      toast.success(
+        decision === "approved"
+          ? item.quorum_progress
+            ? t("voteRecorded")
+            : t("approveSuccess")
+          : decision === "rejected"
+            ? t("rejectSuccess")
+            : t("declineSuccess"),
+      );
       onDecided();
+      return true;
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : tActions("sendFailed"));
+      // 收件箱条目不带「谁已投过票」，重复投票由后端拒绝：把拒绝原因直接显示在卡片上。
+      const message = error instanceof Error ? error.message : tActions("sendFailed");
+      setDecisionError(message);
+      toast.error(message);
+      return false;
     } finally {
       setSubmitting(false);
     }
   };
 
-  const reject = async () => {
+  // 附意见拒绝是默认的否决动作（反馈回填给模型，Run 继续）；拒绝并取消 Run 为次级动作。
+  const sendFeedback = async (decision: "declined_with_feedback" | "rejected") => {
     const reason = feedback.trim();
     if (!reason) {
-      toast.error(tActions("rejectReasonRequired"));
+      toast.error(t("feedbackRequired"));
       return;
     }
-    await decide("rejected", reason);
-    setRejectOpen(false);
-    setFeedback("");
+    if (await decide(decision, reason)) {
+      setFeedbackOpen(false);
+      setFeedback("");
+    }
+  };
+
+  const submitFeedback = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    void sendFeedback("declined_with_feedback");
   };
 
   const sessionHref =
@@ -96,11 +126,14 @@ function ApprovalInboxRow({
             <StatusBadge variant={approvalStatusVariant(item.status)}>
               {statusLabels[item.status] ?? item.status}
             </StatusBadge>
+            <RiskTierBadge tier={item.tier} />
             <Badge variant="outline" translate="no">
               {item.approval_kind}
             </Badge>
           </div>
           <h3 className="mt-2 text-sm font-medium break-all">{item.subject_label}</h3>
+          <ApprovalLineage item={item} />
+          <ApprovalGovernance item={item} />
           <p className="text-muted-foreground mt-1 text-xs break-all">{item.risk_summary}</p>
           <p className="text-muted-foreground mt-1 text-xs">
             {t("requestedAt", { time: formatDateTime(item.requested_at, locale) })}
@@ -115,7 +148,7 @@ function ApprovalInboxRow({
               <Link href={sessionHref}>{t("viewSession")}</Link>
             </Button>
           ) : null}
-          {item.status === "pending" && !rejectOpen ? (
+          {item.status === "pending" && !feedbackOpen ? (
             <>
               <Button size="sm" disabled={submitting} onClick={() => void decide("approved")}>
                 <Check className="size-3.5" />
@@ -123,39 +156,52 @@ function ApprovalInboxRow({
               </Button>
               <Button
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 disabled={submitting}
-                onClick={() => setRejectOpen(true)}
+                onClick={() => setFeedbackOpen(true)}
               >
-                <X className="size-3.5" />
-                {tActions("reject")}
+                <MessageSquareReply className="size-3.5" />
+                {t("declineWithFeedback")}
               </Button>
             </>
           ) : null}
         </div>
       </div>
-      {rejectOpen ? (
-        <div className="space-y-2">
+      {decisionError ? (
+        <p role="alert" className="text-destructive text-xs break-words">
+          {decisionError}
+        </p>
+      ) : null}
+      {feedbackOpen ? (
+        <form className="space-y-2" onSubmit={submitFeedback}>
           <Textarea
+            aria-label={t("feedbackLabel")}
             value={feedback}
             onChange={(event) => setFeedback(event.target.value)}
-            placeholder={tActions("rejectPlaceholder")}
+            placeholder={t("feedbackPlaceholder")}
             rows={2}
+            autoFocus
           />
-          <div className="flex gap-2">
-            <Button
-              size="sm"
-              variant="destructive"
-              disabled={submitting}
-              onClick={() => void reject()}
-            >
-              {tActions("confirmReject")}
+          <p className="text-muted-foreground text-xs">{t("declineHint")}</p>
+          <div className="flex flex-wrap gap-2">
+            <Button type="submit" size="sm" disabled={submitting}>
+              {t("declineSubmit")}
             </Button>
-            <Button size="sm" variant="ghost" onClick={() => setRejectOpen(false)}>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="text-destructive"
+              disabled={submitting}
+              onClick={() => void sendFeedback("rejected")}
+            >
+              {t("rejectAndCancel")}
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setFeedbackOpen(false)}>
               {tCommon("cancel")}
             </Button>
           </div>
-        </div>
+        </form>
       ) : null}
     </div>
   );
@@ -170,6 +216,7 @@ export default function ApprovalsPage() {
     pending: t("status.pending"),
     approved: t("status.approved"),
     rejected: t("status.rejected"),
+    declined_with_feedback: t("status.declined_with_feedback"),
     cancelled: t("status.cancelled"),
     expired: t("status.expired"),
   };
@@ -181,6 +228,7 @@ export default function ApprovalsPage() {
         status: status === "all" ? undefined : status,
         limit: limit + 1,
         offset,
+        groupBy: "root_run",
       });
       const hasMore = data.items.length > limit;
       const items = hasMore ? data.items.slice(0, limit) : data.items;
@@ -215,6 +263,9 @@ export default function ApprovalsPage() {
                 <SelectItem value="pending">{statusLabels.pending}</SelectItem>
                 <SelectItem value="approved">{statusLabels.approved}</SelectItem>
                 <SelectItem value="rejected">{statusLabels.rejected}</SelectItem>
+                <SelectItem value="declined_with_feedback">
+                  {statusLabels.declined_with_feedback}
+                </SelectItem>
                 <SelectItem value="cancelled">{statusLabels.cancelled}</SelectItem>
                 <SelectItem value="expired">{statusLabels.expired}</SelectItem>
                 <SelectItem value="all">{t("filterAll")}</SelectItem>

@@ -477,14 +477,14 @@ class KBGraphMixin:
         result = await self.db_session.execute(stmt)
         return [record.to_domain() for record in result.scalars().all()]
 
-    async def get_related_chunk_ids_for_version(
+    async def get_related_chunk_seeds_for_version(
         self,
         kb_id: str,
         version_id: str,
-        chunk_ids: list[str],
+        seed_chunk_ids: list[str],
         limit: int = 20,
-    ) -> list[str]:
-        if not chunk_ids:
+    ) -> list[tuple[str, str]]:
+        if not seed_chunk_ids:
             return []
         published = (
             select(KnowledgeBaseVersionORM.id)
@@ -506,24 +506,30 @@ class KBGraphMixin:
             .where(
                 KnowledgeRelationModel.kb_id == kb_id,
                 KnowledgeRelationModel.version_id == version_id,
-                KnowledgeRelationModel.chunk_id.in_(chunk_ids),
+                KnowledgeRelationModel.chunk_id.in_(seed_chunk_ids),
                 published,
             )
             .order_by(KnowledgeRelationModel.id.asc())
         )
-        entity_ids: set[str] = set()
+        seeds_by_entity: dict[str, set[str]] = {}
         for relation in seed_result.scalars().all():
-            entity_ids.add(relation.src_entity_id)
-            entity_ids.add(relation.dst_entity_id)
-        if not entity_ids:
+            seed_chunk_id = str(relation.chunk_id)
+            seeds_by_entity.setdefault(relation.src_entity_id, set()).add(seed_chunk_id)
+            seeds_by_entity.setdefault(relation.dst_entity_id, set()).add(seed_chunk_id)
+        if not seeds_by_entity:
             return []
+        entity_ids = list(seeds_by_entity)
         related_result = await self.db_session.execute(
-            select(KnowledgeRelationModel.chunk_id)
+            select(
+                KnowledgeRelationModel.chunk_id,
+                KnowledgeRelationModel.src_entity_id,
+                KnowledgeRelationModel.dst_entity_id,
+            )
             .where(
                 KnowledgeRelationModel.kb_id == kb_id,
                 KnowledgeRelationModel.version_id == version_id,
                 KnowledgeRelationModel.chunk_id.is_not(None),
-                KnowledgeRelationModel.chunk_id.not_in(chunk_ids),
+                KnowledgeRelationModel.chunk_id.not_in(seed_chunk_ids),
                 published,
                 or_(
                     KnowledgeRelationModel.src_entity_id.in_(entity_ids),
@@ -536,6 +542,11 @@ class KBGraphMixin:
             )
             .limit(max(1, min(limit, 100)))
         )
-        return list(
-            dict.fromkeys(str(chunk_id) for chunk_id in related_result.scalars().all() if chunk_id)
-        )
+        pairs: set[tuple[str, str]] = set()
+        for chunk_id, src_entity_id, dst_entity_id in related_result.all():
+            if not chunk_id:
+                continue
+            for entity_id in (src_entity_id, dst_entity_id):
+                for seed_chunk_id in seeds_by_entity.get(entity_id, ()):
+                    pairs.add((str(chunk_id), seed_chunk_id))
+        return sorted(pairs)

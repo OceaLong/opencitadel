@@ -66,7 +66,9 @@ migration roles; schema ownership is not granted to runtime roles.
 - Auditors are read-only.
 - Administrators manage global resources and platform configuration.
 - Cross-scope lookups fail closed and normally return not found.
-- LLM and integration secrets use only versioned `fernet_v2` envelopes.
+- LLM endpoint secrets use only versioned `fernet_v2` envelopes; integration
+  credentials live in `integration_secrets` under `SECRETS_KEK` (records hold
+  `secret://` references).
 
 ## Core HTTP contract
 

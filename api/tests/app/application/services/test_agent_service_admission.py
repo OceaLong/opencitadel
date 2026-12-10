@@ -412,3 +412,254 @@ async def test_chat_request_id_deduplicates_admission_and_blocks_parallel_run():
             request_id=uuid4(),
         ):
             pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("passthrough", "budgets", "admitted"),
+    [
+        ((True, True), (2048, 1024), True),
+        ((True, True), ("adaptive", 2048), True),
+        ((True, False), (2048, "adaptive"), False),
+        ((True, True), (2048, None), False),
+        # The Run's frozen output cap (context policy main output) must hold the budget.
+        ((True, True), (2048, 4096), False),
+        ((), (), False),
+    ],
+)
+async def test_p3_thinking_requires_reasoning_passthrough_on_all_candidates(
+    passthrough, budgets, admitted
+):
+    from app.domain.execution.context_models import AcceptedContextCut
+    from app.domain.execution.run import RunFamily
+    from app.domain.models.inference import InferenceCapabilities
+    from tests.app.application.execution.test_context_decisions import state_for
+
+    session = Session(id="session-1", owner_user_id="user-1", model_id="model-a")
+    uow = UnitOfWork(session, None)
+    admission = Admission(state_for(RunFamily.AGENT).definition_manifest)
+    resolved = []
+
+    class Catalog:
+        async def freeze(self, *_args, **_kwargs):
+            return AcceptedContextCut(
+                scope_key="user:user-1", collection_id="session-1", through_position=1
+            )
+
+    async def candidates(scope, model_id):
+        resolved.append((scope.user_id, model_id))
+        return tuple(
+            SimpleNamespace(
+                capabilities=InferenceCapabilities(reasoning_passthrough=value),
+                # An int is budget mode with that budget; "adaptive" / None as named.
+                thinking_mode=(
+                    None if budget is None else "adaptive" if budget == "adaptive" else "budget"
+                ),
+                thinking_budget_tokens=budget if isinstance(budget, int) else None,
+            )
+            for value, budget in zip(passthrough, budgets, strict=True)
+        )
+
+    service = AgentService(
+        uow_factory=lambda: uow,
+        admission_service=admission,
+        command_ingress=SimpleNamespace(),
+        public_projection=Projection(admission),
+        run_projection=SimpleNamespace(),
+        context_sources_factory=lambda work: Catalog(),
+        reasoning_candidates=candidates,
+        poll_interval_seconds=0.001,
+        idle_timeout_seconds=0.01,
+    )
+
+    async def chat(**kwargs):
+        return [
+            event
+            async for event in service.chat(
+                "session-1",
+                owner_scope=OwnerScope.personal("user-1"),
+                message="new question",
+                request_id=uuid4(),
+                **kwargs,
+            )
+        ]
+
+    if admitted:
+        assert (await chat(thinking_enabled=True))[-1].event_type == "done"
+        assert admission.calls[0]["private_input"]["thinking_enabled"] is True
+    else:
+        # Rejected as a combination; no candidate is silently dropped.
+        with pytest.raises(ValueError, match=r"^CONTEXT_REASONING_PASSTHROUGH_UNSUPPORTED$"):
+            await chat(thinking_enabled=True)
+        assert admission.calls == []
+    assert resolved == [("user-1", "model-a")]
+    # Without thinking the candidate capabilities are irrelevant and never resolved.
+    session.active_execution_run_id = None
+    resolved.clear()
+    admission.calls.clear()
+    assert (await chat(thinking_enabled=False))[-1].event_type == "done"
+    assert resolved == []
+
+
+@pytest.mark.asyncio
+async def test_p3_thinking_without_a_candidate_resolver_is_rejected_for_context_runs():
+    from app.domain.execution.run import RunFamily
+    from tests.app.application.execution.test_context_decisions import state_for
+
+    session = Session(id="session-1", owner_user_id="user-1")
+    uow = UnitOfWork(session, None)
+    admission = Admission(state_for(RunFamily.AGENT).definition_manifest)
+
+    class Catalog:
+        async def freeze(self, *_args, **_kwargs):
+            pytest.fail("rejected before the context cut is frozen")
+
+    service = AgentService(
+        uow_factory=lambda: uow,
+        admission_service=admission,
+        command_ingress=SimpleNamespace(),
+        public_projection=Projection(admission),
+        run_projection=SimpleNamespace(),
+        context_sources_factory=lambda work: Catalog(),
+        poll_interval_seconds=0.001,
+        idle_timeout_seconds=0.01,
+    )
+    with pytest.raises(ValueError, match="CONTEXT_REASONING_PASSTHROUGH_UNSUPPORTED"):
+        async for _ in service.chat(
+            "session-1",
+            owner_scope=OwnerScope.personal("user-1"),
+            message="q",
+            request_id=uuid4(),
+            thinking_enabled=True,
+        ):
+            pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_p3_reasoning_candidates_cover_primary_and_every_eligible_fallback(fallback):
+    from app.application.services.reasoning_candidates import ReasoningCandidates
+    from app.domain.models.inference import InferenceCapabilities, InferenceProvider
+    from app.domain.runtime_policy import ExecutionPolicy
+    from tests.app.infrastructure.external.llm.inference_model_factory import resolved_chat_model
+
+    def model(name, passthrough, **kwargs):
+        value = resolved_chat_model(
+            model_name=name,
+            capabilities=InferenceCapabilities(reasoning_passthrough=passthrough),
+            **kwargs,
+        )
+        return value.model_copy(update={"model": value.model.model_copy(update={"id": name})})
+
+    primary = model("primary", True)
+    same = model("same", False)
+    keyless = model("keyless", False, credential=" ")
+    other = model("other", True, provider=InferenceProvider.ANTHROPIC)
+
+    class Models:
+        async def resolve_chat(self, model_id, *, scope):
+            assert model_id == "primary"
+            return primary
+
+        async def list_resolved_chat_models(self, *, scope):
+            return [primary, same, keyless, other]
+
+    resilience = ExecutionPolicy().model_resilience.model_copy(
+        update={"fallback_enabled": fallback, "fallback_on_quota_exceeded": False}
+    )
+    policy = ExecutionPolicy().model_copy(update={"model_resilience": resilience})
+
+    class Reader:
+        async def active_execution(self, *, require_fresh, now):
+            assert require_fresh
+            return SimpleNamespace(revision=SimpleNamespace(policy=policy))
+
+    capabilities = await ReasoningCandidates(models=Models(), policy_reader=Reader())(
+        OwnerScope.personal("user-1"), "primary"
+    )
+    expected = [True, False] if fallback else [True]
+    assert [item.capabilities.reasoning_passthrough for item in capabilities] == expected
+
+
+@pytest.mark.asyncio
+async def test_p3_loadable_bindings_reach_run_input_and_old_skill_id_keeps_them():
+    from app.domain.models.skill import SkillBinding
+
+    session = Session(
+        id="session-1",
+        owner_user_id="user-1",
+        skill_bindings=[
+            SkillBinding(skill_id="skill-1", primary=True),
+            SkillBinding(skill_id="skill-2"),
+            SkillBinding(skill_id="skill-off"),
+        ],
+    )
+    skills = {
+        "skill-1": Skill(id="skill-1", name="Primary", slug="primary"),
+        "skill-2": Skill(id="skill-2", name="Second", slug="second"),
+        "skill-off": Skill(id="skill-off", name="Off", slug="off", enabled=False),
+    }
+    uow = UnitOfWork(session, None)
+
+    async def get_skill(skill_id, scope=None):
+        return skills.get(skill_id)
+
+    uow.skill = SimpleNamespace(get_by_id=get_skill)
+    admission = Admission()
+    service = AgentService(
+        uow_factory=lambda: uow,
+        admission_service=admission,
+        command_ingress=SimpleNamespace(),
+        public_projection=Projection(admission),
+        run_projection=SimpleNamespace(),
+        poll_interval_seconds=0.001,
+        idle_timeout_seconds=0.01,
+    )
+    events = [
+        event
+        async for event in service.chat(
+            "session-1",
+            owner_scope=OwnerScope.personal("user-1"),
+            message="go",
+            request_id=uuid4(),
+            # Old client: re-points the primary, keeps the other bindings.
+            skill_id="skill-2",
+        )
+    ]
+    assert [event.event_type for event in events] == ["done"]
+    private = admission.calls[0]["private_input"]
+    assert private["skill_id"] == "skill-2"
+    # The disabled binding is not listed; the old primary becomes loadable.
+    assert private["skill_bindings"] == ["skill-1"]
+    saved = uow.session.session
+    assert saved.skill_id == "skill-2"
+    assert [(item.skill_id, item.primary) for item in saved.skill_bindings] == [
+        ("skill-1", False),
+        ("skill-2", True),
+        ("skill-off", False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_p3_no_loadable_bindings_leave_run_input_unchanged():
+    session = Session(id="session-1", owner_user_id="user-1")
+    uow = UnitOfWork(session, Skill(id="skill-1", name="S", slug="s"))
+    admission = Admission()
+    service = AgentService(
+        uow_factory=lambda: uow,
+        admission_service=admission,
+        command_ingress=SimpleNamespace(),
+        public_projection=Projection(admission),
+        run_projection=SimpleNamespace(),
+        poll_interval_seconds=0.001,
+        idle_timeout_seconds=0.01,
+    )
+    async for _event in service.chat(
+        "session-1",
+        owner_scope=OwnerScope.personal("user-1"),
+        message="go",
+        request_id=uuid4(),
+        skill_id="skill-1",
+    ):
+        pass
+    assert "skill_bindings" not in admission.calls[0]["private_input"]

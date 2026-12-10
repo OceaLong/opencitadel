@@ -8,6 +8,7 @@ from app.domain.models.file import File
 from app.domain.models.scope import OwnerScope, OwnerScopeType
 from app.domain.models.session import Session, SessionStatus
 from app.domain.models.session_mode import SessionMode
+from app.domain.models.skill import SkillBinding
 from app.domain.repositories.session_repository import SessionRepository
 from app.infrastructure.models.session import SessionModel
 from app.infrastructure.models.session_file_attachment import (
@@ -457,16 +458,31 @@ class DBSessionRepository(SessionRepository):
         operator_domains: list | None = None,
         clear_model: bool = False,
         clear_skill: bool = False,
+        skill_bindings: list[SkillBinding] | None = None,
     ) -> None:
         values = {}
         if clear_model:
             values["model_id"] = None
         elif model_id is not None:
             values["model_id"] = model_id
-        if clear_skill:
-            values["skill_id"] = None
-        elif skill_id is not None:
-            values["skill_id"] = skill_id
+        if skill_bindings is not None or clear_skill or skill_id is not None:
+            # skill_id and the primary binding are written together (P3-11).
+            current = await self.db_session.scalar(
+                select(SessionModel).where(SessionModel.id == session_id).with_for_update()
+            )
+            if current is None:
+                raise ValueError(f"会话[{session_id}]不存在，请核实后重试")
+            session = current.to_domain()
+            if skill_bindings is not None:
+                session.set_skill_bindings(skill_bindings)
+            if clear_skill:
+                session.set_primary_skill(None)
+            elif skill_id is not None:
+                session.set_primary_skill(skill_id)
+            values["skill_id"] = session.skill_id
+            values["skill_bindings"] = [
+                item.model_dump(mode="json") for item in session.skill_bindings
+            ]
         if thinking_enabled is not None:
             values["thinking_enabled"] = thinking_enabled
         if operator_domains is not None:

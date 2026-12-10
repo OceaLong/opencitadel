@@ -8,6 +8,8 @@ are limited to registered targets and owned ReplicaSets; Secrets are never read.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from datetime import UTC, datetime
 from typing import Any
@@ -19,6 +21,8 @@ OPERATION_ANNOTATION = "opencitadel.io/operation-id"
 PAYLOAD_ANNOTATION = "opencitadel.io/payload-digest"
 REVISION_ANNOTATION = "deployment.kubernetes.io/revision"
 KUBERNETES_TIMEOUT = (5, 30)
+# Stand-in for the restart timestamp a plan cannot know before the send.
+PLANNED_AT_SEND = "<send-time>"
 
 
 class NoRollbackRevision(Exception):
@@ -128,6 +132,7 @@ class KubernetesWriter:
             raise ValueError("TARGET_UID_MISMATCH")
         if not before["resource_version"] or before["resource_version"] == "None":
             raise ValueError("target has no resourceVersion")
+        spec, hint = self._spec_patch(action, target, parameters, restarted_at=None)
         body: dict[str, Any] = {
             "metadata": {
                 "uid": target["uid"],
@@ -136,23 +141,35 @@ class KubernetesWriter:
                     OPERATION_ANNOTATION: operation_id,
                     PAYLOAD_ANNOTATION: payload_digest,
                 },
-            }
+            },
+            "spec": spec,
         }
+        return {"patch": body, "before": before, "after_hint": hint}
+
+    def _spec_patch(
+        self,
+        action: str,
+        target: dict[str, str],
+        parameters: dict[str, Any],
+        *,
+        restarted_at: str | None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """The business ``spec`` patch of one action and its after-hint (reads only).
+
+        ``restarted_at`` None stamps the send time; plans pass a placeholder so
+        their digest is stable.
+        """
         hint: dict[str, Any] = {}
         if action == "restart_workload":
-            hint["restarted_at"] = datetime.now(UTC).isoformat()
-            body["spec"] = {
+            hint["restarted_at"] = restarted_at or datetime.now(UTC).isoformat()
+            return {
                 "template": {
-                    "metadata": {
-                        "annotations": {
-                            RESTARTED_AT_ANNOTATION: hint["restarted_at"],
-                        }
-                    }
+                    "metadata": {"annotations": {RESTARTED_AT_ANNOTATION: hint["restarted_at"]}}
                 }
-            }
-        elif action == "scale_workload":
-            body["spec"] = {"replicas": parameters["replicas"]}
-        elif action == "rollback_workload":
+            }, hint
+        if action == "scale_workload":
+            return {"replicas": parameters["replicas"]}, hint
+        if action == "rollback_workload":
             sets = self._list_replica_sets(target["namespace"], target["workload"])
             sets = [
                 rs
@@ -178,13 +195,36 @@ class KubernetesWriter:
             template = client.ApiClient().sanitize_for_serialization(previous.spec.template)
             # Replace the whole template; merge alone leaves fields introduced
             # after the selected revision and is not an actual rollback.
-            body["spec"] = {"template": {**template, "$patch": "replace"}}
             hint["rolled_back_to_revision"] = self._object_annotations(previous).get(
                 REVISION_ANNOTATION
             )
-        else:
-            raise ValueError("unsupported action")
-        return {"patch": body, "before": before, "after_hint": hint}
+            return {"template": {**template, "$patch": "replace"}}, hint
+        raise ValueError("unsupported action")
+
+    def plan(
+        self, action: str, target: dict[str, str], parameters: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Read-only dry run of ``prepare``: current snapshot and the spec patch.
+
+        Reads the registered workload (and, for rollback, its owned ReplicaSets)
+        exactly as ``prepare`` does; never patches anything.
+        """
+        item = self._read(target["namespace"], target["workload"], target["kind"])
+        before = self._snapshot(item)
+        # The live pod template as a hash only (image, env, command, resources
+        # ...): any spec edit is plan drift, and no literal is revealed.
+        from kubernetes import client
+
+        template = client.ApiClient().sanitize_for_serialization(
+            getattr(item.spec, "template", None)
+        )
+        before["template_sha256"] = hashlib.sha256(
+            json.dumps(template, sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+        spec, hint = self._spec_patch(
+            action, {**target, "uid": before["uid"]}, parameters, restarted_at=PLANNED_AT_SEND
+        )
+        return {"before": before, "patch": {"spec": spec}, "after_hint": hint}
 
     def apply_prepared(self, target: dict[str, str], patch: dict[str, Any]) -> dict[str, Any]:
         item = self._patch(target["namespace"], target["workload"], target["kind"], patch)

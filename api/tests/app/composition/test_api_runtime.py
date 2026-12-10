@@ -37,6 +37,12 @@ class _PolicyRepository:
     async def load_active_pair(self) -> RuntimePolicyPair:
         return self.pair
 
+    async def load_execution_revision(self, revision_id):
+        revision = self.pair.execution.revision
+        if revision.id != revision_id:
+            raise LookupError(revision_id)
+        return revision
+
 
 @dataclass
 class _FakePostgres:

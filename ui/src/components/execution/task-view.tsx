@@ -209,7 +209,7 @@ export function TaskView({
           </dl>
         </>,
       )}
-      <ExecutionUsageSummary usage={run.usage} />
+      <ExecutionUsageSummary usage={run.usage} runId={run.run_id} />
       {(waiting.length > 0 || run.wait_reason) &&
         block(
           t("currentFocus"),

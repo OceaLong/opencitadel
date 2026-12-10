@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -208,6 +208,23 @@ class ProposePatrolRemediationRequest(BaseModel):
     workload: str | None = Field(default=None, min_length=1, max_length=255)
 
 
+class PatrolRemediationPlanPreview(BaseModel):
+    """Ops Actuator ``plan_operation`` preview bound into the approval subject.
+
+    ``ready``: the plan whose ``plan_digest`` the approval covers;
+    ``preview_unavailable``: no usable plan (``reason``).
+    """
+
+    status: Literal["ready", "preview_unavailable"]
+    reason: str | None = None
+    plan_digest: str | None = None
+    capability_hash: str | None = None
+    target: dict[str, Any] | None = None
+    before_snapshot: dict[str, Any] | None = None
+    planned_patch: dict[str, Any] | None = None
+    impact_summary: str | None = None
+
+
 class PatrolRemediationResponse(BaseModel):
     id: str
     pack_id: str
@@ -241,10 +258,21 @@ class PatrolRemediationResponse(BaseModel):
     created_by: str
     created_at: datetime
     updated_at: datetime
+    # Policy tier the proposal was evaluated at (Phase 4): T2 needs two
+    # distinct approvers. None on proposals made before it was recorded.
+    policy_tier: Literal["T0", "T1", "T2", "T3"] | None = None
+    # Actuator plan preview; present on the propose response only (it lives in
+    # the remediation Run's input, not on the stored proposal).
+    plan_preview: PatrolRemediationPlanPreview | None = None
 
     @classmethod
     def from_domain(cls, remediation: PatrolRemediation) -> PatrolRemediationResponse:
-        return cls.model_validate(remediation.model_dump(mode="json"))
+        return cls.model_validate(
+            {
+                **remediation.model_dump(mode="json"),
+                "plan_preview": remediation.plan_preview,
+            }
+        )
 
 
 class PatrolRemediationListResponse(BaseModel):

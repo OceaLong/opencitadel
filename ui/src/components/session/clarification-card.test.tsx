@@ -11,11 +11,13 @@ vi.mock("next-intl", () =>
     clarificationTitle: "Your choice is needed",
     clarificationDecline: "Decline",
     sendFailed: "Failed to send response",
+    inputRequestFrom: "From MCP server",
+    inputRequestSubmit: "Submit",
   }),
 );
 vi.mock("sonner", () => mockSonner());
 
-import { ClarificationCard } from "./clarification-card";
+import { ClarificationCard, inputContent } from "./clarification-card";
 
 const baseProps = {
   question: "Which environment should I target?",
@@ -112,5 +114,62 @@ describe("ClarificationCard", () => {
     });
     expect(buttonsOf(container).every((button) => button.disabled)).toBe(false);
     await unmount();
+  });
+
+  it("renders an MCP input request as a form and submits typed content", async () => {
+    const onSubmit = vi.fn();
+    const fields = {
+      type: "object" as const,
+      properties: {
+        name: { type: "string" as const, title: "收件人" },
+        count: { type: "integer" as const },
+        urgent: { type: "boolean" as const },
+      },
+      required: ["name"],
+    };
+    const { container, unmount } = await renderComponent(
+      <ClarificationCard
+        question="收件人？"
+        choices={[]}
+        server="fixture"
+        fields={fields}
+        onChoose={vi.fn()}
+        onDecline={vi.fn()}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect(container.textContent).toContain("From MCP server");
+    expect(container.textContent).toContain("收件人 *");
+    const name = container.querySelector<HTMLInputElement>("#input-request-name")!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setValue.call(name, "张三");
+      name.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      buttonsOf(container)
+        .find((button) => button.textContent === "Submit")!
+        .click();
+    });
+
+    expect(onSubmit).toHaveBeenCalledWith({ name: "张三", urgent: false });
+    await unmount();
+  });
+
+  it("builds answer content: numbers converted, empty optional fields omitted", () => {
+    const fields = {
+      type: "object" as const,
+      properties: {
+        name: { type: "string" as const },
+        count: { type: "number" as const },
+        tags: { type: "array" as const, items: { type: "string" as const, enum: ["a", "b"] } },
+      },
+      required: ["count"],
+    };
+    expect(inputContent(fields, { name: "", count: "2.5", tags: ["b"] })).toEqual({
+      count: 2.5,
+      tags: ["b"],
+    });
   });
 });

@@ -96,7 +96,7 @@ async def test_late_physical_receipt_may_still_settle_independent_usage():
         async def before_send(self, model, payload):
             return "physical-1"
 
-        async def after_send(self, identity, usage, revision):
+        async def after_send(self, identity, usage, revision, **_evidence):
             receipts.append((identity, usage, revision))
 
     async def send():

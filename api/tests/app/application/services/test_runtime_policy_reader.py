@@ -21,13 +21,24 @@ from app.domain.runtime_policy import (
 
 
 class _Clock:
+    """Wall clock plus the monotonic clock the reader measures freshness with."""
+
     def __init__(self) -> None:
         self.now = datetime(2026, 8, 26, 1, 0, tzinfo=UTC)
+        self.elapsed = 0.0
 
     def __call__(self) -> datetime:
         return self.now
 
+    def monotonic(self) -> float:
+        return self.elapsed
+
     def advance(self, *, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+        self.elapsed += seconds
+
+    def step_wall_clock(self, *, seconds: float) -> None:
+        """NTP/operator step of the wall clock only; elapsed time is unaffected."""
         self.now += timedelta(seconds=seconds)
 
 
@@ -95,6 +106,7 @@ def _reader(repository: _PolicyRepository, clock: _Clock):
         refresh_interval_seconds=5,
         max_staleness_seconds=30,
         clock=clock,
+        monotonic=clock.monotonic,
     )
 
 
@@ -197,3 +209,33 @@ async def test_initialization_fails_closed_without_policy_head() -> None:
 
     assert reader.readiness().initialized is False
     assert reader.readiness().ready is False
+
+
+@pytest.mark.asyncio
+async def test_stepped_back_wall_clock_cannot_keep_a_stale_cache_fresh() -> None:
+    from app.domain.runtime_policy import RuntimePolicyStaleError
+
+    clock = _Clock()
+    repository = _PolicyRepository(_pair(version=1, requests_per_minute=120))
+    reader = _reader(repository, clock)
+    await reader.initialize()
+    repository.error = OSError("postgres unreachable")
+    # 31 s really elapse while the wall clock is stepped back an hour.
+    clock.advance(seconds=31)
+    clock.step_wall_clock(seconds=-3600)
+    with pytest.raises(RuntimePolicyStaleError):
+        await reader.active_operations(require_fresh=True, now=clock())
+    assert reader.readiness().ready is False
+
+
+@pytest.mark.asyncio
+async def test_stepped_back_wall_clock_does_not_stall_refresh() -> None:
+    clock = _Clock()
+    repository = _PolicyRepository(_pair(version=1, requests_per_minute=120))
+    reader = _reader(repository, clock)
+    await reader.initialize()
+    repository.pair = _pair(version=2, requests_per_minute=7)
+    clock.step_wall_clock(seconds=-3600)
+    clock.advance(seconds=5)
+    active = await reader.active_operations(require_fresh=True, now=clock())
+    assert active.revision.policy.traffic.requests_per_minute == 7

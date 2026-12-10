@@ -277,7 +277,7 @@ async def test_api_role_only_narrow_owned_uploads_and_publication_lock(definitio
 
 async def test_cancelled_abandoned_unknown_and_pending_results_still_have_obligations():
     state = SimpleNamespace(
-        status="cancelled", active_activity_ids=(), pending_approval_id=None, effect_operations=()
+        status="cancelled", active_activity_ids=(), pending_approvals=(), effect_operations=()
     )
     assert not has_execution_obligation(state)
     for effect_state, awaiting, conflict in [

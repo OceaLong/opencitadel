@@ -16,6 +16,7 @@ async def seed_execution_definition_heads(settings):
             drivername="postgresql+asyncpg"
         ),
         pool_pre_ping=True,
+        hide_parameters=True,
     )
     sessions = async_sessionmaker(
         engine,

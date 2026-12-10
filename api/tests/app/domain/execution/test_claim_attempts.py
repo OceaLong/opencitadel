@@ -13,7 +13,8 @@ def test_claim_schema_preserves_baseline_and_old_unknown():
         "MarkActivityOutcomeUnknown",
     ):
         assert aggregate.command_registry.latest_version(name) == (
-            3 if name == "FailActivity" else 2
+            # P3-07: unknown outcomes carry public data too (v3).
+            3 if name in {"FailActivity", "MarkActivityOutcomeUnknown"} else 2
         )
     version, payload = aggregate.event_registry.upcast(
         "ActivityCallStarted",
@@ -56,7 +57,7 @@ def test_old_failure_upcasts_without_inventing_drift_evidence():
 
 def test_request_v2_captures_generation_and_known_parent_without_redefining_v1():
     aggregate = RunAggregate()
-    assert aggregate.command_registry.latest_version("RequestActivity") == 4
+    assert aggregate.command_registry.latest_version("RequestActivity") == 5
     _, old = aggregate.event_registry.upcast(
         "ActivityRequested",
         1,

@@ -23,14 +23,18 @@ from app.application.dto.execution_view import (
     ViewPage,
     ViewScope,
 )
+from app.application.execution.content_sanitization import sanitize_content
+from app.application.execution.view_facts import safe_text, step_to_public, usage_to_public
 from app.application.ports.execution_view import (
     ExecutionViewPort,
     ViewCursorInvalid,
     ViewNotFound,
     ViewRevisionExpired,
 )
+from app.domain.execution.trace_identity import trace_id_for
 from app.domain.models.playback import PlaybackBoundary
 from app.domain.models.scope import OwnerScope
+from app.domain.services.tools.credential_patterns import redact_credentials
 
 
 def _duration(start, end, boundary):
@@ -43,6 +47,8 @@ def _duration(start, end, boundary):
 
 def assemble_view(*, scope, boundary, state, latest_available, missing_intervals):
     raw = dict(state.get("run", {}).get(str(boundary.run_id), {}))
+    if "usage" in raw:
+        raw["usage"] = usage_to_public(raw["usage"])
     if not raw.get("family") or not raw.get("status"):
         raise ViewRevisionExpired("run state is not reconstructable at this boundary")
     completeness = dict(
@@ -89,9 +95,7 @@ def assemble_view(*, scope, boundary, state, latest_available, missing_intervals
         steps=steps,
         next_cursor=None,
         revision=boundary.projection_revision,
-        approvals=[
-            ApprovalView(**{"approval_id": k, **v}) for k, v in state.get("approval", {}).items()
-        ],
+        approvals=[_approval_view(k, v) for k, v in state.get("approval", {}).items()],
         artifacts=[
             ArtifactReference(**{"artifact_id": k, **v})
             for k, v in state.get("artifact", {}).items()
@@ -101,7 +105,7 @@ def assemble_view(*, scope, boundary, state, latest_available, missing_intervals
 
 
 def assemble_step(boundary, identity, raw_step):
-    fields = {k: v for k, v in raw_step.items() if k in StepView.model_fields}
+    fields = {k: v for k, v in step_to_public(raw_step).items() if k in StepView.model_fields}
     return StepView(
         **{
             "kind": "unknown",
@@ -150,7 +154,7 @@ def _filters(filters, kind):
     enums = {
         "family": {x.value for x in RunFamily},
         "state": {x.value for x in RunStatus},
-        "mode": {"production", "recorded", "isolated", "unknown"},
+        "mode": {"production", "recorded", "isolated", "replay_full", "unknown"},
         "purpose": {"production", "evaluation_subject", "evaluation_judge", "unknown"},
         "kind": {"model", "tool", "activity", "phase", "approval", "clarification", "unknown"},
         "status": {
@@ -193,6 +197,9 @@ def _limit(value, maximum):
     return value
 
 
+_PLAN_STATUSES = frozenset({"pending", "in_progress", "done", "blocked", "skipped"})
+
+
 @dataclass(frozen=True)
 class StepCut:
     """Authorized exact Step and immutable formal cut, with F04's own cursor."""
@@ -203,11 +210,22 @@ class StepCut:
 
 
 class ExecutionViewService:
-    def __init__(self, port: ExecutionViewPort, *, cursor_secret: bytes):
+    def __init__(
+        self, port: ExecutionViewPort, *, cursor_secret: bytes, trace_url_template: str = ""
+    ):
         if len(cursor_secret) < 16:
             raise ValueError("cursor secret must contain at least 16 bytes")
         self.port = port
         self.cursor_secret = cursor_secret
+        self.trace_url_template = trace_url_template
+
+    def _trace_url(self, trace_id):
+        if not self.trace_url_template:
+            return None
+        try:
+            return self.trace_url_template.format(trace_id=trace_id)
+        except (KeyError, IndexError, ValueError):
+            return None
 
     def _encode(self, scope, kind, **payload):
         raw = json.dumps(
@@ -277,6 +295,8 @@ class ExecutionViewService:
         page.at = self._at(scope, boundary, generation)
         first = await self.port.first_replayable(session, scope, boundary)
         page.run.first_replayable_cursor = self._at(scope, first, generation) if first else None
+        page.run.trace_id = trace_id_for(await self.port.root_run_id(session, scope, run_id))
+        page.run.trace_url = self._trace_url(page.run.trace_id)
         return page, boundary, snapshot
 
     async def _step_page(self, session, scope, page, boundary, storage, filters, after, limit):
@@ -327,6 +347,26 @@ class ExecutionViewService:
                 reason="VERSION_UNAVAILABLE" if row["state"] == "version_unavailable" else None,
                 **row,
             )
+
+    async def run_tools(self, scope: OwnerScope, run_id: UUID) -> dict:
+        """The Run's tool exposure sets (P3-06), under the same Run visibility as every read."""
+        async with self.port.transaction() as session:
+            await self.port.capture_run(session, scope, run_id)
+            stored = await self.port.tool_exposure(session, scope, run_id)
+        return run_tools_view(stored)
+
+    async def run_delegations(self, scope: OwnerScope, run_id: UUID) -> list[dict]:
+        """The Run's delegations and their child Runs (P3-07), under the same Run visibility."""
+        async with self.port.transaction() as session:
+            await self.port.capture_run(session, scope, run_id)
+            return await self.port.delegations(session, scope, run_id)
+
+    async def run_plan(self, scope: OwnerScope, run_id: UUID) -> dict:
+        """The Run's recorded plan and version timeline (P3-08), under the same visibility."""
+        async with self.port.transaction() as session:
+            await self.port.capture_run(session, scope, run_id)
+            stored = await self.port.run_plan(session, scope, run_id)
+        return run_plan_view(stored)
 
     async def get_production_cut(self, scope, run_id, at, rows):
         """Reuse exact reader authority; expose only run-local public observation ordering."""
@@ -529,3 +569,132 @@ class ExecutionViewService:
                 completeness=page.run.completeness,
                 latest_available=page.run.latest_available,
             )
+
+
+def run_tools_view(stored: dict) -> dict:
+    """Public exposure sets from the projection rows and the newest exposure plan.
+
+    ``core`` and ``reason`` come from the newest (bounded) plan, ``unrecorded``
+    when the Run never published one (no tools, replayed/isolated catalog, or
+    projected before P3-06); ``deferred_hit`` from the projection in exposure
+    order; the deferred catalog is the plan's minus every later hit, with
+    descriptions (present only for catalogs of at most 40 tools) sanitized
+    like any public content.
+    """
+    plan = stored.get("plan") or {}
+    rows = stored.get("rows") or ()
+    hits = [name for name, source, _ in rows if source == "search"]
+    core = plan.get("core") if plan else [name for name, source, _ in rows if source == "core"]
+    exposed = set(hits)
+    return {
+        "core": [_tool_name(name) for name in core or ()],
+        "deferred_hit": [_tool_name(name) for name in hits],
+        "deferred_catalog": [
+            {
+                "name": _tool_name(entry.get("name")),
+                "description": sanitize_content(str(entry.get("description") or "")),
+            }
+            for entry in plan.get("deferred_catalog") or ()
+            if isinstance(entry, dict) and entry.get("name") not in exposed
+        ],
+        "deferred_by_pack": [
+            {"pack": _tool_name(item.get("pack")), "count": int(item.get("count") or 0)}
+            for item in plan.get("deferred_by_pack") or ()
+            if isinstance(item, dict)
+        ],
+        "deferred_total": int(plan.get("deferred_total") or 0),
+        "truncated": int(plan.get("truncated") or 0),
+        "reason": plan.get("reason") or "unrecorded",
+    }
+
+
+def _plan_text(value, limit: int) -> str:
+    """Model-authored plan text as the UI sees it: credentials redacted, sanitized."""
+    if not isinstance(value, str):
+        return ""
+    redacted, _kinds = redact_credentials(value[:limit])
+    cleaned = sanitize_content(redacted)
+    return cleaned if isinstance(cleaned, str) else ""
+
+
+def _plan_items(body) -> list[dict]:
+    items = body.get("items") if isinstance(body, dict) else None
+    return [
+        {
+            "item_id": _plan_text(item.get("item_id"), 64),
+            "title": _plan_text(item.get("title"), 200),
+            "status": item.get("status") if item.get("status") in _PLAN_STATUSES else "pending",
+            "note": _plan_text(item.get("note"), 1000) if item.get("note") else None,
+            "depends_on": [_plan_text(value, 64) for value in item.get("depends_on") or ()],
+        }
+        for item in items or ()
+        if isinstance(item, dict)
+    ]
+
+
+def _plan_change(previous: list[dict] | None, items: list[dict]) -> tuple[str, list[dict]]:
+    """``write`` (first version or replan) or ``update``, and the items it changed.
+
+    An update changes one item's status/note; a replan lists its new items and
+    those whose status or note differs from the previous version.
+    """
+    before = {item["item_id"]: item for item in previous or ()}
+    shape = [(item["item_id"], item["title"], item["depends_on"]) for item in items]
+    same_shape = previous is not None and shape == [
+        (item["item_id"], item["title"], item["depends_on"]) for item in previous
+    ]
+    changes = [
+        {"item_id": item["item_id"], "title": item["title"], "status": item["status"]}
+        for item in items
+        if item["item_id"] not in before
+        or (before[item["item_id"]]["status"], before[item["item_id"]]["note"])
+        != (item["status"], item["note"])
+    ]
+    return ("update" if same_shape else "write"), changes
+
+
+def run_plan_view(stored: dict) -> dict:
+    """The recorded plan head (items sanitized) and one timeline entry per version.
+
+    Plan text is model-authored, so it is not fenced as untrusted but every
+    title/note is credential-redacted and sanitized like any public content.
+    """
+    head = stored.get("head")
+    versions = stored.get("versions") or ()
+    if not isinstance(head, dict):
+        return {"plan_id": None, "version": 0, "items": [], "history": [], "truncated": 0}
+    history, previous, current = [], None, []
+    for value in versions:
+        items = _plan_items(value.get("body"))
+        kind, changes = _plan_change(previous, items)
+        history.append(
+            {
+                "version": value["version"],
+                "digest": value["digest"],
+                "round_index": value["created_from_round"],
+                "recorded_at": value["recorded_at"],
+                "kind": kind,
+                "changes": changes,
+            }
+        )
+        previous = items
+        if value["digest"] == head.get("digest"):
+            current = items
+    return {
+        "plan_id": head.get("plan_id"),
+        "version": head["version"],
+        "items": current,
+        "history": history,
+        "truncated": int(stored.get("truncated") or 0),
+    }
+
+
+def _tool_name(value) -> str:
+    return safe_text(value, 255) or ""
+
+
+def _approval_view(approval_id: str, facts: dict) -> ApprovalView:
+    """Quorum progress is shown only while the approval waits (stale once settled)."""
+    if facts.get("status") != "waiting":
+        facts = {**facts, "quorum_progress": None}
+    return ApprovalView(**{"approval_id": approval_id, **facts})

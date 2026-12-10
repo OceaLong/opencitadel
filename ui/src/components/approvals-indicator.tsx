@@ -29,6 +29,10 @@ export function ApprovalsIndicator({ className }: { className?: string }) {
   const pathname = usePathname();
   const { user, loading: authLoading } = useAuth();
   const [pendingCount, setPendingCount] = useState(0);
+  // 待审批里有 T2（双人审批）时角标加描边并换用更明确的无障碍标签。
+  // 局限：/api/approvals 没有按 tier 过滤或计数的参数，这里只看角标拉取的前
+  // COUNT_FETCH_LIMIT 条待审批；更早的 T2 落在第 10 条之后时不会点亮。
+  const [highRisk, setHighRisk] = useState(false);
 
   useEffect(() => {
     // 未登录时组件不渲染（下方 return null），无需在此重置计数。
@@ -40,7 +44,10 @@ export function ApprovalsIndicator({ className }: { className?: string }) {
           { status: "pending", limit: COUNT_FETCH_LIMIT },
           { skipAuthRefresh: true, skipAuthRedirect: true },
         );
-        if (!cancelled) setPendingCount(data.items.length);
+        if (!cancelled) {
+          setPendingCount(data.items.length);
+          setHighRisk(data.items.some((item) => item.tier === "T2"));
+        }
       } catch {
         // 静默失败：角标只是辅助提示，不打断当前页面。
       }
@@ -56,14 +63,15 @@ export function ApprovalsIndicator({ className }: { className?: string }) {
   }, [authLoading, user, pathname]);
 
   if (authLoading || !user) return null;
+  const label = highRisk ? t("indicatorHighRisk") : t("indicatorLabel");
 
   return (
     <Button
       variant="outline"
       size="icon-sm"
       className={cn("relative", className)}
-      aria-label={t("indicatorLabel")}
-      title={t("indicatorLabel")}
+      aria-label={label}
+      title={label}
       asChild
     >
       <Link href="/approvals">
@@ -71,7 +79,11 @@ export function ApprovalsIndicator({ className }: { className?: string }) {
         {pendingCount > 0 && (
           <Badge
             variant="destructive"
-            className="text-2xs absolute -top-1 -right-1 flex size-4 items-center justify-center rounded-full p-0"
+            data-high-risk={highRisk ? "true" : undefined}
+            className={cn(
+              "text-2xs absolute -top-1 -right-1 flex size-4 items-center justify-center rounded-full p-0",
+              highRisk && "ring-warning ring-2",
+            )}
           >
             {pendingCount > 9 ? "9+" : pendingCount}
           </Badge>

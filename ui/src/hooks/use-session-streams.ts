@@ -8,6 +8,13 @@ import { modelErrorMessage } from "@/lib/api/inference-errors";
 import { sessionApi } from "@/lib/api/session";
 import type { SessionDetail, SSEEventData } from "@/lib/api/types";
 import { reduceSessionStatusState, type SessionStatusReductionState } from "@/lib/session-events";
+import {
+  EMPTY_STREAMING_TEXT,
+  reduceStreamingText,
+  type StreamingText,
+} from "@/lib/session-events/streaming-text";
+
+export { reduceStreamingText, type StreamingText };
 
 function isSessionMissingError(err: unknown): boolean {
   if (err instanceof ApiError) {
@@ -79,6 +86,8 @@ export function useSessionStreams({
   const [admissionRevision, setAdmissionRevision] = useState(0);
   const [streamStatus, setStreamStatus] = useState<SessionStreamStatus>("idle");
   const [streamError, setStreamError] = useState<Error | null>(null);
+  // Display-only; the formal assistant message / terminal status always replaces it.
+  const [streamingText, setStreamingText] = useState<StreamingText>(EMPTY_STREAMING_TEXT);
   const emptyStreamCleanupRef = useRef<(() => void) | null>(null);
   const messageStreamCleanupRef = useRef<(() => void) | null>(null);
   const emptyStreamRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -154,6 +163,16 @@ export function useSessionStreams({
     setStreamError(null);
     const accepted = appendLatestEvent(ev);
     if (!accepted) return;
+    if (ev.type === "resource_build" || ev.type === "tool") {
+      setStreamingText((state) => reduceStreamingText(state, ev));
+    } else if (
+      ev.type === "done" ||
+      ev.type === "error" ||
+      (ev.type === "message" && ev.data.role === "assistant") ||
+      (ev.type === "session_status" && ev.data.status !== "running")
+    ) {
+      setStreamingText((state) => (state.activityId === null ? state : EMPTY_STREAMING_TEXT));
+    }
     if (ev.data.persist !== false && ev.data.run_id) {
       setAdmissionPending(false);
       if (
@@ -168,7 +187,10 @@ export function useSessionStreams({
       ev.data.persist !== false &&
       ev.data.run_id &&
       ev.data.run_id === activeRunRef.current &&
-      (ev.type === "approval" || (ev.type === "ask" && ev.data.status === "pending"))
+      (ev.type === "approval" ||
+        // An MCP input request is raised inside a running tool call: the Run
+        // keeps running, so generation does not end.
+        (ev.type === "ask" && ev.data.status === "pending" && ev.data.source !== "mcp_input"))
     ) {
       setStreaming(false);
     }
@@ -466,6 +488,7 @@ export function useSessionStreams({
     setAdmissionPending(false);
     setStreamStatus("idle");
     setStreamError(null);
+    setStreamingText(EMPTY_STREAMING_TEXT);
   }, [stopEmptyStream]);
 
   return {
@@ -474,6 +497,7 @@ export function useSessionStreams({
     streaming,
     streamStatus,
     streamError,
+    streamingText,
     sendMessage,
     resumeAfterExternalCommand,
     resetStreams,

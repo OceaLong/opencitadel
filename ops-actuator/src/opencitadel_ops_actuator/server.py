@@ -8,7 +8,7 @@ callers cannot mistake restart/scale/rollback for safe, repeatable reads.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -60,6 +60,19 @@ def create_server(settings: ActuatorSettings | None = None) -> FastMCP:
     ) -> dict:
         """Read a registered workload's current UID for a new approval; never patch it."""
         return await actuator.get_target(namespace, workload, kind)
+
+    @server.tool(name="plan_operation", annotations=READ_ONLY)
+    async def plan_operation(
+        action: Literal["restart_workload", "scale_workload", "rollback_workload"],
+        namespace: str,
+        workload: str,
+        kind: Literal["deployment", "statefulset"],
+        parameters: dict[str, Any] | None = None,
+    ) -> dict:
+        """Plan a registered action: target, before snapshot, planned patch and digest; never patch."""
+        return await actuator.plan_operation(
+            namespace=namespace, workload=workload, kind=kind, action=action, parameters=parameters
+        )
 
     @server.tool(name="restart_workload", annotations=WRITE)
     async def restart_workload(

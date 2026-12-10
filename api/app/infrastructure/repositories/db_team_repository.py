@@ -2,10 +2,16 @@ from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.errors import ConflictError
 from app.domain.models.resource_pin import ResourcePinned
 from app.domain.models.team import Team, TeamMember, TeamRole
 from app.domain.repositories.team_repository import TeamRepository
 from app.infrastructure.models.team import TeamMemberORM, TeamORM
+from app.infrastructure.repositories.db_approver_group_repository import (
+    drop_group_memberships,
+    lock_team_approvers,
+)
+from app.infrastructure.security.run_grant_authorization import lock_or_busy
 
 # Team-scoped resource tables carrying both team_id and owner_user_id. Kept in
 # sync with db_user_repository._OWNED_RESOURCE_TABLES so team teardown and
@@ -78,6 +84,8 @@ class DBTeamRepository(TeamRepository):
         await self.db_session.flush()
 
     async def delete_by_id(self, team_id: str) -> None:
+        # Cascades every membership and approver group of the team.
+        await lock_team_approvers(self.db_session, team_id, exclusive=True)
         try:
             await self.db_session.execute(delete(TeamORM).where(TeamORM.id == team_id))
         except DBAPIError as error:
@@ -88,6 +96,14 @@ class DBTeamRepository(TeamRepository):
                     "resource is pinned", resource_kind="team", resource_id=team_id
                 ) from error
             raise
+
+    async def lock_members_against_sends(self, team_id: str) -> None:
+        await lock_or_busy(
+            self.db_session,
+            text("SELECT 1 FROM team_members WHERE team_id = :team FOR UPDATE"),
+            {"team": team_id},
+            error=ConflictError("A tool call of a team member's Run is being sent; retry"),
+        )
 
     async def transfer_resources_to_owner(self, team_id: str, owner_user_id: str) -> int:
         moved = 0
@@ -132,6 +148,8 @@ class DBTeamRepository(TeamRepository):
             self.db_session.add(TeamMemberORM.from_domain(member))
 
     async def update_member_role(self, team_id: str, user_id: str, role: TeamRole) -> None:
+        # A role is an approver standing: wait for in-flight approval decisions.
+        await lock_team_approvers(self.db_session, team_id, exclusive=True)
         await self.db_session.execute(
             update(TeamMemberORM)
             .where(TeamMemberORM.team_id == team_id, TeamMemberORM.user_id == user_id)
@@ -139,6 +157,19 @@ class DBTeamRepository(TeamRepository):
         )
 
     async def remove_member(self, team_id: str, user_id: str) -> None:
+        # A send for a Run this member requested holds the row (shared) until
+        # it returns (P4-05 grant guard): wait a bounded time, then 409.
+        await lock_or_busy(
+            self.db_session,
+            text(
+                "SELECT user_id FROM team_members WHERE team_id = :team AND user_id = :user"
+                " FOR UPDATE"
+            ),
+            {"team": team_id, "user": user_id},
+            error=ConflictError("A tool call of this member's Run is being sent; retry"),
+        )
+        await lock_team_approvers(self.db_session, team_id, exclusive=True)
+        await drop_group_memberships(self.db_session, user_id, team_id=team_id)
         await self.db_session.execute(
             delete(TeamMemberORM).where(
                 TeamMemberORM.team_id == team_id,

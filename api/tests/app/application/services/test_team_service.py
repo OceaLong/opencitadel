@@ -74,6 +74,9 @@ class InMemoryTeamRepo:
         self.deleted_team_ids.append(team_id)
         self.teams.pop(team_id, None)
 
+    async def lock_members_against_sends(self, team_id: str) -> None:
+        return None
+
     async def transfer_resources_to_owner(self, team_id: str, owner_user_id: str) -> int:
         self.transfer_calls.append((team_id, owner_user_id))
         return self.resource_count_by_team.get(team_id, 0)

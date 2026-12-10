@@ -81,7 +81,7 @@ def test_native_openai_actual_sdk_payload_is_guarded_before_transport(
             guarded.append(dict(payload))
             return "physical"
 
-        async def after_send(self, identity, usage, revision):
+        async def after_send(self, identity, usage, revision, **_evidence):
             settled.append(identity)
 
     async def create(**payload):
@@ -177,7 +177,7 @@ def test_native_http_final_payload_includes_tools_and_rejects_changed_bound(prov
             guarded.append(payload)
             return "physical"
 
-        async def after_send(self, identity, usage, revision):
+        async def after_send(self, identity, usage, revision, **_evidence):
             assert identity == "physical"
 
     async def transport(request):

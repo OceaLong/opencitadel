@@ -236,6 +236,58 @@ def test_minimal_compose_inputs_render_without_optional_ops_credentials(tmp_path
         assert environment["SANDBOX_IMAGE"] == "custom-sandbox"
 
 
+def test_evidence_signing_preset_env_file_reaches_only_the_api(tmp_path) -> None:
+    env_file = tmp_path / "installation.env"
+    api_env_file = tmp_path / "api-only.env"
+    env_file.write_text(
+        "\n".join(
+            f"{key}={key.lower()}-for-config-contract-32"
+            for key in (
+                "POSTGRES_ADMIN_PASSWORD",
+                "POSTGRES_MIGRATION_PASSWORD",
+                "POSTGRES_PASSWORD",
+                "POSTGRES_KERNEL_PASSWORD",
+                "API_KEY_SECRET",
+                "AUDIT_SIGNING_KEY",
+                "JWT_SECRET",
+                "SESSION_SECRET",
+                "SANDBOX_TOKEN_SEED",
+                "SANDBOX_BROKER_TOKEN",
+                "REDIS_PASSWORD",
+                "MINIO_SECRET_KEY",
+            )
+        )
+        + f"\nCOMPOSE_PROFILES=local\nOPENCITADEL_ENV_FILE={env_file}\n"
+        + f"OPENCITADEL_API_ENV_FILE={api_env_file}\n"
+    )
+    api_env_file.write_text(
+        "EVIDENCE_SIGNING_KEY_ID=offline-2026\n"
+        "EVIDENCE_SIGNING_PRIVATE_KEY_B64=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n"
+    )
+    result = subprocess.run(
+        ["docker", "compose", "--env-file", str(env_file), "config", "--format", "json"],
+        cwd=REPO_ROOT,
+        env={"PATH": os.environ["PATH"]},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    services = json.loads(result.stdout)["services"]
+    for name, service in services.items():
+        has_preset = "EVIDENCE_SIGNING_PRIVATE_KEY_B64" in service.get("environment", {})
+        assert has_preset is (name == "opencitadel-api"), name
+    assert services["opencitadel-api"]["environment"]["EVIDENCE_SIGNING_KEY_ID"] == "offline-2026"
+    # Without the API-only file the stack still renders (the file is optional).
+    api_env_file.unlink()
+    subprocess.run(
+        ["docker", "compose", "--env-file", str(env_file), "config", "--format", "json"],
+        cwd=REPO_ROOT,
+        env={"PATH": os.environ["PATH"]},
+        capture_output=True,
+        check=True,
+    )
+
+
 def test_quickstart_pins_every_compose_call_to_its_validated_project() -> None:
     quickstart = _read("scripts/quickstart.sh")
 
@@ -300,3 +352,54 @@ def test_bilingual_architecture_docs_describe_only_final_composition_model() -> 
             assert marker in content
         assert "dependency-injector" not in content
         assert "implicit commit" not in content.lower()
+
+
+def test_ci_eval_gate_job_blocks_and_archives_report() -> None:  # P5-A15
+    ci = yaml.safe_load(_read(".github/workflows/ci.yml"))
+    job = ci["jobs"]["eval-gate"]
+    assert job["name"] == "Evaluation gate (replay_full, zero provider)"
+    assert job["needs"] == ["api-test"]
+    assert "continue-on-error" not in job
+    assert job["env"]["ENV"] == "test"
+    for key in (
+        "PHYSICAL_GLOBAL_CONCURRENCY",
+        "PHYSICAL_USER_CONCURRENCY",
+        "PHYSICAL_PROVIDER_CONCURRENCY",
+        "POSTGRES_KERNEL_USER",
+        "POSTGRES_KERNEL_PASSWORD",
+    ):
+        assert key in job["env"]
+    steps = job["steps"]
+    run_text = "\n".join(str(s.get("run", "")) for s in steps)
+    assert "app.migrate" in run_text
+
+    # The blocking step calls the CLI directly (make maps every failure to 2)
+    # and may not swallow a failure.
+    gate = [
+        s
+        for s in steps
+        if "python -m app.eval_gate" in str(s.get("run", ""))
+        and "eval-gate.yaml" in str(s.get("run", ""))
+    ]
+    assert len(gate) == 1
+    assert "continue-on-error" not in gate[0]
+    assert "make eval-gate" not in run_text
+    assert "|| true" not in gate[0]["run"]
+    assert "--junit" in gate[0]["run"]
+    assert "--summary" in gate[0]["run"]
+    assert "if" not in gate[0] or gate[0]["if"] == "success()"
+
+    # The demo-fail step must see exactly exit code 1, not any non-zero code.
+    demo = [s for s in steps if "eval-gate.demo-fail.yaml" in str(s.get("run", ""))]
+    assert len(demo) == 1
+    assert "continue-on-error" not in demo[0]
+    assert "-ne 1" in demo[0]["run"] or "!= 1" in demo[0]["run"]
+    assert "exit 1" in demo[0]["run"]
+    assert "python -m app.eval_gate" in demo[0]["run"]
+    assert steps.index(demo[0]) > steps.index(gate[0])
+
+    uploads = [s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+    assert len(uploads) == 1
+    assert uploads[0]["if"] == "always()"
+    assert uploads[0]["with"]["name"] == "eval-gate-report"
+    assert "tmp/eval-gate" in uploads[0]["with"]["path"]

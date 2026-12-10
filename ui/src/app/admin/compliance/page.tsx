@@ -6,6 +6,7 @@ import { useTranslations } from "next-intl";
 import { Download, ShieldCheck, ShieldX } from "lucide-react";
 import { toast } from "sonner";
 
+import { EvidenceExportOptions } from "@/components/admin/evidence-export-options";
 import { EmptyState } from "@/components/empty-state";
 import { LoadingSpinner } from "@/components/loading-spinner";
 import { PageHeader } from "@/components/page-header";
@@ -14,7 +15,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
-import { complianceApi, type EvidenceSessionItem } from "@/lib/api/compliance";
+import {
+  complianceApi,
+  type EvidenceExportOptions as ExportOptions,
+  type EvidenceSessionItem,
+} from "@/lib/api/compliance";
 import { saveBlob } from "@/lib/download";
 
 export default function AdminCompliancePage() {
@@ -27,12 +32,16 @@ export default function AdminCompliancePage() {
   const [chainOk, setChainOk] = useState<boolean | null>(null);
   const [verifyingSessionId, setVerifyingSessionId] = useState<string | null>(null);
   const [downloadingSessionId, setDownloadingSessionId] = useState<string | null>(null);
+  const [exportOptions, setExportOptions] = useState<ExportOptions>({
+    includeContent: false,
+    anchor: false,
+  });
 
   // <a href> 直连改为 authenticatedFetch + Blob：403/500 走 toast，而不是浏览器跳 JSON 错误页。
   const downloadPackage = async (sessionId: string) => {
     setDownloadingSessionId(sessionId);
     try {
-      const blob = await complianceApi.downloadEvidencePackage(sessionId);
+      const blob = await complianceApi.downloadEvidencePackage(sessionId, exportOptions);
       saveBlob(blob, `evidence-${sessionId}.zip`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("exportFailed"));
@@ -94,6 +103,16 @@ export default function AdminCompliancePage() {
           ) : null
         }
       />
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">{t("export.title")}</CardTitle>
+          <CardDescription>{t("export.description")}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <EvidenceExportOptions value={exportOptions} onChange={setExportOptions} />
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>

@@ -951,3 +951,53 @@ def test_fixed_candidate_context_precedes_discovery_and_cached_candidates():
         assert service.list_resolved_chat_models.await_count == 1
 
     asyncio.run(run())
+
+
+class _OrderErrorLLM(_FakeLLM):
+    async def stream_invoke(
+        self, messages, tools=None, response_format=None, tool_choice=None, response_schema=None
+    ):
+        self.invoke_count += 1
+        raise self.error
+        yield  # pragma: no cover - makes this an async generator
+
+
+async def _test_message_order_error_is_not_a_candidate_fault(stream):
+    from app.infrastructure.external.llm.anthropic_wire import AnthropicMessageOrderError
+
+    primary, fallback = _model("m1"), _model("m2")
+    primary_llm = _OrderErrorLLM(error=AnthropicMessageOrderError("first message must be user"))
+    fallback_llm = _FakeLLM(response={"content": "fallback"})
+    service = MagicMock()
+    service.list_resolved_chat_models = AsyncMock(return_value=[primary, fallback])
+    client = ResilientLLMClient(
+        primary_llm,
+        primary,
+        inference_model_service=service,
+        policy=_policy(max_attempts_per_call=3),
+    )
+    messages = [{"role": "assistant", "content": "x"}]
+
+    async def call():
+        if stream:
+            return await _consume_stream(client, messages, [])
+        return await client.invoke(messages)
+
+    with (
+        patch.object(
+            client._model_client_factory, "create_model_client", return_value=fallback_llm
+        ),
+        pytest.raises(AnthropicMessageOrderError) as raised,
+    ):
+        await call()
+    # Surfaces unchanged with its stable code; one attempt, no breaker charge,
+    # no failover (another candidate would build the same invalid order).
+    assert raised.value.failure_code == "MODEL_MESSAGE_ORDER_INVALID"
+    assert primary_llm.invoke_count == 1
+    assert fallback_llm.invoke_count == 0
+    client._breaker.record_failure.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_message_order_error_is_not_a_candidate_fault(stream):
+    asyncio.run(_test_message_order_error_is_not_a_candidate_fault(stream))

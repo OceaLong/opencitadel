@@ -5,6 +5,7 @@ from typing import Any
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.evaluation.trajectory import TrajectoryRecorded
 from app.domain.models.audit_log import AuditLog
 from app.domain.repositories.audit_repository import AuditRepository
 from app.domain.services.audit_chain import (
@@ -108,17 +109,33 @@ class DBAuditRepository(AuditRepository):
             "evaluation.environment.register",
             "evaluation.environment.repair",
         }
-        recording = log.action in {"evaluation.recording.create", "evaluation.recording.publish"}
+        # TrajectoryRecorded rides the recording.publish receipt of the same transaction.
+        trajectory = log.action == "evaluation.trajectory_recorded"
+        recording = trajectory or log.action in {
+            "evaluation.recording.create",
+            "evaluation.recording.rerecord",
+            "evaluation.recording.publish",
+        }
         configuration = configuration_actions.get(log.action)
         operation = (
             (configuration[0] + "." + configuration[1])
             if configuration
             else (
-                log.action.removeprefix("evaluation.")
+                "recording.publish"
+                if trajectory
+                else log.action.removeprefix("evaluation.")
                 if recording or environment
                 else log.action.removeprefix("evaluation.dataset.")
             )
         )
+        recorded = None
+        if trajectory:
+            try:
+                recorded = TrajectoryRecorded.model_validate(
+                    {key: value for key, value in log.metadata.items() if key != "revision"}
+                )
+            except ValueError as error:
+                raise PermissionError("invalid evaluation audit intent") from error
         principal, scope = authorization.principal, authorization.scope
         if (
             (
@@ -144,8 +161,10 @@ class DBAuditRepository(AuditRepository):
             )
             or log.session_id is not None
             or log.actor_ip
-            or set(log.metadata) != {"revision"}
+            or set(log.metadata)
+            != ({"revision", *TrajectoryRecorded.model_fields} if trajectory else {"revision"})
             or type(log.metadata["revision"]) is not int
+            or (recorded is not None and str(recorded.job_id) != log.resource_id)
         ):
             raise PermissionError("invalid evaluation audit intent")
         # Flush ordinary writes under original authority before the narrow bridge.
@@ -227,6 +246,31 @@ class DBAuditRepository(AuditRepository):
                 )
             ):
                 raise PermissionError("evaluation audit recording mismatch")
+            if recorded is not None and not await self.db_session.scalar(
+                text(
+                    """SELECT 1 FROM evaluation_recording_versions v
+                    JOIN evaluation_trajectories t ON t.scope_key=v.scope_key AND t.id::text=v.body->>'trajectory_id'
+                    WHERE v.scope_key=:scope AND v.id=:version AND v.job_id::text=:job
+                      AND t.digest=:trajectory AND v.body->>'source_run_id'=:run
+                      AND jsonb_array_length(t.body->'steps')=:steps
+                      AND (v.body->>'trajectory_digest')=:trajectory
+                      AND (v.body->>'cassette_digest') IS NOT DISTINCT FROM CAST(:cassette AS text)
+                      AND (CAST(:cassette AS text) IS NULL AND :entries=0 OR EXISTS(
+                        SELECT 1 FROM evaluation_model_cassettes c WHERE c.scope_key=v.scope_key
+                          AND c.digest=:cassette AND c.entry_count=:entries))"""
+                ),
+                {
+                    "scope": scope_key,
+                    "version": row["result_version"],
+                    "job": log.resource_id,
+                    "trajectory": recorded.trajectory_digest,
+                    "run": str(recorded.run_id),
+                    "steps": recorded.step_count,
+                    "cassette": recorded.cassette_digest,
+                    "entries": recorded.entry_count,
+                },
+            ):
+                raise PermissionError("evaluation audit trajectory mismatch")
         elif configuration:
             kind, mutation = configuration
             row = (

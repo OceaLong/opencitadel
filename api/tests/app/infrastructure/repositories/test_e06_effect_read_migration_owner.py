@@ -1,6 +1,8 @@
 """Exercise the E06 definer under the existing non-bypass migration role."""
 
 # ruff: noqa: F401,F811
+import os
+
 import pytest
 from sqlalchemy import text
 
@@ -30,7 +32,9 @@ def fresh_f07_database(isolated_database, monkeypatch):
     engine, config = isolated_database
     # Use the explicitly configured non-bypass owner, not a deployment-specific
     # login name: disposable test stacks provision independent role identities.
-    role = engine.url.username
+    # CI runs pytest with the bootstrap superuser as the migration login, so the
+    # owner role must come from POSTGRES_MIGRATION_USER when it is set.
+    role = os.environ.get("POSTGRES_MIGRATION_USER") or engine.url.username
     name = engine.url.database
     assert name.startswith("test_execution_view_")
     # This changes only the database created by this fixture. No cluster role,

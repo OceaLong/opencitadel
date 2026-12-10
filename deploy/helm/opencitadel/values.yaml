@@ -20,6 +20,10 @@ image:
   sandbox:
     repository: ghcr.io/ocealong/opencitadel-sandbox
     tag: ""
+  # stdio MCP 服务的运行容器（mcpRunner.enabled 时由 execution-kernel 按集成创建 Pod）。
+  mcpRunner:
+    repository: ghcr.io/ocealong/opencitadel-mcp-runner
+    tag: ""
 
 ui:
   enabled: true
@@ -88,6 +92,49 @@ opsActuator:
 
 rbac:
   create: true
+
+# 沙箱运行时（种子默认值）。仅在迁移首次写入 Operations Policy 时作为
+# sandbox.runtime_class_name / runtime_class_user_namespaces / chromium_sandbox
+# 的初始值；之后以在线 Operations Policy 为准（管理端修改即时生效）。
+sandbox:
+  # 沙箱 Pod 的 runtimeClassName（如 gvisor、kata）；空 = 集群默认运行时。
+  # 非空且 rbac.create=true 时额外渲染 ClusterRole/ClusterRoleBinding，授予
+  # execution-kernel 对该名称 RuntimeClass 的 get（resourceNames 锁定，集群级、只读），
+  # 用于建 Pod 前确认该 RuntimeClass 存在；缺失时 Run 以
+  # RUNTIME_CLASS_MISSING 失败并给出诊断。
+  runtimeClassName: ""
+  # 声明该运行时为容器提供可用的用户命名空间（Chromium 自身沙箱依赖它）。
+  runtimeClassUserNamespaces: false
+  # auto | enabled | disabled。auto：上项为 true 时去掉 --no-sandbox，否则保留
+  # 并计入 sandbox_chromium_sandbox_fallback_total；enabled：从不传
+  # --no-sandbox；disabled：总是传 --no-sandbox。
+  chromiumSandbox: auto
+
+# stdio MCP 服务不在 execution-kernel 进程内启动：每个集成记录 + 所属工作区 + 内核
+# MCP 管理器（连接池条目）一个 mcp-runner Pod（与沙箱同一 securityContext；只持有该
+# 集成的 env 凭据，经 per-Pod Secret 注入），内核经 streamable HTTP + Bearer 访问；
+# 出站只能走 egress 代理。
+mcpRunner:
+  # false：不渲染 MCP_RUNNER_IMAGE，stdio 集成连接时报 MCP_RUNNER_NOT_CONFIGURED。
+  enabled: true
+  # 镜像，空 = image.mcpRunner（tag 空回退 Chart.appVersion）。
+  image: ""
+  # runner Pod 的 runtimeClassName（如 gvisor）；空 = 沿用 sandbox.runtimeClassName
+  # （其也为空时为集群默认运行时）。
+  runtimeClassName: ""
+  memoryLimit: 512m
+  cpuLimit: 0.5
+  pidsLimit: 256
+  # 无会话持有的 runner 闲置多久后回收（runner 自身无连接同样时长后退出）。
+  idleSeconds: 600
+  # 每个 runner 接受的并发 HTTP 会话数（每个内核 MCP 管理器独占一个 runner）。
+  maxSessions: 4
+  # runner Pod 的 activeDeadlineSeconds 兜底（runner 闲置时也会自行退出）。
+  maxLifetimeSeconds: 86400
+  # 每个内核进程同时持有的 runner 上限；超出时连接以 MCP_RUNNER_LIMIT_REACHED 失败。
+  maxRunners: 32
+  # 仅开发：true 时 stdio MCP 在内核进程内启动（每次连接打 warning）。
+  stdioInProcess: false
 
 postgresql:
   enabled: true
@@ -158,10 +205,23 @@ egressProxy:
     limits:
       cpu: 500m
       memory: 256Mi
-  # 预留：按域名收紧出站白名单。当前 squid.conf 采用「私网/元数据黑名单 +
-  # 公网 Safe_ports 放行」策略，未按域名白名单过滤；如需启用需改造
-  # configmap-egress-proxy.yaml 为内联渲染而非 .Files.Get 直取静态文件。
-  allowedDomains: []
+  # 部署全局出站模式（P4-A21）。squid.conf 先拒绝私网/链路本地/元数据地址段，
+  # 再 include 允许清单 ConfigMap（<fullname>-egress-proxy-allowlist）：
+  #   denylist（默认）：其余目的地放行，与旧行为一致；
+  #   allowlist：仅放行 Operations Policy source_access.url_allowlist 中的域名
+  #   （含子域），其余拒绝。
+  # 这里只决定 ConfigMap 首次创建时的种子内容（allowlist 种子 = 全部拒绝，直到
+  # API 发布）；managedByApi=true 时以在线 Operations Policy egress_proxy.mode
+  # 为准，API 启动及每次发布时改写该 ConfigMap，Helm 升级保留其现有内容。
+  mode: denylist
+  allowlist:
+    # API 维护允许清单 ConfigMap：渲染 API ServiceAccount 与仅限该 ConfigMap
+    # 名称的 get/update Role（需 rbac.create=true）。关闭后 API 不发布，
+    # ConfigMap 内容每次 Helm 升级按 mode 重新渲染。
+    managedByApi: true
+    # 代理入口脚本轮询 include 目录的间隔（秒）。ConfigMap 卷更新另有 kubelet
+    # 同步延迟（默认约 1 分钟），生效时间 ≈ 二者之和。
+    pollIntervalSeconds: 5
 
 # PodDisruptionBudget，保证滚动更新/节点排空期间关键工作负载至少保留一个可用副本。
 # 需配合多副本使用（replicaCount.api / executionKernel.replicas >= 2），
@@ -200,6 +260,12 @@ monitoring:
     namespace: ""
     # 附加到 PrometheusRule metadata.labels，供 Prometheus Operator ruleSelector 选中，
     # 例如 {release: kube-prometheus-stack}。
+    labels: {}
+  # 渲染三份 Grafana 面板（kernel-health / model-usage-cost / governance）到一个
+  # ConfigMap，带 grafana_dashboard: "1" 标签供 Grafana sidecar 自动加载。
+  grafanaDashboards:
+    enabled: false
+    # 附加到 ConfigMap metadata.labels（如 sidecar 要求的额外选择标签）。
     labels: {}
 
 # 内置 Postgres 逻辑备份 CronJob（pg_dump）。默认关闭；生产建议使用外部/托管
@@ -300,8 +366,33 @@ env:
   LOG_LEVEL: INFO
   SANDBOX_DRIVER: kubernetes
 
+# OpenTelemetry span export (execution kernel). Disabled by default; explicit
+# env.OTEL_* overrides still win. exporterEndpoint is an OTLP/gRPC collector URL.
+observability:
+  otel:
+    enabled: false
+    serviceName: opencitadel-api
+    exporterEndpoint: ""
+    captureContent: none # none | redacted_preview
+    reexportOnRebuild: false
+    traceUrlTemplate: ""
+
 # Bring your own Kubernetes Secrets by trust domain. Leave empty to manage
 # release Secrets: generate once on install, then reuse via lookup on upgrade.
+# Optional preset of the evidence manifest Ed25519 signing key, injected into
+# the API container ONLY (never the kernel/migration/other pods, never the
+# shared application Secret). Leave keyId empty to let the API generate the key
+# and store it encrypted under SECRETS_KEK (recommended). With keyId set, give
+# exactly one of: existingSecret (+ existingSecretKey) naming an API-only Secret,
+# or privateKeyB64 (standard base64 of a raw 32-byte Ed25519 private key; the
+# chart then renders a dedicated "<release>-evidence-signing" Secret). Rotating
+# a preset needs a NEW keyId; a different key under a registered id is refused.
+evidenceSigning:
+  keyId: ""
+  privateKeyB64: ""
+  existingSecret: ""
+  existingSecretKey: EVIDENCE_SIGNING_PRIVATE_KEY_B64
+
 existingSecrets:
   application: ""
   postgresBootstrap: ""
@@ -327,6 +418,21 @@ secrets:
   publicCursorSecret: ""
   # Independent seed for derived per-sandbox access tokens.
   sandboxTokenSeed: ""
+  # Key-encryption key for integration credentials (integration_secrets):
+  # URL-safe base64 of >= 32 random bytes, e.g.
+  #   python -c "import secrets; print(secrets.token_urlsafe(48))"
+  # Generated once and never regenerated: the stored value always wins. To
+  # rotate, set a new key/id and keep the old one in secretsPreviousKeks
+  # ({"<id>": "<key>"}) until KEK rotation completes. With
+  # existingSecrets.application the Secret must carry SECRETS_KEK.
+  # A rotation needs a NEW secretsKekId (lowercase, <= 32 chars) and
+  # secretsPreviousKeks["<stored id>"] = the stored key; a new key under the
+  # stored id is refused. `helm template` / GitOps renders cannot look up the
+  # stored Secret: pass secretsKek explicitly (or use existingSecrets), or every
+  # render would generate a different KEK.
+  secretsKek: ""
+  secretsKekId: ""  # first install: primary; otherwise reuse existing metadata
+  secretsPreviousKeks: ""
   bootstrapAdminEmail: ""  # first install: admin@example.com
   bootstrapAdminPassword: ""
   postgresAdminPassword: ""

@@ -6,6 +6,7 @@ import { useTranslations } from "next-intl";
 import { AnalysisReturnLink } from "@/components/analysis/return-link";
 import { EvaluationResultEntry } from "@/components/evaluation/result-entry";
 import { ExecutionDefinitionAvailability } from "@/components/execution/definition-availability";
+import { ExecutionDelegations } from "@/components/execution/delegation-panel";
 import { DetailPanel } from "@/components/execution/detail-panel";
 import { ExecutionEffects } from "@/components/execution/effect-resolution-panel";
 import { PlaybackControls } from "@/components/execution/playback-controls";
@@ -16,13 +17,16 @@ import { Button } from "@/components/ui/button";
 
 import { useExecutionWorkbench } from "@/hooks/use-execution-workbench";
 import {
+  parseKindFilter,
   parseSelection,
   removeInitialMessage,
   serializeSelection,
+  withKindFilter,
 } from "@/lib/execution-view/url-state";
 
 export function RunPageClient({ runId }: { runId: string }) {
   const t = useTranslations("executionWorkbench");
+  const tr = useTranslations("executionRun");
   const router = useRouter();
   const search = useSearchParams().toString();
   const workbench = useExecutionWorkbench();
@@ -98,6 +102,24 @@ export function RunPageClient({ runId }: { runId: string }) {
           <span>{t("readOnlyRun")}</span>
           <EvaluationResultEntry runId={runId} />
           <AnalysisReturnLink />
+          {run?.trace_id && (
+            <span className="flex items-center gap-1">
+              <span>{tr("traceId")}</span>
+              <code className="break-all" translate="no">
+                {run.trace_id}
+              </code>
+              {run.trace_url && (
+                <a
+                  className="underline"
+                  href={run.trace_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {tr("openTrace")}
+                </a>
+              )}
+            </span>
+          )}
           {sourceHref && (
             <a className="underline" href={sourceHref}>
               {t("openSource")}
@@ -112,6 +134,9 @@ export function RunPageClient({ runId }: { runId: string }) {
               runId={selection.runId}
               historical={Boolean(selection.at)}
             />
+          )}
+          {selection.runId && (
+            <ExecutionDelegations runId={selection.runId} historical={Boolean(selection.at)} />
           )}
           {workbench.targetUnavailable ? (
             <p role="status">
@@ -156,6 +181,15 @@ export function RunPageClient({ runId }: { runId: string }) {
               complete={workbench.trace?.complete ?? page.run.completeness.state === "complete"}
               error={["error", "conflict", "rebuilding"].includes(workbench.loadState)}
               onRetry={workbench.refresh}
+              kindFilter={parseKindFilter(search)}
+              onKindFilterChange={(kind) =>
+                router.replace(
+                  `/runs/${encodeURIComponent(runId)}?${withKindFilter(search, kind)}${window.location.hash}`,
+                  {
+                    scroll: false,
+                  },
+                )
+              }
             />
           )
         ) : (

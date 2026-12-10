@@ -186,3 +186,35 @@ async def test_ack_waits_for_cleanup_delete_sweep_before_retiring_late_put(monke
         state["cleaned"] = state["completed"]
     assert state["cleaned"]
     assert not state["object"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("configured", "expected"), [(None, "30s"), (120, "120s")])
+async def test_accept_statement_timeout_is_configurable(configured, expected):
+    kwargs = {} if configured is None else {"accept_timeout_seconds": configured}
+    repo = DBExecutionExportRepository(None, signing_secret="secret", **kwargs)
+    statements = []
+
+    class Session:
+        async def execute(self, statement, *args, **kwargs):
+            statements.append(str(statement))
+
+    async def signed(*args, **kwargs):
+        raise RuntimeError("stop after timeout")
+
+    repo._signed = signed
+    with pytest.raises(RuntimeError, match="stop after timeout"):
+        await repo._operation(Session(), "scope", "principal", "accept", request={})
+    assert statements == [f"SET LOCAL statement_timeout = '{expected}'"]
+
+
+def test_composition_passes_configured_accept_timeout(monkeypatch):
+    from app.composition.execution_export import export_repository
+    from core.config import DeploymentSettings
+
+    monkeypatch.delenv("EXECUTION_EXPORT_ACCEPT_TIMEOUT_SECONDS", raising=False)
+    settings = DeploymentSettings(execution_export_accept_timeout_seconds=90)
+    resources = SimpleNamespace(postgres=SimpleNamespace(session_factory=None))
+    repo = export_repository(settings=settings, resources=resources)
+    assert repo.accept_timeout_seconds == 90
+    assert DeploymentSettings().execution_export_accept_timeout_seconds == 30

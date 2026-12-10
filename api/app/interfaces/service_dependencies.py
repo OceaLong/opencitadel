@@ -21,6 +21,7 @@ from app.application.ports.streams import (
 from app.application.services.a2a_server_service import A2AServerService
 from app.application.services.agent_service import AgentService
 from app.application.services.approval_inbox_service import ApprovalInboxService
+from app.application.services.approver_group_service import ApproverGroupService
 from app.application.services.artifact_service import ArtifactService
 from app.application.services.audit_service import AuditService
 from app.application.services.auth_service import AuthService
@@ -190,6 +191,12 @@ def get_skill_service(runtime: ApiRuntime = Depends(require_api_runtime)) -> Ski
 
 def get_team_service(runtime: ApiRuntime = Depends(require_api_runtime)) -> TeamService:
     return runtime.team_service
+
+
+def get_approver_group_service(
+    runtime: ApiRuntime = Depends(require_api_runtime),
+) -> ApproverGroupService:
+    return runtime.approver_group_service
 
 
 def get_service_api_key_service(
@@ -456,3 +463,11 @@ def get_definition_management_service(runtime: ApiRuntime = Depends(require_api_
     from app.application.security.authorization_context import get_authorization_context
 
     return runtime.definition_management_factory(get_authorization_context())
+
+
+def get_input_request_store(runtime: ApiRuntime = Depends(require_api_runtime)):
+    from app.application.security.authorization_context import get_authorization_context
+
+    if runtime.input_request_factory is None:
+        raise RuntimeError("input requests are not configured")
+    return runtime.input_request_factory(get_authorization_context())

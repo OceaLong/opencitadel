@@ -33,7 +33,11 @@ Steps (all deterministic, no waiting on non-deterministic LLM output):
      receipt and operation/digest annotations against the real Deployment.
   5. Explicitly replay the same approved identity: the retained receipt must be
      returned without a second rollout. Query get_operation and check the same
-     receipt; target annotations are only supporting evidence.
+     receipt; target annotations are only supporting evidence. Then the
+     read-only plan_operation: a restart plan bound to the live UID and
+     capability hash with a stable digest, a rollback plan refused
+     (OPERATION_JOURNAL_SENSITIVE: the template has literal commands), and no
+     spec/annotation change on the Deployment.
   6. Apply healthy.yaml (models "redeploy a fixed image" -- restart_workload
      alone cannot repair this fixture's literal crash loop, see setup.yaml's
      comment) and wait for the rollout to finish.
@@ -74,7 +78,7 @@ HEALTHY_MANIFEST = (
     ROOT / "demo" / "patrol" / "fixtures" / "21-remediation-crashloop" / "healthy.yaml"
 )
 WRITE_TOOLS = {"restart_workload", "scale_workload", "rollback_workload"}
-REQUIRED_TOOLS = WRITE_TOOLS | {"get_target", "get_operation"}
+REQUIRED_TOOLS = WRITE_TOOLS | {"get_target", "get_operation", "plan_operation"}
 
 
 class HarnessError(RuntimeError):
@@ -284,6 +288,54 @@ def dump_diagnostics(ctx: str) -> None:
             print(f"(diagnostic command {args} failed: {diag_exc!r})", file=sys.stderr)
 
 
+def check_plan_previews(actuator_url: str, manifest: dict, target: dict) -> None:
+    """P4-04: plans are read-only, digest-stable and refuse what the send would refuse.
+
+    After the restart the Deployment has a previous ReplicaSet, so a rollback
+    is plannable -- but this fixture's template carries literal ``command``s,
+    which the Actuator's literal policy refuses to persist (and therefore to
+    show): the rollback plan must be that same refusal, never the template.
+    """
+    before = get_deployment(NAMESPACE, DEPLOYMENT)
+    request = {"namespace": NAMESPACE, "workload": DEPLOYMENT, "kind": "deployment"}
+    restart = call_tool(
+        actuator_url, "plan_operation", {**request, "action": "restart_workload", "parameters": {}}
+    )
+    if (
+        restart.get("error_code") is not None
+        or len(restart.get("plan_digest") or "") != 64
+        or restart.get("capability_hash") != manifest["overall_capability_hash"]
+        or (restart.get("target") or {}).get("uid") != target["uid"]
+    ):
+        raise HarnessError(f"restart plan preview is not bound to the live target: {restart}")
+    again = call_tool(
+        actuator_url, "plan_operation", {**request, "action": "restart_workload", "parameters": {}}
+    )
+    if again.get("plan_digest") != restart["plan_digest"]:
+        raise HarnessError("restart plan digest is not stable across identical reads")
+    deadline = time.monotonic() + 60
+    while True:
+        rollback = call_tool(
+            actuator_url,
+            "plan_operation",
+            {**request, "action": "rollback_workload", "parameters": {}},
+        )
+        # The restart's new ReplicaSet appears asynchronously.
+        if rollback.get("error_code") != "NO_ROLLBACK_REVISION" or time.monotonic() > deadline:
+            break
+        time.sleep(2)
+    if rollback.get("error_code") != "OPERATION_JOURNAL_SENSITIVE" or "exit 1" in json.dumps(
+        rollback
+    ):
+        raise HarnessError(f"rollback plan did not refuse the literal template: {rollback}")
+    after = get_deployment(NAMESPACE, DEPLOYMENT)
+    # Status churn (crash loop) moves resourceVersion; the spec must not move.
+    if deployment_generation(after) != deployment_generation(before) or object_annotations(
+        after
+    ) != object_annotations(before):
+        raise HarnessError("plan_operation changed the Deployment")
+
+
 def main() -> int:
     ctx = context()
     print(
@@ -403,6 +455,9 @@ def main() -> int:
                 raise HarnessError(
                     f"Deployment metadata.generation changed on idempotent replay: {generation_1} -> {generation_2}"
                 )
+
+            print("[4b/7] read-only plan_operation previews", file=sys.stderr)
+            check_plan_previews(actuator_url, manifest, target)
 
         print("[5/7] apply healthy.yaml (models a redeploy of a fixed image)", file=sys.stderr)
         kubectl("apply", "-f", str(HEALTHY_MANIFEST))

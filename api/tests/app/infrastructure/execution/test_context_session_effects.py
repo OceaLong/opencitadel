@@ -58,8 +58,10 @@ async def test_prior_unknown_operation_survives_cancel_and_immutable_boundary(
         source = sources[0]
         assert source.protected
         assert source.ref.run_id == value.spec.run_id
-        assert str(value.spec.operation_id) in source.messages[0].content
-        assert str(value.spec.invocation_id) in source.messages[0].content
+        # The operation is named by its Activity's handle, never a Run-derived id.
+        assert '"operation":"' in source.messages[0].content
+        assert str(value.spec.operation_id) not in source.messages[0].content
+        assert str(value.spec.invocation_id) not in source.messages[0].content
         assert '"state":"unknown"' in source.messages[0].content
         assert value.spec.contract_digest in source.messages[0].content
         assert source.ref.source_id.endswith(

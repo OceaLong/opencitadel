@@ -15,6 +15,7 @@ from app.domain.external.outbound_notifier import OutboundNotifierPort
 from app.domain.models.notification import Notification, NotificationDelivery, NotificationType
 from app.domain.models.scope import OwnerScope
 from app.domain.repositories.uow import IUnitOfWork
+from app.domain.services.tools.credential_patterns import CredentialLeakBlocked
 from app.domain.utils.time_utils import utc_now
 
 logger = logging.getLogger(__name__)
@@ -265,6 +266,13 @@ class NotificationService:
             try:
                 async with asyncio.timeout(60):
                     await self._deliver(delivery)
+            except CredentialLeakBlocked:
+                # Deterministic (P4-06): the same message would be refused again.
+                # Fail once, never retry; nothing was sent.
+                delivery.last_error = (
+                    "CREDENTIAL_LEAK_BLOCKED: message matches a credential pattern"
+                )
+                delivery.status = "failed"
             except Exception as exc:  # noqa: BLE001 — durable worker isolates third-party adapter failures
                 # Do not persist adapter errors: they can contain channel secrets or message contents.
                 delivery.last_error = (

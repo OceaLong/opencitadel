@@ -64,7 +64,7 @@ async def test_overview_uses_formal_approval_and_activity_projection():
     assert overview["approvals"] == {
         "pending_count": 1,
         "avg_decision_seconds": 5.5,
-        "outcomes": {"approved": 4, "rejected": 2, "cancelled": 0},
+        "outcomes": {"approved": 4, "rejected": 2, "declined": 0, "cancelled": 0},
     }
     assert overview["interceptions"] == [
         {

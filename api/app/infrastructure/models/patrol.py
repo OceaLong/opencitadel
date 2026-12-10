@@ -477,6 +477,9 @@ class PatrolRemediationModel(Base):
     actuator_target_uid: Mapped[str | None] = mapped_column(String(200), nullable=True)
     actuator_target_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
     actuator_receipt: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    # Policy verdict recorded at propose (0053); NULL on earlier proposals.
+    policy_tier: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    policy_revision_digest: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="proposed")
     before_observation: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     after_observation: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
@@ -535,6 +538,8 @@ class PatrolRemediationModel(Base):
             actuator_target_uid=self.actuator_target_uid,
             actuator_target_ref=self.actuator_target_ref,
             actuator_receipt=dict(self.actuator_receipt) if self.actuator_receipt else None,
+            policy_tier=self.policy_tier,
+            policy_revision_digest=self.policy_revision_digest,
             status=PatrolRemediationStatus(self.status),
             before_observation=dict(self.before_observation)
             if self.before_observation is not None
@@ -559,6 +564,9 @@ class PatrolRemediationModel(Base):
                 **remediation.model_dump(mode="python"),
                 "action": remediation.action.value,
                 "status": remediation.status.value,
+                "policy_tier": remediation.policy_tier.value
+                if remediation.policy_tier is not None
+                else None,
             }
         )
 

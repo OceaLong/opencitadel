@@ -57,3 +57,16 @@ class FromRunPreviewRequest(ImmutableModel):
 
 class AnalysisCertification(ImmutableModel):
     status: Literal["certified"]
+
+
+class RecordingTrajectorySummary(ImmutableModel):
+    id: UUID
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    step_count: int = Field(ge=0)
+
+
+class RecordingCassetteSummary(ImmutableModel):
+    id: UUID | None = None
+    digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    entry_count: int = Field(ge=0)
+    status: Literal["ready", "missing"]

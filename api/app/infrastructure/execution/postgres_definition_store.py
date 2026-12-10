@@ -290,7 +290,7 @@ class PostgresDefinitionStore:
                 counts["active_runs"] += int(active)
                 if not active and state.active_activity_ids:
                     counts["active_runs"] += 1
-                counts["approval_waits"] += int(state.pending_approval_id is not None)
+                counts["approval_waits"] += int(bool(state.pending_approvals))
                 counts["retry_waits"] += int(active and state.wait_reason == "retry")
                 counts["unsettled_effects"] += unsettled
                 if (active or unsettled) and len(examples) < 20:

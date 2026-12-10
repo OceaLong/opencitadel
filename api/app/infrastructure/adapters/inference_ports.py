@@ -117,6 +117,7 @@ class ResilientLLMFactoryAdapter:
         thinking_enabled: bool,
         inference_model_service,
         scope: OwnerScope,
+        typed_thinking: bool = False,
     ):
         return create_resilient_llm(
             model,
@@ -128,4 +129,5 @@ class ResilientLLMFactoryAdapter:
             provider_catalog=self._provider_catalog,
             model_client_factory=self._model_client_factory,
             metrics=self._metrics,
+            typed_thinking=typed_thinking,
         )

@@ -5,7 +5,9 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
+from app.domain.evaluation.batch import TERMINAL_EXECUTION
 from app.domain.evaluation.configuration import digest
+from app.domain.evaluation.pairwise import PairwiseResult
 from app.domain.evaluation.scoring import (
     ScoreRevision,
     ScoreValue,
@@ -140,6 +142,7 @@ class DBEvaluationScoreRepository:
         applicable_dimensions,
         supersedes=None,
         judge_run_id=None,
+        evaluation_names=None,
     ):
         if (
             source not in {"rule", "model", "human"}
@@ -390,7 +393,69 @@ class DBEvaluationScoreRepository:
                 )
             )
             await self.db.flush()
-            return revision
+        await self._emit_after_commit(
+            candidate,
+            source,
+            scores,
+            rubric_dimensions=source != "rule",
+            names=evaluation_names or {},
+        )
+        return revision
+
+    async def _root_run(self, run_id):
+        from app.infrastructure.execution.root_run_resolver import (
+            follow_parent_chain,
+            projected_parent,
+        )
+
+        try:
+            async with self.db.begin_nested():
+                return await follow_parent_chain(
+                    run_id,
+                    await projected_parent(self.db, run_id),
+                    parent_of=lambda parent: projected_parent(self.db, parent),
+                )
+        except Exception:  # noqa: BLE001 - trace identity is best effort
+            return run_id
+
+    async def _emit_after_commit(self, candidate, source, scores, *, rubric_dimensions, names):
+        """Queue derived result events for delivery once, and only if, the score commits."""
+        from sqlalchemy import event
+
+        from app.infrastructure.observability.genai_events import emit_evaluation_result
+        from core.otel import logger_provider
+
+        if logger_provider() is None:
+            return  # observability disabled: no lookup, no hook
+        root = await self._root_run(candidate.run_id)
+        events = tuple(
+            {
+                "name": names.get(score.dimension, score.dimension),
+                "score": None if score.value is None else float(score.value),
+                "label": (
+                    score.status
+                    if score.status != "valid"
+                    else ("rule_passed" if score.value else "rule_failed")
+                    if source == "rule"
+                    else "scored"
+                ),
+                "source": source,
+                "rubric_dimension": score.dimension if rubric_dimensions else None,
+            }
+            for score in scores
+        )
+        session = self.db.sync_session
+
+        def deliver(_session):
+            for fields in events:
+                emit_evaluation_result(
+                    root_run_id=root,
+                    subject_run_id=candidate.run_id,
+                    batch_id=candidate.batch_id,
+                    **fields,
+                )
+
+        event.listen(session, "after_commit", deliver, once=True)
 
     async def history(
         self,
@@ -463,3 +528,212 @@ class DBEvaluationScoreRepository:
                 row.result_id, row.score.rubric_revision, row.score.source, row.score.dimension
             ] = row
         return tuple(heads.values())
+
+    async def append_pairwise(
+        self,
+        scope,
+        principal,
+        *,
+        batch_id,
+        case_revision_id,
+        repetition,
+        config_a,
+        config_b,
+        result_a,
+        result_b,
+        preference,
+        reason,
+        swapped,
+        judge_run_id,
+    ):
+        """Append one canonical (config_a, config_b) preference; never a pointwise score."""
+        values = {
+            "batch_id": batch_id,
+            "case_revision_id": case_revision_id,
+            "repetition": repetition,
+            "config_a": config_a,
+            "config_b": config_b,
+            "preference": preference,
+            "reason": reason,
+            "swapped": swapped,
+            "judge_run_id": judge_run_id,
+        }
+        async with self.db.begin_nested():
+            await self.work.evaluation_batch.lock(scope, batch_id)
+            await self.work.evaluation_dataset.authorize(scope, principal, write=True)
+            batch = await self.work.evaluation_batch.get(scope, batch_id)
+            if batch["principal"] != principal.model_dump(mode="json"):
+                raise PermissionError("scoring_original_requester_required")
+            prior = await self._pairwise_row(scope, judge_run_id)
+            if prior is not None:
+                if prior.model_dump(exclude={"id", "evaluation_revision"}) != PairwiseResult(
+                    id=prior.id, evaluation_revision=prior.evaluation_revision, **values
+                ).model_dump(exclude={"id", "evaluation_revision"}):
+                    raise ValueError("pairwise_request_conflict")
+                return prior
+            intent = await self.work.evaluation_judge.get(scope, judge_run_id)
+            pairing = (intent or {}).get("pairing") or {}
+            if (
+                intent is None
+                or intent["status"] != "submitted"
+                or intent["batch_id"] != batch_id
+                or intent["result_id"] != result_b
+                or not pairing
+                or pairing.get("result_a") != str(result_a)
+                or pairing.get("result_b") != str(result_b)
+                or pairing.get("config_a") != str(config_a)
+                or pairing.get("config_b") != str(config_b)
+                or pairing.get("case_revision_id") != str(case_revision_id)
+                or pairing.get("repetition") != repetition
+                or pairing.get("swapped") is not swapped
+            ):
+                raise ValueError("judge_pairwise_binding_mismatch")
+            await self.db.execute(
+                text(
+                    "INSERT INTO evaluation_score_heads(batch_id,revision,owner_user_id,team_id,created_by) VALUES(:batch,0,:owner,:team,:actor) ON CONFLICT DO NOTHING"
+                ),
+                params(scope, batch=batch_id),
+            )
+            revision = await self.db.scalar(
+                text(
+                    "UPDATE evaluation_score_heads SET revision=revision+1 WHERE scope_key=:scope AND batch_id=:batch RETURNING revision"
+                ),
+                params(scope, batch=batch_id),
+            )
+            result = PairwiseResult(id=uuid4(), evaluation_revision=revision, **values)
+            await self.db.execute(
+                text("""INSERT INTO evaluation_pairwise_results(id,batch_id,case_revision_id,repetition,config_a,config_b,result_a,result_b,preference,reason,swapped,judge_run_id,evaluation_revision,owner_user_id,team_id,created_by)
+                VALUES(:id,:batch,:case,:repetition,:config_a,:config_b,:result_a,:result_b,:preference,:reason,:swapped,:judge,:revision,:owner,:team,:actor)"""),
+                params(
+                    scope,
+                    id=result.id,
+                    batch=batch_id,
+                    case=case_revision_id,
+                    repetition=repetition,
+                    config_a=config_a,
+                    config_b=config_b,
+                    result_a=result_a,
+                    result_b=result_b,
+                    preference=preference,
+                    reason=reason,
+                    swapped=swapped,
+                    judge=judge_run_id,
+                    revision=revision,
+                ),
+            )
+            await self.work.evaluation_batch.event(
+                scope,
+                batch_id,
+                "pairwise_appended",
+                result_id=result_b,
+                evidence={"evaluation_revision": revision, "source": "model"},
+            )
+            await self.work.audit.add(
+                AuditLog(
+                    actor_user_id=principal.user_id,
+                    team_id=scope.team_id,
+                    action="evaluation.pairwise.append",
+                    resource_type="evaluation_result",
+                    resource_id=str(result_b),
+                    request_id="judge:" + str(intent["id"]),
+                    metadata={"evaluation_revision": revision, "judge_run_id": str(judge_run_id)},
+                )
+            )
+            await self.db.flush()
+        return result
+
+    async def _pairwise_row(self, scope, judge_run_id):
+        rows = await self._pairwise_rows(scope, "judge_run_id=:key", judge_run_id)
+        return rows[0] if rows else None
+
+    async def _pairwise_rows(self, scope, where, key):
+        rows = (
+            await self.db.execute(
+                text(
+                    "SELECT id,batch_id,case_revision_id,repetition,config_a,config_b,preference,reason,swapped,judge_run_id,evaluation_revision FROM evaluation_pairwise_results WHERE scope_key=:scope AND "
+                    + where
+                    + " ORDER BY evaluation_revision,id"
+                ),
+                params(scope, key=key),
+            )
+        ).mappings()
+        return tuple(PairwiseResult.model_validate(dict(row)) for row in rows)
+
+    async def pairwise(self, scope, batch_id):
+        return await self._pairwise_rows(scope, "batch_id=:key", batch_id)
+
+    async def settle_pairwise_rows(self, scope, batch_id, baseline):
+        """Close the scoring status of results whose pairwise leg can no longer change.
+
+        A challenger's leg is its own pair Judge; the baseline's leg closes once every
+        challenger of the same case and repetition is resolved or can never be paired.
+        """
+        rows = await self.work.evaluation_batch.results(scope, batch_id, limit=5000)
+        intents = {
+            row["result_id"]: row
+            for row in (
+                await self.db.execute(
+                    text(
+                        "SELECT i.result_id,w.status,w.error FROM evaluation_judge_intents i JOIN evaluation_judge_work w ON w.scope_key=i.scope_key AND w.intent_id=i.id WHERE i.scope_key=:scope AND i.batch_id=:batch AND i.rescore IS NULL"
+                    ),
+                    params(scope, batch=batch_id),
+                )
+            ).mappings()
+        }
+
+        def unpairable(row):
+            return row is None or (
+                row["execution_status"] in TERMINAL_EXECUTION
+                and row["execution_status"] != "succeeded"
+            )
+
+        def challenger_leg(row):
+            intent = intents.get(row["id"])
+            if intent is not None and intent["status"] == "settled":
+                return "failed" if intent["error"] else "complete"
+            if intent is not None and intent["status"] == "stopped":
+                return "skipped"
+            return None
+
+        groups = {}
+        for row in rows:
+            groups.setdefault((row["case_revision_id"], row["repetition"]), []).append(row)
+        settled = 0
+        for row in rows:
+            if row["execution_status"] != "succeeded" or row["scoring_status"] != "pending":
+                continue
+            group = groups[row["case_revision_id"], row["repetition"]]
+            if row["config_version_id"] == baseline:
+                partners = [r for r in group if r["id"] != row["id"]]
+                legs = []
+                for partner in partners:
+                    leg = (
+                        "skipped"
+                        if unpairable(partner)
+                        else challenger_leg(partner)
+                        or (None if partner["scoring_status"] == "pending" else "skipped")
+                    )
+                    legs.append(leg)
+                if None in legs:
+                    continue
+                leg = "complete" if "complete" in legs else "skipped"
+            else:
+                base = next((r for r in group if r["config_version_id"] == baseline), None)
+                leg = challenger_leg(row) or ("skipped" if unpairable(base) else None)
+                if leg is None:
+                    continue
+            rule = await self.settled(scope, row["id"], "rule")
+            if not rule:
+                continue
+            overall = (
+                "failed"
+                if "failed" in {rule, leg}
+                else "skipped"
+                if "skipped" in {rule, leg}
+                else "complete"
+            )
+            await self.work.evaluation_batch.update_result(
+                scope, batch_id, row, row["execution_status"], scoring=overall
+            )
+            settled += 1
+        return settled

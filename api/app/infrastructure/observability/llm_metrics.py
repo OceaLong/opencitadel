@@ -1,5 +1,27 @@
 from dataclasses import dataclass, field
 
+from prometheus_client import Counter
+
+LLM_TOKENS_TOTAL = Counter(
+    "llm_tokens_total",
+    "Provider-reported model tokens by model and type",
+    ("model", "type"),
+)
+_TOKEN_USAGE_KEYS = (
+    ("input", "prompt_tokens"),
+    ("output", "completion_tokens"),
+    ("cache_read", "cache_read_tokens"),
+    ("cache_write", "cache_write_tokens"),
+)
+
+
+def record_llm_tokens(model: str, usage: dict) -> None:
+    """Count the four token types; an unknown (None/invalid) value records nothing."""
+    for token_type, key in _TOKEN_USAGE_KEYS:
+        value = usage.get(key)
+        if type(value) is int and value > 0:
+            LLM_TOKENS_TOTAL.labels(model=model or "unknown", type=token_type).inc(value)
+
 
 @dataclass
 class LLMMetricsSnapshot:

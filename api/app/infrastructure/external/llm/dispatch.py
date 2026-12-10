@@ -1,14 +1,41 @@
 """Exactly one guard permit per adapter transport send, including fallbacks."""
 
 import json
+import logging
 from contextlib import asynccontextmanager, suppress
+from time import monotonic
 from urllib.parse import urlsplit
 
 import httpx
 from openai import APIStatusError
 
-from app.application.ports.inference_dispatch import current_dispatch, require_active_activity_lease
+from app.application.ports.inference_dispatch import (
+    current_dispatch,
+    current_replay_transport,
+    require_active_activity_lease,
+)
 from app.infrastructure.external.llm.base_llm import normalize_usage
+from app.infrastructure.external.llm.response_capture import (
+    ResponseAssembler,
+    bounded,
+    redacted_response,
+    rejection_shape,
+)
+
+_logger = logging.getLogger(__name__)
+
+
+def _redacted_response(data, provider):
+    return bounded(redacted_response(data, provider))
+
+
+def _captured_response(data, provider):
+    """Best-effort cassette object; a capture defect never fails the send."""
+    try:
+        return _redacted_response(data, provider)
+    except Exception:  # noqa: BLE001 - capture is derived evidence only
+        _logger.warning("response capture failed")
+        return None
 
 
 async def _physical_identity(guard, model, payload):
@@ -72,16 +99,89 @@ async def _rejection_completion(guard, identity, model, provider, response):
         and hasattr(guard, "after_completion")
         and _native_rejection(response, model, provider)
     ):
-        await guard.after_completion(identity, None)
+        try:
+            rejection = rejection_shape(response)
+        except Exception:  # noqa: BLE001 - keep the conclusive status evidence
+            rejection = {"status": response.status_code, "code": f"http_{response.status_code}"}
+        await guard.after_completion(identity, None, rejection=rejection)
+
+
+def _elapsed_ms(start, end):
+    return max(0, int((end - start) * 1000))
+
+
+def with_latency(usage, started, first_token, finished):
+    """Attach provider response-time evidence (milliseconds, never text)."""
+    total = _elapsed_ms(started, finished)
+    if first_token is None:
+        ttft, stream = None, None
+    else:
+        ttft = _elapsed_ms(started, first_token)
+        stream = _elapsed_ms(first_token, finished)
+    return {**usage, "latency": {"ttft_ms": ttft, "stream_ms": stream, "total_ms": total}}
+
+
+async def _replayed_rejection(guard, identity, error):
+    rejection = getattr(error, "rejection", None)
+    if guard is not None and rejection is not None and hasattr(guard, "after_completion"):
+        await guard.after_completion(identity, None, rejection=rejection)
+
+
+def _replay_settlement(guard, identity, transport, provider, started):
+    """Settle a replayed send once, with cassette usage; replay has no first-token time."""
+    usage, revision, body = transport.settlement()
+    done = False
+
+    async def settle():
+        nonlocal done
+        if done or guard is None:
+            return
+        done = True
+        base = usage if usage is not None else normalize_usage(None, provider=provider)
+        await guard.after_send(
+            identity, with_latency(base, started, None, monotonic()), revision, response=body
+        )
+
+    return settle
+
+
+async def _replayed_send(transport, guard, identity, payload, provider):
+    """Network send replaced by the cassette; before_send has already run."""
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk
+
+    started = monotonic()
+    try:
+        data = await transport.replay(payload, provider=provider)
+    except httpx.HTTPStatusError as error:
+        await _replayed_rejection(guard, identity, error)
+        if provider == "openai":
+            raise  # the SDK raises status errors; HTTP adapters read the response
+        return error.response
+    settle = _replay_settlement(guard, identity, transport, provider, started)
+    if payload.get("stream"):
+        chunks = transport.chunks(provider)
+        if provider == "openai":
+            chunks = [ChatCompletionChunk.model_validate(chunk) for chunk in chunks]
+        return ReplayedStream(chunks, settle)
+    await settle()
+    if provider == "openai":
+        return ChatCompletion.model_validate(data)
+    request = httpx.Request("POST", f"https://replay.invalid/{provider}")
+    return httpx.Response(200, json=data, request=request)
 
 
 async def physical_send(send, payload, *, provider):
     guard, model = current_dispatch.get()
     identity = await _physical_identity(guard, model, payload)
+    transport = current_replay_transport.get()
+    if transport is not None:
+        return await _replayed_send(transport, guard, identity, payload, provider)
+    started = monotonic()
     # Allocation is committed first. Any exception/cancellation/process death
     # leaves the durable intent unknown; no finally block is needed to invent it.
     try:
         response = await send()
+        finished = monotonic()
     except APIStatusError as exc:
         await _rejection_completion(guard, identity, model, provider, exc.response)
         raise
@@ -90,7 +190,9 @@ async def physical_send(send, payload, *, provider):
         return response
     if guard is not None:
         if hasattr(response, "__aiter__"):
-            return SDKStream(response, StreamEvidence(guard, identity, provider, payload))
+            return SDKStream(
+                response, StreamEvidence(guard, identity, provider, payload, started=started)
+            )
         if isinstance(response, dict):
             data = response
         elif hasattr(response, "model_dump"):
@@ -105,15 +207,23 @@ async def physical_send(send, payload, *, provider):
             # is explicitly settled by its caller. Do not pretend free usage.
             data = {}
         raw = data.get("usageMetadata") if provider == "gemini" else data.get("usage")
-        usage = normalize_usage(raw, provider=provider)
+        # Non-streaming: the first token arrives with the whole response.
+        usage = with_latency(normalize_usage(raw, provider=provider), started, finished, finished)
         revision = data.get("modelVersion") if provider == "gemini" else data.get("model")
-        await guard.after_send(identity, usage, revision if isinstance(revision, str) else None)
+        await guard.after_send(
+            identity,
+            usage,
+            revision if isinstance(revision, str) else None,
+            response=_captured_response(data, provider),
+        )
     return response
 
 
 class StreamEvidence:
-    def __init__(self, guard, identity, provider, payload=None):
+    def __init__(self, guard, identity, provider, payload=None, *, started=None):
         payload = payload or {}
+        self.started = monotonic() if started is None else started
+        self.first_token = None
         requested = (
             payload.get("generationConfig", {}).get("candidateCount", 1)
             if provider == "gemini"
@@ -123,11 +233,18 @@ class StreamEvidence:
         self.finished_choices = set()
         self.guard, self.identity, self.provider = guard, identity, provider
         self.raw, self.revision = {}, None
+        self.assembler = ResponseAssembler(provider)
         self.terminal = self.final_usage = self.failed = self.recorded = False
 
     def observe(self, data):
+        if self.first_token is None:
+            self.first_token = monotonic()
         if not isinstance(data, dict):
             return
+        self.assembler.observe(data)
+        self._observe_evidence(data)
+
+    def _observe_evidence(self, data):
         if data.get("error") or data.get("type") == "error":
             self.failed = True
         if self.provider == "anthropic":
@@ -145,7 +262,7 @@ class StreamEvidence:
                 self.terminal and data.get("choices") == [] and isinstance(data.get("usage"), dict)
             )
         if self.provider == "anthropic" and isinstance(data.get("message"), dict):
-            self.observe(data["message"])
+            self._observe_evidence(data["message"])
         raw = data.get("usageMetadata") if self.provider == "gemini" else data.get("usage")
         if isinstance(raw, dict):
             self.raw.update(raw)
@@ -168,11 +285,19 @@ class StreamEvidence:
         if self.recorded or self.guard is None or not self.terminal or self.failed:
             return
         if self.final_usage:
+            usage = with_latency(
+                normalize_usage(self.raw, provider=self.provider),
+                self.started,
+                self.first_token,
+                monotonic(),
+            )
             await self.guard.after_send(
-                self.identity, normalize_usage(self.raw, provider=self.provider), self.revision
+                self.identity, usage, self.revision, response=self.assembler.result()
             )
         elif hasattr(self.guard, "after_completion"):
-            await self.guard.after_completion(self.identity, self.revision)
+            await self.guard.after_completion(
+                self.identity, self.revision, response=self.assembler.result()
+            )
         self.recorded = True
 
 
@@ -206,10 +331,52 @@ class HTTPStream:
         await self.evidence.finish()
 
 
+class ReplayedStream:
+    """A cassette outcome as a stream: SDK chunks (OpenAI) or SSE lines (HTTP adapters)."""
+
+    status_code = 200
+    is_success = True
+
+    def __init__(self, chunks, settle):
+        self._chunks, self._settle = chunks, settle
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            yield chunk
+        await self._settle()
+
+    async def aiter_lines(self):
+        for chunk in self._chunks:
+            yield "data: " + json.dumps(chunk, ensure_ascii=False)
+            yield ""
+        await self._settle()
+
+    async def aread(self):
+        return b""
+
+    async def close(self):
+        return None
+
+
 @asynccontextmanager
 async def physical_stream(client, url, *, payload, provider, headers=None):
     guard, model = current_dispatch.get()
     identity = await _physical_identity(guard, model, payload)
+    transport = current_replay_transport.get()
+    if transport is not None:
+        started = monotonic()
+        try:
+            await transport.replay(payload, provider=provider)
+        except httpx.HTTPStatusError as error:
+            await _replayed_rejection(guard, identity, error)
+            yield error.response
+            return
+        yield ReplayedStream(
+            transport.chunks(provider),
+            _replay_settlement(guard, identity, transport, provider, started),
+        )
+        return
+    started = monotonic()
     kwargs = {"json": payload}
     if headers is not None:
         kwargs["headers"] = headers
@@ -219,7 +386,9 @@ async def physical_stream(client, url, *, payload, provider, headers=None):
             yield response
             return
         yield (
-            HTTPStream(response, StreamEvidence(guard, identity, provider, payload))
+            HTTPStream(
+                response, StreamEvidence(guard, identity, provider, payload, started=started)
+            )
             if guard is not None
             else response
         )

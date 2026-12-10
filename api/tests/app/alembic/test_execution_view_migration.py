@@ -28,7 +28,11 @@ def test_execution_view_is_additive_revision():
         scripts.get_revision("0005evaluation_datasets").down_revision
         == "0004execution_configuration"
     )
-    assert scripts.get_heads() == ["0045execution_object_retention"]
+    # A single head whose chain still reaches every revision up to 0069
+    # (later revisions may follow; the full list is pinned by test_greenfield_schema).
+    (head,) = scripts.get_heads()
+    chain = {revision.revision for revision in scripts.iterate_revisions(head, "base")}
+    assert {"0068mcp_negotiation", "0069session_skill_bindings"} <= chain
 
 
 def test_view_schema_has_scoped_unique_identities_and_no_sequence_order():
@@ -290,3 +294,73 @@ def test_existing_wrong_shape_is_rejected(isolated_database, mutation):
                 upgrade_execution_view(connection)
         finally:
             transaction.rollback()
+
+
+def test_head_pairwise_results_are_scoped_append_only_and_reversible(isolated_database):
+    engine, config = isolated_database
+    command.upgrade(config, "head")
+    with engine.begin() as connection:
+        _configure_migration(connection)
+        inspector = sa.inspect(connection)
+        columns = {c["name"]: c for c in inspector.get_columns("evaluation_pairwise_results")}
+        assert {
+            "id",
+            "batch_id",
+            "case_revision_id",
+            "repetition",
+            "config_a",
+            "config_b",
+            "result_a",
+            "result_b",
+            "preference",
+            "reason",
+            "swapped",
+            "judge_run_id",
+            "evaluation_revision",
+            "owner_user_id",
+            "team_id",
+            "scope_key",
+        } <= set(columns)
+        assert not columns["preference"]["nullable"]
+        intents = {c["name"]: c for c in inspector.get_columns("evaluation_judge_intents")}
+        assert intents["pairing"]["nullable"]
+        assert inspector.get_pk_constraint("evaluation_pairwise_results")[
+            "constrained_columns"
+        ] == ["scope_key", "id"]
+        uniques = {
+            tuple(u["column_names"])
+            for u in inspector.get_unique_constraints("evaluation_pairwise_results")
+        }
+        assert (
+            "scope_key",
+            "batch_id",
+            "case_revision_id",
+            "config_a",
+            "config_b",
+            "evaluation_revision",
+        ) in uniques
+        assert connection.scalar(
+            sa.text(
+                "SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE relname='evaluation_pairwise_results'"
+            )
+        )
+        api, kernel = connection.execute(
+            sa.text(
+                "SELECT current_setting('app.runtime_database_role'),current_setting('app.execution_runtime_role')"
+            )
+        ).one()
+        privilege = "SELECT has_table_privilege(:role, 'evaluation_pairwise_results', :p)"
+        for role, allowed in ((kernel, {"SELECT", "INSERT"}), (api, {"SELECT"})):
+            for permission in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+                assert connection.scalar(sa.text(privilege), {"role": role, "p": permission}) is (
+                    permission in allowed
+                )
+    command.downgrade(config, "0051cedar_policy_revisions")
+    with engine.begin() as connection:
+        assert not sa.inspect(connection).has_table("evaluation_pairwise_results")
+        assert "pairing" not in {
+            c["name"] for c in sa.inspect(connection).get_columns("evaluation_judge_intents")
+        }
+    command.upgrade(config, "head")
+    with engine.begin() as connection:
+        assert sa.inspect(connection).has_table("evaluation_pairwise_results")

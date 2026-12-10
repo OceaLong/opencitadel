@@ -12,7 +12,21 @@ PRIVATE_ROOT_TABLES = {
     "llm_token_usages",
     "scheduled_jobs",
     "patrol_packs",
+    # KEK-encrypted integration credentials (0059); owner/team copied from the
+    # integration that holds the reference, both NULL for global integrations.
+    "integration_secrets",
 }
+
+# Team-only roots: rows always carry a team_id and never an owner_user_id, so
+# the private-root predicate's personal branch does not apply. Reads follow the
+# team workspace; writes are system/admin only (the service changes groups
+# under a system scope after its OWNER/ADMIN check).
+TEAM_ROOT_TABLES = {
+    "approver_groups",
+}
+
+# Child tables whose writes are narrower than the parent-visibility predicate.
+CHILD_WRITE_SYSTEM_ONLY = frozenset({"approver_group_members"})
 
 VISIBILITY_ROOT_TABLES = {
     "inference_models",
@@ -26,6 +40,7 @@ POLICY_ROOT_TABLES = {
     "execution_recovery_requests",
     "execution_policy_revisions",
     "operations_policy_revisions",
+    "runtime_policy_cedar_revisions",
     "runtime_policy_heads",
 }
 
@@ -52,6 +67,13 @@ EXECUTION_ROOT_TABLES = {
     "execution_public_events",
     "execution_activity_projection",
     "execution_approval_projection",
+    "execution_approval_audit_outbox",
+    "execution_tool_exposure",
+    "execution_run_principals",
+    "execution_delegated_grants",
+    "execution_delegations",
+    "execution_run_plans",
+    "execution_mcp_input_requests",
 }
 
 CHILD_TABLES = {
@@ -82,6 +104,10 @@ CHILD_TABLES = {
     "patrol_check_results": ("patrol_runs", "run_id", "id"),
     "patrol_findings": ("patrol_runs", "run_id", "id"),
     "patrol_remediations": ("patrol_runs", "run_id", "id"),
+    "approver_group_members": ("approver_groups", "group_id", "id"),
+    # A key's scopes follow the key's own owner-only visibility.
+    "service_api_key_scopes": ("service_api_keys", "key_id", "id"),
+    "service_api_key_tasks": ("service_api_keys", "key_id", "id"),
 }
 
 _IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -126,6 +152,35 @@ def direct_write_predicate(*, has_visibility: bool) -> str:
     return (
         f"{_system_or_admin()} OR "
         f"({_AUTH_MODE} = 'user' AND {private_only}{_workspace_owner_predicate()})"
+    )
+
+
+def system_or_admin_predicate() -> str:
+    return _system_or_admin()
+
+
+def execution_root_policy_statements(table_name: str) -> list[str]:
+    """Execution root tables: the owner-scoped predicate, and (P4-05) a present
+    run-grant envelope must be valid for any write (``run_grant_authorization``).
+
+    The envelope binds the transaction to one Run's grant; the predicate does
+    not check that each written row belongs to that Run.
+    """
+    from app.infrastructure.security.run_grant_authorization import RUN_GRANT_WRITE_CLAUSE
+
+    return policy_statements(
+        table_name,
+        write_predicate=(
+            f"({direct_write_predicate(has_visibility=False)}) AND {RUN_GRANT_WRITE_CLAUSE}"
+        ),
+    )
+
+
+def team_root_predicate() -> str:
+    """Rows of the current team workspace (and system/admin)."""
+    return (
+        f"{_system_or_admin()} OR "
+        f"({_AUTH_MODE} = 'user' AND {_TEAM_ID} IS NOT NULL AND team_id = {_TEAM_ID})"
     )
 
 
@@ -319,6 +374,14 @@ def apply_row_level_security(execute) -> None:
         execute(policy_statements(table))
     for table in sorted(VISIBILITY_ROOT_TABLES):
         execute(policy_statements(table, has_visibility=True))
+    for table in sorted(TEAM_ROOT_TABLES):
+        execute(
+            policy_statements(
+                table,
+                select_predicate=team_root_predicate(),
+                write_predicate=_system_or_admin(),
+            )
+        )
     for table in sorted(POLICY_ROOT_TABLES):
         execute(
             policy_statements(
@@ -332,9 +395,16 @@ def apply_row_level_security(execute) -> None:
             policy_statements(
                 table,
                 inherited_predicate=child_predicate(table, parent, foreign_key, parent_key),
+                write_predicate=_system_or_admin() if table in CHILD_WRITE_SYSTEM_ONLY else None,
             )
         )
-    for table in sorted(EXECUTION_ROOT_TABLES | EXECUTION_VIEW_TABLES):
+    from app.infrastructure.security.run_grant_authorization import RUN_GRANT_VALID_FUNCTION
+
+    # The execution root write predicates call the run-grant validity function.
+    execute([RUN_GRANT_VALID_FUNCTION])
+    for table in sorted(EXECUTION_ROOT_TABLES):
+        execute(execution_root_policy_statements(table))
+    for table in sorted(EXECUTION_VIEW_TABLES):
         execute(policy_statements(table))
     execute(
         policy_statements(

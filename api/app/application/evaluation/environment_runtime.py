@@ -5,7 +5,11 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from app.application.evaluation.environment_service import validate_environment
-from app.application.execution.tool_catalog import CatalogSnapshot, ToolDefinition
+from app.application.execution.tool_catalog import (
+    CatalogSnapshot,
+    ToolDefinition,
+    policy_definition_fields,
+)
 from app.domain.evaluation.configuration import ConfigVersion, digest
 from app.domain.evaluation.recording import validate_typed
 from app.domain.execution.tool_contract import (
@@ -16,6 +20,7 @@ from app.domain.execution.tool_contract import (
 from app.domain.models.authorization import AuthorizationContext
 from app.domain.models.scope import OwnerScope, Principal
 from app.domain.services.tools.base import ToolExecutionPolicy
+from app.domain.services.tools.delegate_tool import DELEGATE_TOOL_NAME as _DELEGATE_TOOL_NAME
 
 
 class EnvironmentRuntime:
@@ -171,6 +176,10 @@ class EnvironmentRuntime:
         adapter, lease, targets, _, admission, scope, principal = await self.access(context)
         definitions = []
         for contract in admission["contracts"]:
+            if contract["name"] == _DELEGATE_TOOL_NAME:
+                # Only the kernel offers agent_delegate (delegate_definition); an
+                # environment tool of that name is never listed or sent.
+                continue
             policy = ToolExecutionPolicy.model_validate(contract["policy"])
             definitions.append(
                 ToolDefinition(
@@ -182,6 +191,7 @@ class EnvironmentRuntime:
                     approval_prompt_param=policy.approval_prompt_param,
                     approval_choices_param=policy.approval_choices_param,
                     approval_feedback_param=policy.approval_feedback_param,
+                    **policy_definition_fields(policy),
                     contract=_execution_contract(contract, adapter, lease, targets),
                 )
             )
@@ -190,6 +200,61 @@ class EnvironmentRuntime:
             fingerprint=admission["config_fingerprint"],
             authority=_authority(scope, principal, lease, admission),
         )
+
+    async def delegate_definition(self, context):
+        """``agent_delegate`` for an isolated Run (decision 13), bound to its environment lease.
+
+        The tool is kernel-provided (never an environment tool): its call starts a
+        child Run that is admitted only into this same environment lease.
+        """
+        adapter, lease, targets, _, _admission, _scope, _principal = await self.access(context)
+        descriptor = _delegate_descriptor()
+        policy = descriptor.policy
+        return ToolDefinition(
+            name=descriptor.name,
+            tool_schema=descriptor.schema,
+            requires_approval=policy.requires_approval(),
+            risk_summary=f"{policy.effect.value}: {descriptor.name}",
+            approval_kind=policy.approval_kind,
+            approval_prompt_param=policy.approval_prompt_param,
+            approval_choices_param=policy.approval_choices_param,
+            approval_feedback_param=policy.approval_feedback_param,
+            **policy_definition_fields(policy),
+            contract=_delegate_contract(adapter, lease, targets),
+        )
+
+    async def authorize_delegation(self, context, *, arguments, invocation, contract, uow=None):
+        """Send-time gate of an isolated ``agent_delegate`` call; nothing is sent.
+
+        The frozen contract must still be this lease's delegate contract and the
+        invocation must be bound to this environment's authority. With ``uow``
+        (the child's admission transaction) the lease is re-read under lock and
+        only the frozen invocation's contract and authority are re-checked.
+        """
+        try:
+            access = await self.access(context, uow=uow, locked=uow is not None)
+            adapter, lease, targets, _, admission, scope, principal = access
+            frozen = contract.digest if contract is not None else invocation.contract_digest
+            if _delegate_contract(adapter, lease, targets).digest != frozen:
+                raise ToolContractChanged()
+            if arguments is None:
+                authority = _authority(scope, principal, lease, admission)
+                if (
+                    invocation.scope_digest != digest(authority["scope"])
+                    or invocation.authorization_epoch != authority["authorization_epoch"]
+                ):
+                    raise ToolContractChanged("authorization_changed")
+            else:
+                _verify_invocation(
+                    invocation, contract, arguments, scope, principal, lease, admission
+                )
+                validate_typed(arguments, contract.arguments_schema)
+        except ToolContractChanged:
+            raise
+        except PermissionError as error:
+            raise ToolContractChanged("authorization_changed") from error
+        except (ValueError, StopIteration) as error:
+            raise ToolContractChanged() from error
 
     async def invoke(
         self,
@@ -205,6 +270,9 @@ class EnvironmentRuntime:
     ):
         if invocation is None or contract is None:
             raise ToolContractChanged("invocation_binding_required")
+        if name == _DELEGATE_TOOL_NAME:
+            # A delegation is never an environment send (child_run.start admits it).
+            raise ToolContractChanged("delegation_not_an_environment_tool")
         if approval_feedback:
             raise ToolContractChanged("approval_arguments_not_final")
         try:
@@ -328,6 +396,33 @@ def _authority(scope, principal, lease, admission):
             }
         ),
     }
+
+
+def _delegate_descriptor():
+    from app.domain.services.tools.delegate_tool import DelegateTool
+
+    (descriptor,) = DelegateTool().get_tool_descriptors()
+    return descriptor
+
+
+def _delegate_contract(adapter, lease, targets):
+    """The kernel delegate tool's contract, bound to this environment lease."""
+    from app.domain.services.tools.delegate_tool import DELEGATE_PACK
+
+    descriptor = _delegate_descriptor()
+    # Built from the kernel descriptor only: no environment target can supply it.
+    del targets
+    return _execution_contract(
+        {
+            "name": descriptor.name,
+            "pack": DELEGATE_PACK,
+            "schema": descriptor.schema,
+            "policy": descriptor.policy.model_dump(mode="json"),
+        },
+        adapter,
+        lease,
+        (),
+    )
 
 
 def _execution_contract(item, adapter, lease, targets):

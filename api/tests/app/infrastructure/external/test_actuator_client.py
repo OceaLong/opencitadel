@@ -93,3 +93,58 @@ async def test_transport_timeout_never_retries_write():
             policy=ActivityExecutionPolicy(),
         )
     manager.invoke.assert_awaited_once()
+
+
+def _with_plan_tool(manager):
+    manager.tools["ops-actuator"].append(
+        SimpleNamespace(name="plan_operation", inputSchema={"required": ["action"]})
+    )
+    manager.get_all_tools.return_value = [
+        *manager.get_all_tools.return_value,
+        {"function": {"name": "actuator__plan_operation"}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_plan_invokes_only_the_read_only_plan_tool():
+    client, server, manager, _ = client_fixture()
+    _with_plan_tool(manager)
+    manager.invoke.return_value.data = {"plan_digest": "d" * 64}
+
+    plan = await client.plan_operation(
+        server,
+        action="scale_workload",
+        namespace="demo",
+        workload="api",
+        kind="deployment",
+        parameters={"replicas": 2},
+        policy=ActivityExecutionPolicy(),
+    )
+
+    assert plan == {"plan_digest": "d" * 64}
+    manager.invoke.assert_awaited_once_with(
+        "actuator__plan_operation",
+        {
+            "action": "scale_workload",
+            "namespace": "demo",
+            "workload": "api",
+            "kind": "deployment",
+            "parameters": {"replicas": 2},
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_plan_against_an_actuator_without_the_plan_tool_fails_without_writing():
+    client, server, manager, _ = client_fixture()
+    with pytest.raises(ValueError, match="plan_operation"):
+        await client.plan_operation(
+            server,
+            action="restart_workload",
+            namespace="demo",
+            workload="api",
+            kind="deployment",
+            parameters={},
+            policy=ActivityExecutionPolicy(),
+        )
+    manager.invoke.assert_not_awaited()

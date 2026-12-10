@@ -10,7 +10,7 @@ def has_execution_obligation(state):
     return (
         state.status not in TERMINAL_STATUSES
         or bool(state.active_activity_ids)
-        or state.pending_approval_id is not None
+        or bool(state.pending_approvals)
         or any(
             effect.state not in {"applied", "not_applied"}
             or effect.awaiting_result

@@ -110,6 +110,11 @@ class EvaluationExecutionGuard:
             try:
                 await repo.authorize(scope, binding, namespace)
                 await DBEvaluationLineageRepository(session).assert_current(scope, binding.run_id)
+                if binding.delegated:
+                    # A delegated child runs only inside its parent's held slot.
+                    parent = await repo.parent_slot(binding)
+                    if parent is None or parent["phase"] != "held":
+                        raise ValueError("execution_parent_slot_released")
                 if binding.purpose == "evaluation_judge":
                     from app.infrastructure.repositories.db_evaluation_judge_repository import (
                         DBEvaluationJudgeRepository,
@@ -182,6 +187,13 @@ class EvaluationExecutionGuard:
                     or lease["state"] is None
                 ):
                     raise ValueError("execution_lease_not_active")
+                if binding.delegated:
+                    # A delegated child runs only inside its parent's held slot:
+                    # while the parent waits (slot released) every child Activity
+                    # defers, so the subject limit is never exceeded.
+                    parent = await repo.parent_slot(binding)
+                    if parent is None or parent["phase"] != "held":
+                        raise ValueError("execution_parent_slot_released")
                 state = RunState.model_validate(lease["state"])
                 if (
                     state.status != RunStatus.RUNNING

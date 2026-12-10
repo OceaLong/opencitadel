@@ -1,6 +1,13 @@
 import { translate } from "@/i18n/translate";
 
 import { authenticatedFetch, get } from "./fetch";
+import type { components } from "./generated/schema";
+
+export type EvidenceSigningKey = components["schemas"]["SigningKeyItem"];
+export type EvidenceSigningKeys = components["schemas"]["SigningKeysResponse"];
+
+/** 证据包导出参数：include_content 附脱敏原文；anchor 请求对 manifest 做时间戳锚定。 */
+export type EvidenceExportOptions = { includeContent?: boolean; anchor?: boolean };
 
 /** 导出类接口的共用兜底：非 2xx 时抛可展示的错误（供调用方 toast）。 */
 async function fetchBlob(path: string): Promise<Blob> {
@@ -126,6 +133,7 @@ export type ApprovalStats = {
   outcomes: {
     approved: number;
     rejected: number;
+    declined?: number;
     cancelled: number;
   };
 };
@@ -177,8 +185,19 @@ export const complianceApi = {
   },
 
   /** 下载会话证据包（ZIP）。走 authenticatedFetch，403/500 抛错供 toast。 */
-  downloadEvidencePackage: (sessionId: string): Promise<Blob> =>
-    fetchBlob(`/admin/evidence/sessions/${sessionId}/package`),
+  downloadEvidencePackage: (
+    sessionId: string,
+    options: EvidenceExportOptions = {},
+  ): Promise<Blob> => {
+    const qs = new URLSearchParams();
+    if (options.includeContent) qs.set("include_content", "true");
+    if (options.anchor) qs.set("anchor", "true");
+    const q = qs.toString();
+    return fetchBlob(`/admin/evidence/sessions/${sessionId}/package${q ? `?${q}` : ""}`);
+  },
+
+  /** 证据包签名公钥（离线校验用的信任锚）。 */
+  listSigningKeys: () => get<EvidenceSigningKeys>("/compliance/signing-keys"),
 
   getGovernanceProfile: (sessionId: string) =>
     get<GovernanceProfile>(`/admin/governance/sessions/${sessionId}/profile`),

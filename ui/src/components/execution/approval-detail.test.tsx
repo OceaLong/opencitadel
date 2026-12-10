@@ -22,6 +22,10 @@ const value = (approval_id = "a"): ApprovalInboxItem => ({
   decided_at: null,
   decided_by_user_id: null,
   requested_at: "now",
+  matched_policy_ids: [],
+  preview_status: "none",
+  preview_changed: false,
+  credential_scopes: [],
 });
 afterEach(() => vi.restoreAllMocks());
 test("approval shows the final frozen intent preview without inventing hidden values", async () => {
@@ -195,5 +199,72 @@ test("evidence A followed by command-time subject B cannot send a decision", asy
   );
   expect(post).not.toHaveBeenCalled();
   expect(r.container.textContent).toContain("decision.unavailable");
+  await r.unmount();
+});
+test("a batched approval renders the batch card with every pending item of its batch", async () => {
+  const batched = (approval_id: string, batch_id: string, run_id = "r"): ApprovalInboxItem => ({
+    ...value(approval_id),
+    run_id,
+    subject_activity_id: `activity-${approval_id}`,
+    subject_label: `target ${approval_id}`,
+    batch_id,
+    invocation_id: `invocation-${approval_id}`,
+    subject_digest: "d".repeat(64),
+  });
+  const list = vi.spyOn(approvalsApi, "list").mockResolvedValue({
+    items: [
+      batched("a", "batch-1"),
+      batched("b", "batch-1"),
+      batched("c", "batch-2"),
+      batched("x", "batch-1", "other-run"),
+    ],
+    limit: 200,
+    offset: 0,
+  });
+  const decide = vi.fn();
+  const r = await renderComponent(
+    <ApprovalDetail
+      approval={{
+        approval_id: "a",
+        subject_activity_id: "activity-a",
+        approval_kind: "tool",
+        status: "pending",
+      }}
+      runId="r"
+      workspaceId="w"
+      context={{ sessionId: "s", allowed: true, decide, results: {}, ask: null }}
+      onRevoked={() => {}}
+    />,
+  );
+  expect(list).toHaveBeenCalledWith(
+    { status: "pending", limit: 200, offset: 0 },
+    expect.objectContaining({ workspaceId: "w" }),
+  );
+  const text = r.container.textContent ?? "";
+  expect(text).toContain("approveAll");
+  expect(text).toContain("target b");
+  expect(text).not.toContain("target c");
+  expect(text).not.toContain("target x");
+  expect(decide).not.toHaveBeenCalled();
+  await r.unmount();
+});
+test("a read-only run approval shows its risk tier and T2 quorum progress", async () => {
+  const r = await renderComponent(
+    <ApprovalDetail
+      approval={{
+        approval_id: "a",
+        subject_activity_id: "activity-a",
+        status: "pending",
+        tier: "T2",
+        quorum_progress: { approvals: 1, required: 2 },
+      }}
+      runId="r"
+      workspaceId="w"
+      onRevoked={() => {}}
+    />,
+  );
+  expect(r.container.querySelector('[data-testid="risk-tier"]')?.textContent).toBe("riskTier.T2");
+  expect(r.container.querySelector('[data-testid="quorum-progress"]')).not.toBeNull();
+  expect(r.container.querySelector("button")).toBeNull();
   await r.unmount();
 });

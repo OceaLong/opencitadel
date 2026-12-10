@@ -7,9 +7,20 @@ from fractions import Fraction
 
 from app.domain.execution.context_models import context_digest
 
+# A JSON escape \n, \r or \t: preceded by an even number of backslashes.
+_ESCAPED_BREAK = re.compile(r"(?<!\\)((?:\\\\)*)\\[nrt]")
+
 
 def terms(text):
     normalized = unicodedata.normalize("NFKC", text).casefold()
+    # Originals are often serialized JSON: an escaped line break (``\\n``) is a
+    # separator, not the prefix of the next word (``"\\nORD83"`` must index
+    # ``ord83``). This matters for every fenced value, whose body starts on a new
+    # line after the UNTRUSTED banner. Only an escape counts: a backslash that is
+    # itself escaped (``\\\\n``, a literal backslash then ``n``) is left alone.
+    # Plain (non-JSON) text cannot be told apart cheaply, so a literal ``\\n``
+    # there (e.g. ``C:\\new``) also splits; lexical lookup tolerates that.
+    normalized = _ESCAPED_BREAK.sub(r"\1 ", normalized)
     words = set(re.findall(r"[^\W_]+", normalized))
     for sequence in re.findall(r"[\u3400-\u9fff]+", normalized):
         words.discard(sequence)
@@ -24,7 +35,8 @@ class ContextLexicalIndex:
     is made, and the bounded selected spans retain their original byte offsets.
     """
 
-    algorithm = "original-lexical-v2"
+    # v3: escaped line breaks in serialized originals separate terms.
+    algorithm = "original-lexical-v3"
 
     def __init__(self, boundary, *, byte_limit):
         self.boundary = boundary

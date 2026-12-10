@@ -48,3 +48,17 @@ def test_missing_policy_is_conservative():
     assert policy.effect == ToolEffect.INTERACTIVE
     assert policy.idempotency == ToolIdempotency.UNKNOWN
     assert policy.approval == ApprovalMode.ALWAYS
+
+
+def test_irreversible_requires_approval_and_is_not_read_only():
+    from app.domain.models.integration_runtime import normalize_integration_tool_policies
+
+    policy = ToolExecutionPolicy(
+        capability=ToolCapability.INTEGRATION_READ,
+        effect=ToolEffect.IRREVERSIBLE,
+        idempotency=ToolIdempotency.NON_IDEMPOTENT,
+        approval=ApprovalMode.NEVER,
+    )
+    assert ToolEffect("irreversible") is ToolEffect.IRREVERSIBLE
+    assert policy.requires_approval() is True
+    assert normalize_integration_tool_policies({"rollback": policy}) == {"rollback": policy}

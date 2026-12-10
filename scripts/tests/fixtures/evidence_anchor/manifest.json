@@ -1,0 +1,16 @@
+{
+  "session_id": "fixture-session",
+  "generated_at": "2026-01-01T00:00:00Z",
+  "anchor": {
+    "requested": true,
+    "status": "anchored",
+    "kind": "rfc3161"
+  },
+  "file_hashes": {
+    "artifacts/artifact-1.md": "574fa87b532b8a4904d8bd937edc9058f3597262d22d12b06b6ef889bbcb84e7",
+    "audit.json": "498ca50ab1b22eb01c73569d8d8538c1f5e47f45d7a72bd72803a39a3206d8aa",
+    "execution/runs/run-1/events.json": "eee501b83958f00a530a77ea3552694ff6e8a7edae597bd9d264300e1e23a4ad",
+    "governance-profile.json": "f62fad06f83662745a0d3e6258df743c9a0898a286d3cd54579bc244a1a65bf7",
+    "signing-keys.json": "5db582449b53e881409bfac279435b9aa3a1394242c7be192c4ab6badf32a63d"
+  }
+}

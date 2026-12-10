@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.domain.execution.commands import require_non_empty
@@ -13,6 +14,7 @@ from app.domain.repositories.runtime_policy_repository import RuntimePolicyRepos
 from app.domain.runtime_policy import (
     ActiveExecutionPolicy,
     ActiveOperationsPolicy,
+    CedarPolicyRevision,
     ExecutionPolicy,
     ExecutionPolicyRevision,
     OperationsPolicy,
@@ -22,6 +24,7 @@ from app.domain.runtime_policy import (
     RuntimePolicyIntegrityError,
     RuntimePolicyPair,
     RuntimePolicyUnavailableError,
+    cedar_revision_digest,
     policy_digest,
 )
 from app.infrastructure.models.runtime_policy import (
@@ -29,6 +32,7 @@ from app.infrastructure.models.runtime_policy import (
     OperationsPolicyRevisionORM,
     RuntimePolicyHeadORM,
 )
+from app.infrastructure.models.runtime_policy_cedar import CedarPolicyRevisionORM
 from app.infrastructure.security.db_authorization import (
     configure_session_authorization,
 )
@@ -183,46 +187,125 @@ class PostgresRuntimePolicyRepository(RuntimePolicyRepository):
         restored_from_id: UUID | None = None,
     ) -> ActiveExecutionPolicy:
         normalized_actor, normalized_note = self._normalize_mutation(actor, note)
+        async with self._session_factory() as session:
+            await self._authorize(session)
+            active = await self._activate_execution(
+                session,
+                policy=policy,
+                expected_head_version=expected_head_version,
+                expected_active_revision_id=expected_active_revision_id,
+                actor=normalized_actor,
+                note=normalized_note,
+                restored_from_id=restored_from_id,
+            )
+            await session.commit()
+            return active
+
+    async def load_cedar_revision(self, digest: str) -> CedarPolicyRevision:
+        async with self._session_factory() as session:
+            await self._authorize(session)
+            row = await session.scalar(
+                select(CedarPolicyRevisionORM).where(CedarPolicyRevisionORM.digest == digest)
+            )
+            return self._cedar_revision(row)
+
+    async def publish_cedar_and_activate_execution(
+        self,
+        *,
+        text: str,
+        schema_digest: str,
+        cedar_digest: str,
+        policy: ExecutionPolicy,
+        expected_head_version: int,
+        expected_active_revision_id: UUID,
+        actor: str,
+        note: str,
+    ) -> tuple[CedarPolicyRevision, ActiveExecutionPolicy]:
+        normalized_actor, normalized_note = self._normalize_mutation(actor, note)
+        if cedar_digest != cedar_revision_digest(text, schema_digest=schema_digest):
+            raise ValueError("cedar_digest does not address the given text and schema")
+        if policy.governance.cedar_revision_digest != cedar_digest:
+            raise ValueError("policy must reference the published Cedar revision")
+        async with self._session_factory() as session:
+            await self._authorize(session)
+            # Content-addressed and immutable: identical text (even published
+            # concurrently) reuses the existing row instead of violating the
+            # digest key; the head CAS below still admits one winner.
+            await session.execute(
+                pg_insert(CedarPolicyRevisionORM)
+                .values(
+                    id=uuid4(),
+                    digest=cedar_digest,
+                    text=text,
+                    schema_digest=schema_digest,
+                    created_by=normalized_actor,
+                    note=normalized_note,
+                )
+                .on_conflict_do_nothing(index_elements=[CedarPolicyRevisionORM.digest])
+            )
+            row = await session.scalar(
+                select(CedarPolicyRevisionORM).where(CedarPolicyRevisionORM.digest == cedar_digest)
+            )
+            revision = self._cedar_revision(row)
+            active = await self._activate_execution(
+                session,
+                policy=policy,
+                expected_head_version=expected_head_version,
+                expected_active_revision_id=expected_active_revision_id,
+                actor=normalized_actor,
+                note=normalized_note,
+                restored_from_id=None,
+            )
+            await session.commit()
+            return revision, active
+
+    async def _activate_execution(
+        self,
+        session: AsyncSession,
+        *,
+        policy: ExecutionPolicy,
+        expected_head_version: int,
+        expected_active_revision_id: UUID,
+        actor: str,
+        note: str,
+        restored_from_id: UUID | None,
+    ) -> ActiveExecutionPolicy:
         revision = ExecutionPolicyRevisionORM(
             id=uuid4(),
             schema_version=1,
             payload=policy.model_dump(mode="json"),
             digest=policy_digest(1, policy),
-            created_by=normalized_actor,
-            note=normalized_note,
+            created_by=actor,
+            note=note,
             restored_from_id=restored_from_id,
         )
-        async with self._session_factory() as session:
-            await self._authorize(session)
-            session.add(revision)
-            await session.flush()
-            result = await session.execute(
-                update(RuntimePolicyHeadORM)
-                .where(
-                    RuntimePolicyHeadORM.id == "global",
-                    RuntimePolicyHeadORM.version == expected_head_version,
-                    RuntimePolicyHeadORM.execution_revision_id == expected_active_revision_id,
-                )
-                .values(
-                    version=RuntimePolicyHeadORM.version + 1,
-                    execution_revision_id=revision.id,
-                    updated_by=normalized_actor,
-                    updated_at=func.now(),
-                )
-                .returning(RuntimePolicyHeadORM)
+        session.add(revision)
+        await session.flush()
+        result = await session.execute(
+            update(RuntimePolicyHeadORM)
+            .where(
+                RuntimePolicyHeadORM.id == "global",
+                RuntimePolicyHeadORM.version == expected_head_version,
+                RuntimePolicyHeadORM.execution_revision_id == expected_active_revision_id,
             )
-            head_row = result.scalar_one_or_none()
-            if head_row is None:
-                current = self._head(await session.get(RuntimePolicyHeadORM, "global"))
-                await session.rollback()
-                raise RuntimePolicyHeadConflictError(current)
-            await session.refresh(revision)
-            active = ActiveExecutionPolicy(
-                head=self._head(head_row),
-                revision=self._execution_revision(revision),
+            .values(
+                version=RuntimePolicyHeadORM.version + 1,
+                execution_revision_id=revision.id,
+                updated_by=actor,
+                updated_at=func.now(),
             )
-            await session.commit()
-            return active
+            .returning(RuntimePolicyHeadORM)
+        )
+        head_row = result.scalar_one_or_none()
+        if head_row is None:
+            current = self._head(await session.get(RuntimePolicyHeadORM, "global"))
+            await session.rollback()
+            raise RuntimePolicyHeadConflictError(current)
+        await session.refresh(revision)
+        return ActiveExecutionPolicy(
+            head=self._head(head_row),
+            revision=self._execution_revision(revision),
+        )
 
     async def create_and_activate_operations(
         self,
@@ -354,6 +437,30 @@ class PostgresRuntimePolicyRepository(RuntimePolicyRepository):
         except ValidationError as exc:
             raise RuntimePolicyIntegrityError(
                 f"Execution Policy revision[{row.id}] payload is invalid"
+            ) from exc
+
+    @staticmethod
+    def _cedar_revision(row: CedarPolicyRevisionORM | None) -> CedarPolicyRevision:
+        if row is None:
+            raise RuntimePolicyUnavailableError("Cedar policy revision is missing")
+        expected_digest = cedar_revision_digest(row.text, schema_digest=row.schema_digest)
+        if not hmac.compare_digest(row.digest, expected_digest):
+            raise RuntimePolicyIntegrityError(f"Cedar policy revision[{row.id}] digest mismatch")
+        try:
+            return CedarPolicyRevision(
+                id=row.id,
+                sequence=row.sequence,
+                schema_version=1,
+                digest=row.digest,
+                text=row.text,
+                schema_digest=row.schema_digest,
+                created_by=row.created_by,
+                note=row.note,
+                created_at=row.created_at,
+            )
+        except ValidationError as exc:
+            raise RuntimePolicyIntegrityError(
+                f"Cedar policy revision[{row.id}] is invalid"
             ) from exc
 
     @staticmethod

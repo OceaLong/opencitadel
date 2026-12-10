@@ -54,6 +54,10 @@ EXECUTION_OUTBOX_LAG_SECONDS = Gauge(
 EXECUTION_OUTBOX_REDELIVERIES = Gauge(
     "execution_outbox_redelivery_rows", "Undelivered wakeups attempted more than once"
 )
+EXECUTION_APPROVAL_AUDIT_PARKED_ROWS = Gauge(
+    "execution_approval_audit_parked_rows",
+    "Approval audit entries parked undelivered after repeated delivery failures",
+)
 EXECUTION_TIMER_LAG_SECONDS = Gauge(
     "execution_timer_lag_seconds", "Overdue age of the oldest pending timer"
 )
@@ -149,6 +153,34 @@ EXECUTION_LANE_DURATION_SECONDS = Histogram(
     "Duration of one control-plane lane pass",
     ("lane",),
     buckets=(0.005, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
+)
+# GenAI observability (phase 5): model latency, fan-out and policy outcomes.
+EXECUTION_MODEL_TTFT_SECONDS = Histogram(
+    "execution_model_ttft_seconds",
+    "Time to first token of a settled model call",
+    ("provider",),
+    buckets=(0.1, 0.25, 0.5, 1, 2, 5, 10, 30),
+)
+EXECUTION_ROUND_PARALLELISM = Histogram(
+    "execution_round_parallelism",
+    "Tool calls requested by one decision round",
+    buckets=(1, 2, 3, 4, 6, 8, 16),
+)
+EXECUTION_POLICY_DECISIONS_TOTAL = Counter(
+    "execution_policy_decisions_total",
+    "Approval/policy decisions by outcome and tier",
+    ("decision", "tier"),
+)
+EXECUTION_STREAM_RESULT_MISMATCH_TOTAL = Counter(
+    "execution_stream_result_mismatch_total",
+    "Settled calls whose streamed total disagrees with the provider total",
+    ("provider",),
+)
+
+EXECUTION_PROJECTION_CREDENTIAL_REDACTIONS_TOTAL = Counter(
+    "execution_projection_credential_redactions_total",
+    "Credential spans the formal projector redacted instead of writing (P4-06)",
+    ("surface", "kind"),
 )
 
 
@@ -377,6 +409,10 @@ def record_replay_failure(reason: str) -> None:
     EXECUTION_REPLAY_FAILURES.labels(reason=reason).inc()
 
 
+def record_projection_credential_redaction(surface: str, kind: str) -> None:
+    EXECUTION_PROJECTION_CREDENTIAL_REDACTIONS_TOTAL.labels(surface=surface, kind=kind).inc()
+
+
 def record_poisoned_run() -> None:
     EXECUTION_POISONED_RUNS.inc()
 
@@ -389,19 +425,43 @@ def observe_lane_duration(lane: str, seconds: float) -> None:
     EXECUTION_LANE_DURATION_SECONDS.labels(lane=lane).observe(seconds)
 
 
+def observe_model_ttft(provider: str, seconds: float) -> None:
+    EXECUTION_MODEL_TTFT_SECONDS.labels(provider=provider).observe(seconds)
+
+
+def observe_round_parallelism(count: int) -> None:
+    EXECUTION_ROUND_PARALLELISM.observe(count)
+
+
+def record_policy_decision(decision: str, tier: str = "unknown") -> None:
+    EXECUTION_POLICY_DECISIONS_TOTAL.labels(decision=decision, tier=tier or "unknown").inc()
+
+
+def record_stream_result_mismatch(provider: str) -> None:
+    EXECUTION_STREAM_RESULT_MISMATCH_TOTAL.labels(provider=provider).inc()
+
+
 __all__ = [
     "EXECUTION_ACTIVITY_LEASE_EVENTS",
     "EXECUTION_ACTIVITY_ROWS",
     "EXECUTION_INBOX_ROWS",
     "EXECUTION_LANE_DURATION_SECONDS",
+    "EXECUTION_MODEL_TTFT_SECONDS",
     "EXECUTION_POISONED_RUNS",
     "EXECUTION_POISONED_SCOPES",
+    "EXECUTION_POLICY_DECISIONS_TOTAL",
     "EXECUTION_PROJECTOR_CURSOR_LAG",
+    "EXECUTION_ROUND_PARALLELISM",
+    "EXECUTION_STREAM_RESULT_MISMATCH_TOTAL",
     "ExecutionMetrics",
     "observe_lane_duration",
+    "observe_model_ttft",
+    "observe_round_parallelism",
     "record_activity_lease_event",
     "record_optimistic_conflict",
     "record_poisoned_run",
     "record_poisoned_scope",
+    "record_policy_decision",
     "record_replay_failure",
+    "record_stream_result_mismatch",
 ]

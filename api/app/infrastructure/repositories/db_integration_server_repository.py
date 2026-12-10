@@ -1,17 +1,28 @@
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.models.integration_server import A2AServerRecord, MCPServerRecord
 from app.domain.models.scope import OwnerScope, OwnerScopeType
+from app.domain.models.secret_ref import is_secret_ref, secret_id_from_ref
 from app.domain.repositories.integration_server_repository import (
     A2AServerRepository,
     MCPServerRepository,
 )
+from app.infrastructure.models.integration_secret import IntegrationSecretORM
 from app.infrastructure.models.integration_server import A2AServerORM, MCPServerORM
 from app.infrastructure.security.api_key_cipher import ApiKeyCipher
 from app.infrastructure.security.secret_dict_cipher import decrypt_secret_dict, decrypt_url
+
+
+def _secret_ids(record: MCPServerRecord | None) -> set[UUID]:
+    """``integration_secrets`` rows a record references (url/headers/env)."""
+    if record is None:
+        return set()
+    values = [record.url, *(record.headers or {}).values(), *(record.env or {}).values()]
+    return {secret_id_from_ref(value) for value in values if is_secret_ref(value)}
 
 
 class DBMCPServerRepository(MCPServerRepository):
@@ -80,6 +91,10 @@ class DBMCPServerRepository(MCPServerRepository):
             select(MCPServerORM).where(MCPServerORM.id == record.id)
         )
         existing = result.scalar_one_or_none()
+        # Secrets the update no longer references go with the old value.
+        released = _secret_ids(self._to_domain(existing) if existing else None) - _secret_ids(
+            record
+        )
         record.updated_at = datetime.now(UTC)
         if existing:
             existing.name = record.name
@@ -135,9 +150,22 @@ class DBMCPServerRepository(MCPServerRepository):
                     else record.visibility,
                 )
             )
+        await self._delete_secrets(released)
 
     async def delete_by_id(self, server_id: str) -> None:
+        result = await self.db_session.execute(
+            select(MCPServerORM).where(MCPServerORM.id == server_id)
+        )
+        existing = result.scalar_one_or_none()
+        released = _secret_ids(self._to_domain(existing) if existing else None)
         await self.db_session.execute(delete(MCPServerORM).where(MCPServerORM.id == server_id))
+        await self._delete_secrets(released)
+
+    async def _delete_secrets(self, secret_ids: set[UUID]) -> None:
+        if secret_ids:
+            await self.db_session.execute(
+                delete(IntegrationSecretORM).where(IntegrationSecretORM.id.in_(sorted(secret_ids)))
+            )
 
 
 class DBA2AServerRepository(A2AServerRepository):

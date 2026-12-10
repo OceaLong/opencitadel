@@ -3,6 +3,8 @@ import logging
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import httpx
+
 from app.application.ports.crypto import OutboundNetworkPolicy
 from app.domain.errors import ServerRequestsError
 from app.domain.external.llm import LLM
@@ -19,6 +21,35 @@ from app.infrastructure.security.outbound_http import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+_FINISH_REASONS = {
+    "STOP": "stop",
+    "MAX_TOKENS": "length",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "BLOCKLIST": "content_filter",
+    "PROHIBITED_CONTENT": "content_filter",
+    "SPII": "content_filter",
+}
+
+
+def _finish_reason(reason: str, has_tool_calls: bool) -> str:
+    """Gemini finish reasons in the OpenAI vocabulary the stream contract uses."""
+    if reason == "STOP" and has_tool_calls:
+        return "tool_calls"
+    return _FINISH_REASONS.get(reason, reason.lower())
+
+
+def _status_error(response: Any) -> httpx.HTTPStatusError:
+    """Keep the provider's HTTP status on the cause chain (5xx is retryable upstream)."""
+    try:
+        request = response.request
+    except RuntimeError:
+        request = httpx.Request("POST", "https://provider.invalid")
+    return httpx.HTTPStatusError(
+        f"provider HTTP {response.status_code}", request=request, response=response
+    )
 
 
 class GeminiLLM(LLM):
@@ -156,7 +187,9 @@ class GeminiLLM(LLM):
             lambda: self._client.post(url, json=payload), payload, provider="gemini"
         )
         if response.status_code >= 400:
-            raise ServerRequestsError(f"Gemini API error: {response.text}")
+            raise ServerRequestsError(f"Gemini API error: {response.text}") from _status_error(
+                response
+            )
         data = response.json()
 
         candidates = data.get("candidates") or []
@@ -220,13 +253,16 @@ class GeminiLLM(LLM):
         )
 
         raw_usage = {}
-        tool_index_by_name: dict[str, int] = {}
+        tool_calls: list[dict[str, Any]] = []
+        finish_reason: str | None = None
         async with physical_stream(
             self._client, url, payload=payload, provider="gemini"
         ) as response:
             if response.status_code >= 400:
                 body = await response.aread()
-                raise ServerRequestsError(f"Gemini API error: {body.decode(errors='ignore')}")
+                raise ServerRequestsError(
+                    f"Gemini API error: {body.decode(errors='ignore')}"
+                ) from _status_error(response)
 
             async for line in response.aiter_lines():
                 if not line.startswith("data:"):
@@ -244,33 +280,35 @@ class GeminiLLM(LLM):
                 raw_usage.update(usage_meta)
 
                 for candidate in chunk.get("candidates") or []:
-                    finish_reason = candidate.get("finishReason")
-                    if finish_reason:
-                        yield {"finish_reason": finish_reason}
                     parts = candidate.get("content", {}).get("parts") or []
                     for part in parts:
                         text = part.get("text")
                         if text:
+                            if finish_reason is not None:
+                                raise ValueError("stream content follows terminal")
                             yield {"content": text}
                         function_call = part.get("functionCall")
                         if function_call:
+                            # Gemini sends each call whole; emit them once at the end.
                             name = function_call.get("name") or "tool"
-                            idx = tool_index_by_name.setdefault(name, len(tool_index_by_name))
-                            yield {
-                                "tool_calls": [
-                                    {
-                                        "index": idx,
-                                        "id": f"call_{name}_{idx}",
-                                        "function": {
-                                            "name": name,
-                                            "arguments": json.dumps(
-                                                function_call.get("args") or {}
-                                            ),
-                                        },
-                                    }
-                                ]
-                            }
+                            tool_calls.append(
+                                {
+                                    "id": f"call_{name}_{len(tool_calls)}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": json.dumps(function_call.get("args") or {}),
+                                    },
+                                }
+                            )
+                    # The final candidate chunk may carry text and finishReason together.
+                    if candidate.get("finishReason") and finish_reason is None:
+                        finish_reason = candidate["finishReason"]
 
+        if tool_calls:
+            yield {"tool_calls": tool_calls}
+        if finish_reason is not None:
+            yield {"finish_reason": _finish_reason(finish_reason, bool(tool_calls))}
         yield {"usage": normalize_usage(raw_usage, provider="gemini")}
 
     async def aclose(self):

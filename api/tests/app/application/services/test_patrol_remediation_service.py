@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.application.execution.policy_evaluation import BUILTIN_ONLY_POLICY_EVALUATION
 from app.application.patrol_templates import load_patrol_template
 from app.application.services.patrol_remediation_service import PatrolRemediationService
 from app.domain.errors import BadRequestError, ConflictError, NotFoundError
@@ -220,6 +221,8 @@ def make_service(
         run_admission_service=admission or SimpleNamespace(admit=AsyncMock(return_value=uuid4())),
         policy_reader=_POLICY_READER,
         governance_metrics=governance_metrics or NoopGovernanceMetrics(),
+        # Built-in policy tiers, as composition injects (propose fails closed without one).
+        policy_evaluation=BUILTIN_ONLY_POLICY_EVALUATION,
     )
 
 

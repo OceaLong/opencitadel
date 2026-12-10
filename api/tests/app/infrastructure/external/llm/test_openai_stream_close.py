@@ -23,10 +23,10 @@ async def test_sdk_stream_closes_without_settling_incomplete_evidence(ending):
         async def before_send(self, *args):
             return "physical"
 
-        async def after_send(self, identity, usage, revision):
+        async def after_send(self, identity, usage, revision, **_evidence):
             receipts.append(usage)
 
-        async def after_completion(self, *args):
+        async def after_completion(self, *args, **_evidence):
             receipts.append(None)
 
     class Stream:
@@ -97,10 +97,10 @@ async def test_actual_sdk_malformed_terminal_order_stays_unsettled(malformed):
         async def before_send(self, *a):
             return "physical"
 
-        async def after_send(self, *a):
+        async def after_send(self, *a, **_evidence):
             receipts.append(a)
 
-        async def after_completion(self, *a):
+        async def after_completion(self, *a, **_evidence):
             receipts.append(a)
 
     class Stream:

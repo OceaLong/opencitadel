@@ -11,6 +11,7 @@ import { EvaluationResultEntry } from "@/components/evaluation/result-entry";
 import { DecisionNotice } from "@/components/execution/approval-detail";
 import { ArtifactPanel } from "@/components/execution/artifact-panel";
 import { ExecutionDefinitionAvailability } from "@/components/execution/definition-availability";
+import { ExecutionDelegations } from "@/components/execution/delegation-panel";
 import { DetailPanel } from "@/components/execution/detail-panel";
 import { ExecutionEffects } from "@/components/execution/effect-resolution-panel";
 import { PlaybackControls } from "@/components/execution/playback-controls";
@@ -20,6 +21,8 @@ import { WorkbenchShell } from "@/components/execution/workbench-shell";
 import { MarkdownContent } from "@/components/markdown-content";
 import { ApprovalActionsBar } from "@/components/session/approval-actions-bar";
 import { ChatInput } from "@/components/session/chat-input";
+import { StreamingMessage } from "@/components/session/chat-message";
+import { LoadableSkillsPicker } from "@/components/session/chat-options-sheet";
 import { ClarificationCard } from "@/components/session/clarification-card";
 import { FilePreviewPanel } from "@/components/session/file-preview-panel";
 import { OperatorScopeDialog } from "@/components/session/operator-scope-dialog";
@@ -40,8 +43,11 @@ import {
 import { useExecutionApprovalDecision } from "@/hooks/use-execution-approval-decision";
 import { useSessionDetailView } from "@/hooks/use-session-detail-view";
 import { useSessionRuns } from "@/hooks/use-session-runs";
+import { inputRequestsApi } from "@/lib/api/input-requests";
 import { sessionApi } from "@/lib/api/session";
-import type { SessionMode } from "@/lib/api/types";
+import type { SessionMode, Skill } from "@/lib/api/types";
+import type { InputRequestAnswer } from "@/lib/api/types/session";
+import { liveToolCallNames } from "@/lib/session-events/streaming-text";
 import { useAuth } from "@/providers/auth-provider";
 import { useClientDataScope } from "@/providers/client-data-provider";
 import { useReportPageTitle } from "@/providers/page-title-provider";
@@ -66,6 +72,7 @@ export function SessionDetailView({
   const { scope, scopeRevision } = useClientDataScope();
   const td = useTranslations("executionDetail");
   const [vncAuthority, setVncAuthority] = useState<string | null>(null);
+  const [skillOptions, setSkillOptions] = useState<Skill[]>([]);
   const [mode, setMode] = useState<SessionMode>("ask");
   const [operatorScopeOpen, setOperatorScopeOpen] = useState(false);
   const [contextSheetOpen, setContextSheetOpen] = useState(false);
@@ -88,6 +95,7 @@ export function SessionDetailView({
     admissionPending,
     admissionRevision,
     streaming,
+    streamingText,
     activeSkill,
     setActiveSkill,
     configEditable,
@@ -105,6 +113,7 @@ export function SessionDetailView({
     handleThinkingChange,
     handleModelChange,
     handleSkillChange,
+    handleLoadableSkillsChange,
     handleViewAllFiles,
     handleFileClick,
     handleToolClick,
@@ -153,6 +162,10 @@ export function SessionDetailView({
 
   const selection = workbench.selection;
   const page = workbench.view;
+  const liveToolCalls = liveToolCallNames(
+    streamingText,
+    workbench.trace?.steps ?? page?.steps ?? [],
+  );
   const confirmedEmpty =
     !selection.runId &&
     runs.state === "empty" &&
@@ -195,6 +208,11 @@ export function SessionDetailView({
   }, [vncGrant]);
   const approvalResult = latestApproval ? decisions.results[latestApproval.approval_id] : undefined;
   const askResult = latestAsk ? decisions.results[latestAsk.ask_id] : undefined;
+  const latestApprovalSubject = (approval: NonNullable<typeof latestApproval>) =>
+    typeof approval.payload.subject_activity_id === "string"
+      ? approval.payload.subject_activity_id
+      : page?.approvals?.find((item) => item.approval_id === approval.approval_id)
+          ?.subject_activity_id;
   const handleApprovalSend = async (message: string, feedback?: string) => {
     if (!latestApproval) return;
     const rejected = message.startsWith("reject") || message === "skip";
@@ -204,13 +222,38 @@ export function SessionDetailView({
       latestApproval.approval_id,
       rejected ? "rejected" : "approved",
       feedback ?? reason,
-      typeof latestApproval.payload.subject_activity_id === "string"
-        ? latestApproval.payload.subject_activity_id
-        : page?.approvals?.find((item) => item.approval_id === latestApproval.approval_id)
-            ?.subject_activity_id,
+      latestApprovalSubject(latestApproval),
     );
   };
+  // 附意见拒绝是默认的否决动作：意见回填给模型，Run 继续。
+  const handleApprovalDecline = async (feedback: string) => {
+    if (!latestApproval) return;
+    await decisions.decide(
+      latestApproval.approval_id,
+      "declined_with_feedback",
+      feedback,
+      latestApprovalSubject(latestApproval),
+    );
+  };
+  const [answeredInputs, setAnsweredInputs] = useState<ReadonlySet<string>>(() => new Set());
+  const mcpAsk = latestAsk?.source === "mcp_input" ? latestAsk : null;
+  // MCP 输入请求（P3-10）走输入请求接口，不是审批决定。
+  const answerInput = async (answer: InputRequestAnswer) => {
+    if (!mcpAsk || !selection.runId) return;
+    await inputRequestsApi.answer(selection.runId, mcpAsk.ask_id, answer);
+    setAnsweredInputs((current) => new Set(current).add(mcpAsk.ask_id));
+    workbench.refresh();
+  };
   const handleAskSend = async (choice: string | null) => {
+    if (mcpAsk) {
+      const field = Object.keys(mcpAsk.requested_schema?.properties ?? {})[0];
+      await answerInput(
+        choice === null || !field
+          ? { action: "decline" }
+          : { action: "accept", content: { [field]: choice } },
+      );
+      return;
+    }
     if (latestAsk)
       await decisions.decide(
         latestAsk.ask_id,
@@ -233,10 +276,15 @@ export function SessionDetailView({
           choices={latestAsk.choices}
           onChoose={handleAskSend}
           onDecline={() => handleAskSend(null)}
+          server={mcpAsk?.server}
+          fields={mcpAsk?.requested_schema}
+          onSubmit={mcpAsk ? (content) => answerInput({ action: "accept", content }) : undefined}
           disabled={
-            streaming ||
-            !commandAuthority ||
-            Boolean(askResult && askResult.state !== "unavailable")
+            mcpAsk
+              ? !commandAuthority || answeredInputs.has(mcpAsk.ask_id)
+              : streaming ||
+                !commandAuthority ||
+                Boolean(askResult && askResult.state !== "unavailable")
           }
         />
       )}
@@ -247,6 +295,7 @@ export function SessionDetailView({
           className="mb-2"
           approval={latestApproval}
           onSend={handleApprovalSend}
+          onDecline={handleApprovalDecline}
           disabled={
             streaming ||
             !commandAuthority ||
@@ -452,6 +501,10 @@ export function SessionDetailView({
               onSourceClick={hasContext ? handleTimelineSourceClick : undefined}
             />
 
+            {streamingText && (streamingText.text || liveToolCalls) ? (
+              <StreamingMessage streamingText={{ ...streamingText, toolCalls: liveToolCalls }} />
+            ) : null}
+
             {(session?.status === "running" || (hasInitialMessage && timeline.length === 0)) && (
               <div className="text-muted-foreground flex items-center gap-2 py-3 text-sm">
                 <Loader2 className="size-4 animate-spin" />
@@ -502,6 +555,16 @@ export function SessionDetailView({
                   value={session.skill_id}
                   onChange={handleSkillChange}
                   onSkillLoaded={setActiveSkill}
+                  onSkillsLoaded={setSkillOptions}
+                  disabled={!canAct || (!configEditable && session.status === "running")}
+                />
+                <LoadableSkillsPicker
+                  skills={skillOptions}
+                  primaryId={session.skill_id}
+                  value={(session.skill_bindings ?? [])
+                    .filter((binding) => !binding.primary)
+                    .map((binding) => binding.skill_id)}
+                  onChange={handleLoadableSkillsChange}
                   disabled={!canAct || (!configEditable && session.status === "running")}
                 />
               </>
@@ -640,6 +703,11 @@ export function SessionDetailView({
         complete={workbench.trace?.complete ?? page.run.completeness.state === "complete"}
         error={["error", "conflict", "rebuilding"].includes(workbench.loadState)}
         onRetry={workbench.refresh}
+        liveToolCalls={
+          liveToolCalls
+            ? { activityId: streamingText?.activityId ?? null, names: liveToolCalls }
+            : null
+        }
       />
     )
   ) : (
@@ -760,6 +828,9 @@ export function SessionDetailView({
                 runId={selection.runId}
                 historical={Boolean(selection.at)}
               />
+            )}
+            {selection.runId && (
+              <ExecutionDelegations runId={selection.runId} historical={Boolean(selection.at)} />
             )}
             {workbench.targetUnavailable ? (
               <Alert>

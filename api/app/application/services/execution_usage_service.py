@@ -1,5 +1,7 @@
 """Capture resolved inputs before send; never consult mutable settings on reads."""
 
+from contextlib import suppress
+
 from app.application.execution.content_sanitization import sanitize_content
 from app.domain.models.embedding_space import EmbeddingSpaceDescriptor
 from app.domain.models.execution_usage import PriceSnapshot
@@ -31,7 +33,8 @@ def configuration_snapshot(
         else None,
         provenance="legacy_positive",
     )
-    clean_messages = sanitize_content(list(messages))
+    # Reasoning blocks are private provider state: published only as digest refs.
+    clean_messages = sanitize_content(_without_reasoning(list(messages)))
     clean_tools = sanitize_content(list(tools))
     return {
         "admission_configuration_id": admission_configuration_id,
@@ -97,10 +100,45 @@ _REQUEST_FIELDS = frozenset(
 )
 
 
+_REASONING_PARTS = frozenset({"thinking", "redacted_thinking"})
+
+
+def _without_reasoning(messages):
+    """Provider reasoning (thinking text, signatures, encrypted items) as digest refs.
+
+    The snapshot is published as dispatch evidence; reasoning is opaque private
+    provider state and is never copied, only referenced (as response capture does).
+    """
+    from app.domain.execution.context_models import context_digest
+
+    if not isinstance(messages, list):
+        return messages
+    values = []
+    for message in messages:
+        if not isinstance(message, dict):
+            values.append(message)
+            continue
+        message = dict(message)
+        content = message.get("content")
+        if isinstance(content, list):
+            message["content"] = [
+                {"type": part["type"], "reasoning_ref": context_digest(part)}
+                if isinstance(part, dict) and part.get("type") in _REASONING_PARTS
+                else part
+                for part in content
+            ]
+        if isinstance(message.get("reasoning"), list):
+            message["reasoning"] = {"reasoning_ref": context_digest(message["reasoning"])}
+        values.append(message)
+    return values
+
+
 def request_snapshot(payload):
     from app.domain.execution.context_models import context_digest
 
     allowed = {key: value for key, value in payload.items() if key in _REQUEST_FIELDS}
+    if "messages" in allowed:
+        allowed["messages"] = _without_reasoning(allowed["messages"])
     clean = sanitize_content(allowed)
     controls = {
         key: payload[key]
@@ -139,6 +177,23 @@ def request_snapshot(payload):
     }
 
 
+def settlement_total_tokens(usage) -> int | None:
+    """A settled call's token total for the Run cap (P3-07); ``None`` when unreported.
+
+    The normalized ``total_tokens`` already counts prompt incl. cache reads and
+    writes and completion incl. reasoning; when the provider's own total
+    disagrees, the larger one counts (a cap never under-counts).
+    """
+    if not isinstance(usage, dict):
+        return None
+    totals = [
+        value
+        for value in (usage.get("total_tokens"), usage.get("native_total_tokens"))
+        if type(value) is int and value >= 0
+    ]
+    return max(totals) if totals else None
+
+
 class ExecutionUsageService:
     def __init__(self, *, repository_context, physical_dispatch=None, admission_authorization=None):
         self.repositories = repository_context
@@ -155,6 +210,7 @@ class ExecutionUsageService:
             *,
             inference_read_context=None,
             execution_policy=None,
+            delegated_parent_run_id=None,
         ):
             if not isinstance(payload.get("message"), str):
                 if self.physical_dispatch is None:
@@ -220,8 +276,14 @@ class ExecutionUsageService:
                         authorization = (
                             inference_read_context.authorization_context or authorization
                         )
-                    body["physical_requester"] = await repository.capture_requester(
-                        scope, authorization, run_id=run_id
+                    # A delegated child acts for its parent's requester (P3-07),
+                    # never the kernel identity that admits it.
+                    body["physical_requester"] = (
+                        await repository.inherit_requester(
+                            scope, parent_run_id=delegated_parent_run_id, run_id=run_id
+                        )
+                        if delegated_parent_run_id is not None
+                        else await repository.capture_requester(scope, authorization, run_id=run_id)
                     )
                 return await repository.admission_snapshot(scope, run_id, body, purpose)
 
@@ -276,8 +338,29 @@ class UsageDispatchGuard:
         self.service, self.scope, self.request, self.context = service, scope, request, context
         self.purpose, self.resolved = purpose, resolved
         self.prices = {}
+        self._replay_token = None
+
+    def _replay_marked(self, fact):
+        """A replayed settlement keeps the legacy session usage sink untouched."""
+        if isinstance(fact, dict) and fact.get("replayed") is True:
+            from app.application.services.llm_token_usage_service import mark_replayed_dispatch
+
+            self._clear_replay_mark()
+            self._replay_token = mark_replayed_dispatch()
+        return fact
+
+    def _clear_replay_mark(self):
+        # A later send of this Activity must not inherit an earlier replay mark.
+        if self._replay_token is not None:
+            from app.application.services.llm_token_usage_service import reset_replayed_dispatch
+
+            token, self._replay_token = self._replay_token, None
+            # Set in another context: nothing of ours to reset.
+            with suppress(ValueError):
+                reset_replayed_dispatch(token)
 
     async def before_send(self, model, payload):
+        self._clear_replay_mark()
         if self.service.physical_dispatch is not None:
             return await self.service.physical_dispatch.before_send(
                 self.scope, self.request, self.context, model, payload, resolved=self.resolved
@@ -328,19 +411,25 @@ class UsageDispatchGuard:
         )
         return identity
 
-    async def after_completion(self, identity, revision):
+    async def after_completion(self, identity, revision, **evidence):
         if self.service.physical_dispatch is not None:
             # Completion proves remote occupancy ended, not that early chunk
             # billing fields are a complete final usage statement.
-            return await self.service.physical_dispatch.after_completion(
-                self.scope, identity, revision
+            return self._replay_marked(
+                await self.service.physical_dispatch.after_completion(
+                    self.scope, identity, revision, **evidence
+                )
             )
         return None
 
-    async def after_send(self, identity, usage, revision):
+    async def after_send(self, identity, usage, revision, *, response=None):
+        # Without the durable dispatch there is no evaluation purpose to
+        # capture for: production response text is never persisted.
         if self.service.physical_dispatch is not None:
-            return await self.service.physical_dispatch.after_send(
-                self.scope, identity, usage, revision
+            return self._replay_marked(
+                await self.service.physical_dispatch.after_send(
+                    self.scope, identity, usage, revision, response=response
+                )
             )
         price, config_id, configured_name = self.prices[identity]
         cost = price.cost(usage)

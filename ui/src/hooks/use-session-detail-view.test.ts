@@ -54,6 +54,25 @@ describe("getLatestAskFromEvents", () => {
     expect(getLatestAskFromEvents([pendingAsk], false)).toBeNull();
   });
 
+  it("surfaces a pending MCP input request while the run is running until it expires", () => {
+    const mcpAsk = askEvent({
+      ask_id: "req-1",
+      status: "pending",
+      question: "收件人？",
+      choices: [],
+      source: "mcp_input",
+      server: "fixture",
+      expires_at: "2026-12-04T10:00:00+00:00",
+    });
+    const before = Date.parse("2026-12-04T09:59:00Z");
+    const after = Date.parse("2026-12-04T10:00:01Z");
+
+    expect(getLatestAskFromEvents([mcpAsk], false, before)?.ask_id).toBe("req-1");
+    expect(getLatestAskFromEvents([mcpAsk], false, after)).toBeNull();
+    const expired = askEvent({ ask_id: "req-1", status: "expired" });
+    expect(getLatestAskFromEvents([mcpAsk, expired], false, before)).toBeNull();
+  });
+
   it("returns null when a later resolved event exists for the same ask", () => {
     const resolved = askEvent({ ask_id: "ask-1", status: "resolved", choice: "Staging" });
 

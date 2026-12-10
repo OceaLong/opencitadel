@@ -6,12 +6,23 @@ import re
 from dataclasses import dataclass
 
 from app.domain.execution.context_models import AcceptedContextCut, context_digest
+from app.domain.services.tools.errors import ToolInvocationError
+
+# read_source of the recorded plan (P3-08): a fixed, typed refusal.
+PLAN_NOT_PAGEABLE = "CONTEXT_SOURCE_IN_CONTEXT: plan is already in context; it cannot be paged"
+SKILL_NOT_PAGEABLE = (
+    "CONTEXT_SOURCE_IN_CONTEXT: loaded skill is already in context; it cannot be paged"
+)
+DELEGATED_NOT_PAGEABLE = (
+    "CONTEXT_SOURCE_IN_CONTEXT: delegated source is already in context; it cannot be paged"
+)
 
 
 @dataclass(frozen=True)
 class OriginalSourcePage:
+    """What the model reads: its own handle, never an internal id or object digest."""
+
     source_id: str
-    digest: str
     text: str
     offset: int
     total_bytes: int
@@ -41,13 +52,26 @@ class ContextReadSource:
         return f"{offset}.{signature}"
 
     async def read(self, manifest, *, source_id, cursor=None, limit=8192):
+        """``source_id`` is a model-visible handle, resolved only by this manifest."""
         if type(limit) is not int or not 4 <= limit <= 65536:
             raise ValueError("CONTEXT_READ_LIMIT_INVALID")
-        source = next(
-            (item for item in manifest.original_closure if item.source_id == source_id), None
-        )
+        handle = source_id
+        source = manifest.resolve_handle(handle) if isinstance(handle, str) else None
         if source is None or source.scope_key != manifest.boundary.scope_key:
             raise ValueError("CONTEXT_SOURCE_UNAVAILABLE")
+        if source.kind == "reasoning":
+            # Signed/encrypted provider reasoning is never readable original text.
+            raise ValueError("CONTEXT_SOURCE_KIND_FORBIDDEN")
+        if source.kind == "plan":
+            # The recorded plan is always in the request in full (protected):
+            # a model-correctable refusal (failed tool result), the Run goes on.
+            raise ToolInvocationError(PLAN_NOT_PAGEABLE, kind="invalid_arguments")
+        if source.kind == "skill":
+            # A loaded skill is in the request in full (protected), like the plan.
+            raise ToolInvocationError(SKILL_NOT_PAGEABLE, kind="invalid_arguments")
+        if source.source_id.startswith("delegated:"):
+            # The parent's frozen excerpt is in the request in full (protected).
+            raise ToolInvocationError(DELEGATED_NOT_PAGEABLE, kind="invalid_arguments")
         offset = 0
         if cursor is not None:
             if (
@@ -67,8 +91,7 @@ class ContextReadSource:
             )
             await self.validator.validate(manifest.boundary, manifest.original_closure)
             return OriginalSourcePage(
-                source_id=source.source_id,
-                digest=source.digest,
+                source_id=handle,
                 text=text,
                 offset=offset,
                 total_bytes=total,
@@ -95,8 +118,7 @@ class ContextReadSource:
         )
         await self.validator.validate(manifest.boundary, manifest.original_closure)
         return OriginalSourcePage(
-            source_id=source.source_id,
-            digest=source.digest,
+            source_id=handle,
             text=text,
             offset=offset,
             total_bytes=total,

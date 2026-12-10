@@ -115,7 +115,14 @@ class FakeKubernetesWriter(KubernetesWriter):
                     generation=self.generation,
                     annotations=dict(self.annotations),
                 ),
-                spec=SimpleNamespace(replicas=self.replicas),
+                spec=SimpleNamespace(
+                    replicas=self.replicas,
+                    template=copy.deepcopy(
+                        self.current_template
+                        if isinstance(self.current_template, dict)
+                        else {"version": self.current_template}
+                    ),
+                ),
                 status=SimpleNamespace(replicas=self.replicas, ready_replicas=self.replicas),
             )
 

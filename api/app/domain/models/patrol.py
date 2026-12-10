@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.domain.models.scheduled_job import NotifyChannel
+from app.domain.services.policy.model import RiskTier
 
 # Pydantic's recursive JSON alias can exceed schema recursion limits when reused
 # throughout nested Pack models. JSON-serializability is enforced at API/storage
@@ -523,6 +524,15 @@ class PatrolRemediation(BaseModel):
     actuator_target_uid: str | None = None
     actuator_target_ref: str | None = None
     actuator_receipt: dict[str, JsonValue] | None = None
+    # Policy verdict recorded at propose (Phase 4); ``None`` on proposals made
+    # before remediations were policy-evaluated.
+    policy_tier: RiskTier | None = None
+    policy_revision_digest: str | None = Field(default=None, max_length=128)
+    # Actuator plan preview made at propose (Phase 4): ``status`` ready (the
+    # digest-bound plan) or preview_unavailable. It lives in the remediation
+    # Run's digest-bound input (the approval subject); this copy only serves
+    # the propose response and is never persisted on the row.
+    plan_preview: dict[str, JsonValue] | None = Field(default=None, exclude=True)
     status: PatrolRemediationStatus = PatrolRemediationStatus.PROPOSED
     before_observation: dict[str, JsonValue] | None = None
     after_observation: dict[str, JsonValue] | None = None

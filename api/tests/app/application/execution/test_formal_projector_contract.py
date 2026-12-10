@@ -140,7 +140,7 @@ async def test_historical_unknown_generation_projects_at_baseline_zero() -> None
     class _Session:
         statement = None
 
-        async def get(self, _model, _identity):
+        async def get(self, _model, _identity, **_options):
             return None
 
         async def execute(self, statement):
@@ -165,3 +165,152 @@ async def test_historical_unknown_generation_projects_at_baseline_zero() -> None
     values = session.statement.compile().params
     assert values["generation"] == 0
     assert values["state"]["generation"] == 0
+
+
+class _RecordingSession:
+    """Fake projector session: records statements, finds no prior rows."""
+
+    def __init__(self) -> None:
+        self.statements: list = []
+
+    async def get(self, _model, _identity, **_options):
+        return None
+
+    async def scalar(self, _statement):
+        return None
+
+    async def execute(self, statement):
+        self.statements.append(statement)
+        return SimpleNamespace(scalars=list)
+
+    def writes(self, table: str) -> list[dict]:
+        from sqlalchemy.dialects import postgresql
+
+        return [
+            statement.compile(dialect=postgresql.dialect()).params
+            for statement in self.statements
+            if getattr(getattr(statement, "table", None), "name", None) == table
+        ]
+
+
+def _p3_batch():
+    from tests.app.domain.execution.test_approval_batch_aggregate import FIVE, declare_round_batch
+
+    return declare_round_batch(**FIVE)
+
+
+async def _flushed_pending_count(state, events) -> int:
+    from app.infrastructure.execution.postgres_formal_projector import _RunTracker
+
+    session = _RecordingSession()
+    tracker = _RunTracker(state=state, created_at=events[0].occurred_at, last_event=events[-1])
+    await FormalProjector._flush_run(FormalProjector.__new__(FormalProjector), session, tracker)
+    (row,) = session.writes("execution_run_projection")
+    return row["pending_approval_count"]
+
+
+@pytest.mark.asyncio
+async def test_p3_projection_pending_approval_count_tracks_set() -> None:
+    from tests.app.domain.execution.test_approval_batch_aggregate import BATCH_ID, _decide, after
+
+    base = _p3_batch()
+    state, events = base
+    assert await _flushed_pending_count(state, events) == 3
+
+    decided = after(base, _decide(1, "approved", batch_id=str(BATCH_ID)))
+    assert len(decided.pending_approvals) == 2
+    assert await _flushed_pending_count(decided, events) == 2
+
+
+@pytest.mark.asyncio
+async def test_p3_approval_batch_requested_projects_one_row_per_subject() -> None:
+    from app.infrastructure.execution.postgres_formal_projector import _RunTracker
+    from tests.app.domain.execution.test_approval_batch_aggregate import BATCH_ID, _approval
+
+    state, events = _p3_batch()
+    (event,) = [item for item in events if item.event_type == "ApprovalBatchRequested"]
+    projector = FormalProjector.__new__(FormalProjector)
+    session = _RecordingSession()
+    tracker = _RunTracker(state=state, created_at=events[0].occurred_at, last_event=event)
+    lineage = await projector._approval_lineage(session, tracker, {})
+    await FormalProjector._project_approval(session, event, state, lineage=lineage)
+
+    rows = session.writes("execution_approval_projection")
+    assert [row["approval_id"] for row in rows] == [_approval(index) for index in range(3)]
+    for index, row in enumerate(rows):
+        assert row["status"] == "pending"
+        assert row["batch_id"] == BATCH_ID
+        assert row["invocation_id"] == UUID(f"70000000-0000-0000-0000-{index:012d}")
+        assert row["root_run_id"] == state.run_id
+        assert row["parent_run_id"] is None
+        assert row["delegation_id"] is None
+        assert row["request_event_position"] == event.position
+
+
+@pytest.mark.asyncio
+async def test_p3_declined_with_feedback_is_a_distinct_settled_status() -> None:
+    from tests.app.domain.execution.test_approval_batch_aggregate import _approval, _decide, after
+
+    base = _p3_batch()
+    state = after(base, _decide(0, "declined_with_feedback", feedback="use another path"))
+    event = base[1][-1]
+    assert event.event_type == "ApprovalDecided"
+    session = _RecordingSession()
+    await FormalProjector._project_approval(session, event, state)
+
+    (update_row,) = session.writes("execution_approval_projection")
+    assert update_row["status"] == "declined_with_feedback"
+    assert update_row["decision"] == "declined_with_feedback"
+    assert update_row["feedback"] == "use another path"
+    (read_row,) = session.writes("notifications")
+    assert str(_approval(0)) in read_row["approval_id_1"]
+
+
+@pytest.mark.asyncio
+async def test_p3_approval_batch_expired_marks_every_listed_row_expired() -> None:
+    from tests.app.domain.execution.test_approval_batch_aggregate import (
+        _approval,
+        _expire_batch,
+        after,
+    )
+
+    base = _p3_batch()
+    state = after(base, _expire_batch())
+    (event,) = [item for item in base[1] if item.event_type == "ApprovalBatchExpired"]
+    session = _RecordingSession()
+    await FormalProjector._project_approval(session, event, state)
+
+    (update_row,) = session.writes("execution_approval_projection")
+    assert update_row["status"] == "expired"
+    assert sorted(update_row["approval_id_1"]) == sorted(_approval(index) for index in range(3))
+    (read_row,) = session.writes("notifications")
+    assert sorted(read_row["approval_id_1"]) == sorted(str(_approval(i)) for i in range(3))
+
+
+def test_p3_batch_request_notifies_each_subject_like_a_single_approval() -> None:
+    from tests.app.domain.execution.test_approval_batch_aggregate import _approval
+
+    state, events = _p3_batch()
+    (event,) = [item for item in events if item.event_type == "ApprovalBatchRequested"]
+    notices = FormalProjector._collect_approval_notice(event, state, None)
+    assert [(n.approval_id, n.kind, n.user_id, n.team_id) for n in notices] == [
+        (_approval(index), "approval_waiting", "user-1", None) for index in range(3)
+    ]
+    assert {n.subject_label for n in notices} == {"write_file"}
+    assert {n.session_id for n in notices} == {"session-1"}
+    team_event = event.model_copy(update={"owner_user_id": None, "team_id": "team-1"})
+    team_notices = FormalProjector._collect_approval_notice(team_event, state, None)
+    assert {(n.user_id, n.team_id) for n in team_notices} == {(None, "team-1")}
+    # Batch expiry adds no notice of its own: each item's ApprovalExpired does.
+    (expired,) = [
+        item for item in _p3_expired_events() if item.event_type == "ApprovalBatchExpired"
+    ]
+    assert FormalProjector._collect_approval_notice(expired, state, None) == ()
+
+
+def _p3_expired_events():
+    from tests.app.domain.execution.test_approval_batch_aggregate import _expire_batch, after
+
+    base = _p3_batch()
+    after(base, _expire_batch())
+    return base[1]

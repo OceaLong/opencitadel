@@ -107,6 +107,15 @@ class QuickstartTests(unittest.TestCase):
             timeout=20,
         )
 
+    def assert_kek_appended(self, path, original: bytes):
+        """An existing configuration only gains the integration-secret KEK."""
+        contents = path.read_bytes()
+        self.assertTrue(contents.startswith(original), contents)
+        self.assertRegex(
+            contents[len(original) :].decode(),
+            r"^SECRETS_KEK='[A-Za-z0-9_-]{64}'\nSECRETS_KEK_ID='primary'\n$",
+        )
+
     def stored_values(self):
         return {
             key: value.strip("'")
@@ -145,6 +154,29 @@ class QuickstartTests(unittest.TestCase):
         self.assertEqual(up["env"]["SANDBOX_NETWORK"], "opencitadel_opencitadel-sandbox-network")
         self.assertIn("--project-name", up["args"])
 
+    def test_first_start_generates_a_strong_kek_once(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        values = self.stored_values()
+        self.assertRegex(values["SECRETS_KEK"], r"^[A-Za-z0-9_-]{64}$")
+        self.assertEqual(values["SECRETS_KEK_ID"], "primary")
+        self.assertNotIn(values["SECRETS_KEK"], result.stdout + result.stderr)
+        self.assertNotIn(values["SECRETS_KEK"], [values[key] for key in SECRET_KEYS])
+
+    def test_existing_kek_is_never_replaced_and_a_lost_kek_stops(self):
+        kept = "API_KEY_SECRET=preserved\nSECRETS_KEK=stored-key-value\nSECRETS_KEK_ID=k7\n"
+        self.env.write_text(kept)
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.env.read_text(), kept)
+
+        lost = "API_KEY_SECRET=preserved\nSECRETS_KEK_ID=k7\n"
+        self.env.write_text(lost)
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to generate a new one", result.stderr)
+        self.assertEqual(self.env.read_text(), lost)
+
     def test_repeated_start_preserves_file_and_hides_stored_password(self):
         first = self.run_script()
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -178,7 +210,7 @@ class QuickstartTests(unittest.TestCase):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(marker.exists())
-        self.assertEqual(self.env.read_text(), contents)
+        self.assert_kek_appended(self.env, contents.encode())
         up = self.compose_call("up")
         self.assertEqual(up["env"]["NGINX_PORT"], "9000")
         self.assertEqual(
@@ -200,8 +232,8 @@ class QuickstartTests(unittest.TestCase):
         self.env.write_text("OPENCITADEL_ENV_FILE=.env.example\nAPI_KEY_SECRET='persisted'\n")
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            self.env.read_text(), "OPENCITADEL_ENV_FILE=.env\nAPI_KEY_SECRET='persisted'\n"
+        self.assert_kek_appended(
+            self.env, b"OPENCITADEL_ENV_FILE=.env\nAPI_KEY_SECRET='persisted'\n"
         )
 
     def test_custom_configuration_selects_both_interpolation_and_service_environment(self):
@@ -211,7 +243,7 @@ class QuickstartTests(unittest.TestCase):
         original = custom.read_bytes()
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(custom.read_bytes(), original)
+        self.assert_kek_appended(custom, original)
         up = self.compose_call("up")
         self.assertEqual(up["args"][up["args"].index("--env-file") + 1], str(custom))
         self.assertEqual(up["env"]["NGINX_PORT"], "9188")
@@ -239,7 +271,7 @@ class QuickstartTests(unittest.TestCase):
             )
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.env.read_bytes(), original)
+        self.assert_kek_appended(self.env, original)
         self.assertIn("URL: https://app.example.test:9443", result.stdout)
         self.assertNotIn(secret, result.stdout + result.stderr)
         up = self.compose_call("up")

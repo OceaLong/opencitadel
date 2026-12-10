@@ -22,7 +22,9 @@ vi.mock("@/lib/api/session", () => ({
   },
 }));
 
-import { useSessionStreams } from "./use-session-streams";
+import { liveToolCallNames } from "@/lib/session-events/streaming-text";
+
+import { reduceStreamingText, useSessionStreams } from "./use-session-streams";
 
 type VolatileCallbacks = {
   appendEvent: (event: SSEEventData) => boolean;
@@ -226,4 +228,137 @@ it("retry resume stops generation only for the accepted current persisted waitin
   await result.unmount();
   vi.useRealTimers();
   vi.clearAllMocks();
+});
+
+it("an MCP input request on the active run keeps it streaming; a clarification ends it", async () => {
+  vi.useFakeTimers();
+  mocks.chat.mockReturnValue(() => {});
+  const result = await renderComponent(<Harness callbacks={makeCallbacks()} />);
+  await act(async () => vi.advanceTimersByTime(0));
+  const emit = async (type: string, data: Record<string, unknown>) =>
+    act(async () => mocks.chat.mock.calls.at(-1)![2]({ type, data }));
+  await emit("session_status", { status: "running", run_id: "current", persist: true });
+  expect(currentStreams!.streaming).toBe(true);
+  await emit("ask", {
+    ask_id: "req-1",
+    status: "pending",
+    source: "mcp_input",
+    run_id: "current",
+    persist: true,
+  });
+  expect(currentStreams!.streaming).toBe(true);
+  await emit("ask", { ask_id: "ask-2", status: "pending", run_id: "current", persist: true });
+  expect(currentStreams!.streaming).toBe(false);
+  await result.unmount();
+  vi.useRealTimers();
+  vi.clearAllMocks();
+});
+
+const progress = (data: Record<string, unknown>) =>
+  ({
+    type: "resource_build",
+    data: { activity_id: "A1", progress: 0, message: "", phase: "model_response", ...data },
+  }) as unknown as SSEEventData;
+const delta = (seq: number, text: string, activity = "A1") =>
+  progress({ activity_id: activity, kind: "text_delta", seq, text });
+
+describe("streaming text", () => {
+  it("renders text_delta incrementally in order and clears buffer on stream_reset", async () => {
+    vi.useFakeTimers();
+    mocks.chat.mockReturnValue(() => {});
+    const result = await renderComponent(<Harness callbacks={makeCallbacks()} />);
+    const emit = async (ev: SSEEventData) => act(async () => mocks.chat.mock.calls.at(-1)![2](ev));
+    await act(async () => vi.advanceTimersByTime(0));
+    await emit(delta(0, "你好"));
+    await emit(delta(1, "！"));
+    expect(currentStreams!.streamingText.text).toBe("你好！");
+    await emit(progress({ kind: "stream_reset" }));
+    expect(currentStreams!.streamingText.text).toBe("");
+    await emit(delta(0, "重"));
+    expect(currentStreams!.streamingText.text).toBe("重");
+    await emit({
+      type: "message",
+      data: { role: "assistant", message: "重来", event_id: "m", persist: true },
+    } as unknown as SSEEventData);
+    expect(currentStreams!.streamingText.text).toBe("");
+    await result.unmount();
+    vi.useRealTimers();
+    vi.clearAllMocks();
+  });
+
+  it.each([
+    ["done", { type: "done", data: { event_id: "e", persist: true } }],
+    ["error", { type: "error", data: { error: "boom", retryable: true, event_id: "e" } }],
+    [
+      "non-running session_status",
+      { type: "session_status", data: { status: "waiting", event_id: "e", persist: true } },
+    ],
+  ])("clears the buffer on %s", async (_name, terminal) => {
+    vi.useFakeTimers();
+    mocks.chat.mockReturnValue(() => {});
+    const result = await renderComponent(<Harness callbacks={makeCallbacks()} />);
+    await act(async () => vi.advanceTimersByTime(0));
+    const emit = async (ev: unknown) => act(async () => mocks.chat.mock.calls.at(-1)![2](ev));
+    await emit(delta(0, "partial"));
+    expect(currentStreams!.streamingText.text).toBe("partial");
+    await emit(terminal);
+    expect(currentStreams!.streamingText.text).toBe("");
+    await result.unmount();
+    vi.useRealTimers();
+    vi.clearAllMocks();
+  });
+
+  it("ignores out-of-order delta", () => {
+    let state = reduceStreamingText({ activityId: null, seq: -1, text: "" }, delta(0, "a"));
+    state = reduceStreamingText(state, delta(2, "c"));
+    state = reduceStreamingText(state, delta(1, "b"));
+    state = reduceStreamingText(state, delta(2, "c"));
+    expect(state.text).toBe("ac");
+    expect(state.seq).toBe(2);
+    expect(state.incomplete).toBe(true);
+  });
+
+  it("drops a failed attempt's buffer when a new activity starts", () => {
+    let state = reduceStreamingText({ activityId: null, seq: -1, text: "" }, delta(0, "old"));
+    state = reduceStreamingText(state, delta(0, "new", "A2"));
+    expect(state).toMatchObject({ activityId: "A2", text: "new", seq: 0 });
+    expect(state.incomplete).toBeUndefined();
+  });
+
+  it("drops announced tool names once the activity completes or a tool event arrives", () => {
+    const announced = reduceStreamingText(
+      { activityId: null, seq: -1, text: "" },
+      progress({ kind: "tool_calls_started", message: "search" }),
+    );
+    const done = reduceStreamingText(announced, progress({ kind: "step", status: "completed" }));
+    expect(done.toolCalls).toBeUndefined();
+    const other = reduceStreamingText(
+      announced,
+      progress({ activity_id: "A9", kind: "step", status: "completed" }),
+    );
+    expect(other.toolCalls).toBe("search");
+    const sameKept = reduceStreamingText(announced, progress({ kind: "step", status: "started" }));
+    expect(sameKept.toolCalls).toBe("search");
+    const tool = reduceStreamingText(announced, {
+      type: "tool",
+      data: { tool_call_id: "t", status: "calling" },
+    } as unknown as SSEEventData);
+    expect(tool.toolCalls).toBeUndefined();
+  });
+
+  it("hides tool names when the formal model step is terminal", () => {
+    const state = { activityId: "A1", seq: 0, text: "", toolCalls: "search" };
+    expect(liveToolCallNames(state, [{ activity_id: "A1", status: "running" }])).toBe("search");
+    expect(liveToolCallNames(state, [])).toBe("search");
+    expect(liveToolCallNames(state, [{ activity_id: "A1", status: "completed" }])).toBeUndefined();
+    expect(liveToolCallNames(state, [{ activity_id: "A1", status: "failed" }])).toBeUndefined();
+  });
+
+  it("records tool names from tool_calls_started", () => {
+    const state = reduceStreamingText(
+      { activityId: null, seq: -1, text: "" },
+      progress({ kind: "tool_calls_started", message: "search, fetch" }),
+    );
+    expect(state.toolCalls).toBe("search, fetch");
+  });
 });

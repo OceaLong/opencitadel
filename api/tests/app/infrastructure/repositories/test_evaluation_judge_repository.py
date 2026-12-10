@@ -1505,7 +1505,15 @@ async def test_dimension_citations_persist_exact_fixed_resources(budget_binding_
     run = await service.schedule(scope, candidate, suite.rubric_version, "precise-citations")
     async with factory(AuthorizationContext.system("execution-kernel")) as work:
         intent = await work.evaluation_judge.get(scope, run)
-    refs = {"correctness": ["source:1"], "source_support": ["source:0"], "completeness": []}
+    # The default rubric also judges the trajectory; those dimensions cite no sources.
+    refs = {
+        "correctness": ["source:1"],
+        "source_support": ["source:0"],
+        "completeness": [],
+        "process_efficiency": [],
+        "tool_appropriateness": [],
+    }
+    assert {d["id"] for d in intent["materials"]["rubric"]} == set(refs)
     output = json.dumps(
         {
             "status": "complete",
@@ -1525,7 +1533,7 @@ async def test_dimension_citations_persist_exact_fixed_resources(budget_binding_
     assert await service.reconcile_batch(scope, batch.id) == 1
     async with factory(AuthorizationContext.system("execution-kernel")) as work:
         history = await work.evaluation_score.history(scope, batch.id, evaluation_revision=1)
-        assert len(history) == 3
+        assert len(history) == len(refs)
         for saved in history:
             expected = tuple(
                 ResourceIdentity.model_validate(intent["materials"]["evidence"][key]["resource"])

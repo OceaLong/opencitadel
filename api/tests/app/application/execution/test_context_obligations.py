@@ -23,12 +23,17 @@ def test_unknown_or_abandoned_operation_is_protected_and_never_inferred_not_appl
     state = SimpleNamespace(
         run_id=spec.run_id,
         stream_version=90,
+        retry_generation=0,
+        requested_activities=((spec.activity_id, "tool.call", 0),),
+        activity_results=((spec.activity_id, 0, None, None, None),),
         effect_operations=(EffectState(spec=spec, state="unknown", revision=3, abandoned=True),),
     )
     ledger = effect_obligations(state, scope_key=BOUNDARY.scope_key, epoch="1")
     assert ledger.protected
-    assert str(spec.invocation_id) in ledger.messages[0].content
-    assert str(spec.operation_id) in ledger.messages[0].content
+    # Operations are named by their Activity's handle; no Run-derived id is shown.
+    assert '"operation":"tool:0#0"' in ledger.messages[0].content
+    for identity in (spec.invocation_id, spec.operation_id, spec.activity_id, spec.run_id):
+        assert str(identity) not in ledger.messages[0].content
     assert '"state":"unknown"' in ledger.messages[0].content
     assert '"state":"not_applied"' not in ledger.messages[0].content
     result = compile([ledger, *(source(i + 1, "historical fact " * 40) for i in range(70))])
@@ -37,7 +42,7 @@ def test_unknown_or_abandoned_operation_is_protected_and_never_inferred_not_appl
     assert effect_obligations(state, scope_key=BOUNDARY.scope_key, epoch="1") == ledger
 
 
-def test_completed_effect_retains_original_identity_and_receipt_independent_of_summary_text():
+def test_completed_effect_retains_operation_and_receipt_count_independent_of_summary_text():
     spec = EffectOperationSpec(
         operation_id=uuid4(),
         invocation_id=uuid4(),
@@ -55,6 +60,9 @@ def test_completed_effect_retains_original_identity_and_receipt_independent_of_s
     state = SimpleNamespace(
         run_id=spec.run_id,
         stream_version=100,
+        retry_generation=0,
+        requested_activities=((spec.activity_id, "tool.call", 0),),
+        activity_results=((spec.activity_id, 0, None, None, None),),
         effect_operations=(
             EffectState(spec=spec, state="applied", revision=4, receipt_ids=(receipt,)),
         ),
@@ -62,6 +70,7 @@ def test_completed_effect_retains_original_identity_and_receipt_independent_of_s
     ledger = effect_obligations(state, scope_key=BOUNDARY.scope_key, epoch="1")
     result = compile([ledger])
     assert result.status == "ready"
-    assert str(receipt) in result.manifest.messages[0].content
+    assert '"receipts":1' in result.manifest.messages[0].content
+    assert str(receipt) not in result.manifest.messages[0].content
     assert '"state":"applied"' in result.manifest.messages[0].content
     assert ledger.ref in result.manifest.original_closure

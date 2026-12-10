@@ -165,10 +165,74 @@ receive only its narrow token-authenticated HTTP endpoint, never the Docker
 socket. Quickstart detects the socket group on native Linux; use `DOCKER_SOCK_GID`
 for an explicit override with a custom daemon. Kubernetes
 uses a dedicated execution-kernel ServiceAccount and restricted sandbox Pod
-RBAC. Keep the Squid sandbox egress proxy enabled; its static configuration uses private-range/metadata denials and Safe_ports, without a domain allowlist. Each sandbox's
+RBAC. Keep the Squid sandbox egress proxy enabled. Each sandbox's
 data-plane token is derived as `HMAC(SANDBOX_TOKEN_SEED, sandbox_id)` on both the
 API and kernel side; the seed never enters the sandbox container, so any replica
 can re-attach and authenticate without shared token state.
+
+### Sandbox egress allowlist
+
+The proxy always denies unsafe ports, CONNECT outside 443/8443, local and
+metadata names, and private, link-local, benchmark (`198.18.0.0/15`) and
+metadata address ranges, also for names that resolve into them. After that the
+deployment-global Operations Policy `egress_proxy.mode` decides:
+
+- `denylist` (default, unchanged behaviour): every other destination is allowed.
+- `allowlist`: only `source_access.url_allowlist` hosts and their subdomains are
+  allowed; everything else is denied, and an empty list denies all egress.
+  Every entry must then be a plain DNS name (IDNA is converted to punycode; IP
+  literals, ports, URLs and wildcards other than a leading `*.`/`.` are
+  rejected when the policy is published). The same list also gates knowledge
+  base web sources.
+
+Allowlist entries must be plain DNS names. Rejected when the policy is
+published: IP literals and IP-shaped names (numeric or `0x…` last label),
+ports, URLs, wildcards other than a leading `*.`/`.`, names whose IDNA mapping
+would change what was typed (`ß`, full-width or compatibility characters), and
+entries that are a public suffix. The suffix check uses a small built-in list of
+common multi-label suffixes (`co.uk`, `com.cn`, `com.au`, `github.io`, …), not
+the full Public Suffix List: review entries under other shared suffixes by hand.
+
+The API renders the mode into `allowlist.conf` and publishes it to
+`/etc/squid/opencitadel.d`: Compose shares the `squid-conf-d` volume (API:
+`EGRESS_POLICY_PUBLISHER=file`, `EGRESS_POLICY_CONF_DIR`); Helm uses the
+`<release>-egress-proxy-allowlist` ConfigMap (see the chart README; expect up
+to about a minute of kubelet propagation delay). The API writes atomically on
+startup, on every Operations Policy publish and every ~5 minutes (jittered) so
+drift from a Helm rollback, manual edit or GitOps sync heals itself; it writes
+only when the rendered directives change. A stored file rendered from a higher
+policy version than this API holds is kept only while the database head is at
+least that version; after a database restore the head wins. Refusals, writes
+and failures are logged and audited as `runtime_policy.egress_proxy.publish`
+(trigger, mode, previous mode, outcome, versions).
+
+Squid never reads the published file. The proxy entrypoint
+(`deploy/squid/entrypoint.sh`) polls it every `EGRESS_CONF_POLL_SECONDS`
+(default 5), copies it, checks every line against the strict include grammar
+(comments, `http_access allow|deny all`, the allowlist `acl`/`allow` lines with
+LDH names; printable ASCII, no backslashes), runs `squid -k parse` and only then
+installs it as `/tmp/opencitadel-egress/allowlist.conf` (the path `squid.conf`
+includes) and sends SIGHUP. A rejected file is logged as an `ERROR` and the
+previous configuration stays in effect. At start, while nothing valid is
+published (no file yet, or a file that fails the checks, which would otherwise
+crash-loop Squid), the active include is the `EGRESS_PROXY_MODE` seed (Compose
+env, default `denylist`; Helm `egressProxy.mode`): `allowlist` seeds
+`deny all` (fail-closed), only `denylist` seeds `allow all`. Keep it equal to
+the Operations Policy mode. If Squid cannot be signalled, the entrypoint logs an
+`ERROR` and writes `reload_failed` to `/tmp/opencitadel-egress/status`, which
+fails the Compose healthcheck and the Kubernetes readiness probe.
+
+A mode switch or allowlist change applies to new requests. CONNECT tunnels that
+were already established (HTTPS, WebSocket) are not torn down by a reconfigure
+and run until either side closes them; restart the egress proxy to cut them
+immediately.
+
+`scripts/tests/egress_allowlist_check.sh` checks a running Compose stack with
+the fixed sandbox (`COMPOSE_PROFILES=local,fixed-sandbox`): with only
+`example.com` allowed, `https://example.com` passes while `https://httpbin.org`,
+`http://10.0.0.1` and the metadata address get 403. Hosts whose DNS returns
+`198.18.0.0/15` "fake IPs" for public names (some VPN/TUN tools) see
+`example.com` denied too; that range stays blocked by design.
 
 ## Configuration and secrets
 
@@ -178,13 +242,15 @@ revisions through **Settings → Runtime policy** or `/api/runtime-policies`.
 Environment variables are reserved for deployment topology, identity,
 credentials, endpoints, and bootstrapping; they never override policy fields.
 
-Inference endpoint and integration credentials are stored only as versioned `fernet_v2`
-envelopes. For key rotation:
+Inference endpoint credentials are stored only as versioned `fernet_v2`
+envelopes under `API_KEY_SECRET`. Integration credentials (MCP url/headers/env)
+are not: they live in `integration_secrets` under `SECRETS_KEK` (rotation in the
+governance settings below). For `API_KEY_SECRET` rotation:
 
 1. Put the old key under its id in `API_KEY_PREVIOUS_SECRETS`.
 2. Set a new `API_KEY_SECRET_ID` and `API_KEY_SECRET`.
 3. Restart API and execution-kernel replicas.
-4. Rotate provider credentials and save each affected endpoint/integration;
+4. Rotate provider credentials and save each affected inference endpoint;
    new writes use the active key.
 5. Remove the old key only after no stored envelope uses its id.
 
@@ -202,6 +268,64 @@ and verifies a signed probe in one transaction) and then restarting the api and
 execution-kernel replicas. Never log plaintext secrets or copy them into Runtime
 Policy.
 
+Evidence package Ed25519 signing keys (`evidence_signing_keys`):
+
+- By default the API generates the key on first start and stores the private key
+  encrypted under `SECRETS_KEK`; replicas starting together still create exactly
+  one active key. The signing key exists only in the API process: kernel,
+  evaluation and other processes build no key ring and never read a preset.
+- After a `SECRETS_KEK` rotation keep the old KEK in `SECRETS_PREVIOUS_KEKS` until
+  the stored signing key is under the current KEK: the KEK rotation endpoint (below)
+  re-encrypts it, and so does every API start. Dropping the old KEK earlier makes API
+  startup fail closed.
+- Preset key: give `EVIDENCE_SIGNING_PRIVATE_KEY_B64` and `EVIDENCE_SIGNING_KEY_ID`
+  to the API only -- compose: the API-only env file (`OPENCITADEL_API_ENV_FILE`,
+  default `.env.api`, never the shared `.env`); Helm: `evidenceSigning.*`. Use the
+  same preset on every API replica; only the public key is stored. Rotate a preset
+  with a new key id (a different key under a registered id is refused). Once a
+  preset key is active, removing these settings makes the API refuse to start
+  (fail closed) rather than switch back to a generated key; restore them or preset
+  a new key id.
+- Retired keys lose their private key and keep their public key so earlier packages
+  still verify; a database downgrade refuses while signing keys exist.
+
+Evidence package trust model (the offline verifier implements exactly this):
+
+- Trusted public keys come from `GET /api/compliance/signing-keys` (or an archived
+  copy of it), never from the package alone; every key listed in the embedded
+  `signing-keys.json` must match the trusted set.
+- `manifest.json` `file_hashes` covers every other member, including
+  `signing-keys.json`. Only `signatures.json` and the historical
+  `chain-signature.txt` are intentionally outside it (they sign the manifest); any
+  other unlisted member, or a listed member with a different hash, fails
+  verification.
+- Each `signatures.json` entry is matched by `(algorithm, key_id)`; `signed` names
+  the covered member (`manifest.json`). It holds the Ed25519 and the compatibility
+  HMAC-SHA256 signature; session and patrol packages are the same.
+- If another replica rotates the key during an export, the export re-signs with the
+  new active key (bounded retry).
+- Anchoring (`anchor=true`, `EVIDENCE_ANCHOR=rfc3161|transparency_log`): the
+  receipt covers `sha256(manifest.json)` and is stored in `anchor/receipt.bin`
+  (verbatim) and `anchor/receipt.json`. Like the signatures, these two members sit
+  outside `file_hashes` and are accepted only when the manifest's anchor status is
+  `anchored`. A failed anchor never blocks the export; the manifest then says
+  `anchor_unavailable`, and each attempt is recorded in `evidence_anchors`.
+
+Offline verification:
+`python scripts/verify_evidence_package.py pkg.zip --public-keys keys.json [--tsa-root tsa-root.pem]`.
+`keys.json` is an archived `GET /api/compliance/signing-keys` response; `--keys-url`
+fetches it (https only, http just for loopback; redirects are refused), sending
+`OPENCITADEL_COOKIE` as the cookie. Set `AUDIT_SIGNING_KEY` to
+also check the HMAC, which is the only signature on legacy packages. The report has
+three lines, `signature`, `chain` and `anchor`, followed by `result`.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Verified: trusted signature, every hash, and either no anchor or an RFC 3161 chain verified with `--tsa-root`. |
+| 1 | A check failed, including malformed or hostile archives and JSON. |
+| 2 | Usage error, or unusable trusted keys / TSA roots / `--keys-url`. |
+| 3 | Not fully trusted: the signature was checked only against embedded keys, or the anchor could not be fully checked offline (RFC 3161 without `--tsa-root` is `OK (UNVERIFIED CHAIN)`, `rfc3161-client` missing, or a transparency-log receipt). |
+
 After bootstrap, configure endpoint, typed model, and purpose bindings through
 **Settings → Inference** or `/api/inference`. Chat, embedding, and rerank
 consumers have no environment-key fallback; an unresolved binding is reported
@@ -217,6 +341,57 @@ when needed. Upgrades preserve an existing policy head and history. See the
 [knowledge tutorial](../tutorials/02-internal-knowledge-base.md) before enabling
 enhancements or rebuilding existing libraries.
 
+### Governance plane settings (phase 4)
+
+Every phase-4 deployment setting in one place. Policy behaviour (tiers, quorum,
+kill switch, egress mode, sandbox runtime class, safety) lives in Runtime
+Policy, not here; see [runtime policy](../architecture/runtime-policy-control-plane.md#phase-4-governance-fields).
+All keys are listed (commented, with defaults) in `deploy/config/.env.reference`;
+Helm passes the ones without a dedicated value through `env.*`.
+
+| Setting | Default | Read by | Notes |
+| --- | --- | --- | --- |
+| `SECRETS_KEK` | empty (required in production) | API, kernel | URL-safe base64 of at least 32 random bytes; weak values refuse startup. Encrypts `integration_secrets` and the evidence signing key. Never change in place. Helm: `secrets.secretsKek` (generated once, never regenerated; an upgrade that lost it fails). |
+| `SECRETS_KEK_ID` | `primary` | API, kernel | Lowercase id (at most 32 chars). A rotation needs a new id; a different key under a stored id fails the key check value and stops startup. Helm: `secrets.secretsKekId`. |
+| `SECRETS_PREVIOUS_KEKS` | `{}` | API, kernel | `{"<old id>": "<old key>"}` during a rotation; old ciphertexts stay readable through it. Helm: `secrets.secretsPreviousKeks`. |
+| `EVIDENCE_SIGNING_PRIVATE_KEY_B64`, `EVIDENCE_SIGNING_KEY_ID` | empty (API generates the key) | API only | Optional Ed25519 preset; put it only in the API env file (`.env.api`) or Helm `evidenceSigning.*`, never the shared file/Secret. Rotate with a new key id. |
+| `EVIDENCE_MAX_CONTENT_BYTES` | `1048576` (max 64 MiB) | API | Budget for sanitized bodies in `include_content` exports; beyond it only references remain. |
+| `EVIDENCE_ANCHOR` | `none` | API | `rfc3161` (needs the optional `anchor` dependency group, fail-fast without it) or `transparency_log`. Failure never blocks an export. |
+| `EVIDENCE_ANCHOR_URL` | empty | API | Absolute http(s) URL, required when `EVIDENCE_ANCHOR` is not `none`. |
+| `EVIDENCE_ANCHOR_TIMEOUT_SECONDS` | `10` (max 120) | API | Per-anchor request deadline. |
+| `SANDBOX_RUNTIME` | empty (daemon default) | sandbox broker callers (Docker driver) | `runc`, `sysbox-runc` or `runsc`; restart-bound. Kubernetes uses the Operations Policy `sandbox.runtime_class_name` instead. |
+| `SANDBOX_RUNTIME_CLASS_NAME`, `SANDBOX_RUNTIME_CLASS_USER_NAMESPACES`, `SANDBOX_CHROMIUM_SANDBOX` | empty, `false`, `auto` | migration seed | Seed only the first Operations Policy head; afterwards edit the policy. Helm: `sandbox.runtimeClassName`, `runtimeClassUserNamespaces`, `chromiumSandbox`. |
+| `EGRESS_PROXY_MODE` | `denylist` | egress proxy | Seed for an empty include volume; keep it equal to the Operations Policy `egress_proxy.mode` (`allowlist` seeds deny-all). Helm: `egressProxy.mode`. |
+| `MCP_STDIO_IN_PROCESS` | `false` | kernel | `true` spawns stdio MCP servers inside the kernel: development only, warned on every connection. Helm: `mcpRunner.stdioInProcess`. |
+| `MCP_RUNNER_IMAGE` | empty | kernel | Runner image; empty disables the launcher and stdio integrations fail `MCP_RUNNER_NOT_CONFIGURED` (never silently in-process). |
+| `MCP_RUNNER_NAME_PREFIX`, `MCP_RUNNER_NETWORK`, `MCP_RUNNER_RUNTIME`, `MCP_RUNNER_RUNTIME_CLASS_NAME` | `opencitadel-mcp-runner`, `SANDBOX_NETWORK`, `SANDBOX_RUNTIME`, `SANDBOX_RUNTIME_CLASS_NAME` | kernel | Runner placement; egress only through the sandbox proxy. |
+| `MCP_RUNNER_MEMORY_LIMIT`, `MCP_RUNNER_CPU_LIMIT`, `MCP_RUNNER_PIDS_LIMIT` | `512m`, `0.5`, `256` | kernel | Per-runner limits. |
+| `MCP_RUNNER_IDLE_SECONDS`, `MCP_RUNNER_READY_TIMEOUT_SECONDS`, `MCP_RUNNER_MAX_SESSIONS`, `MCP_RUNNER_MAX_LIFETIME_SECONDS`, `MCP_RUNNER_MAX_RUNNERS` | `600`, `60`, `4`, `86400`, `32` | kernel | Idle stop, start deadline, sessions per runner, Pod `activeDeadlineSeconds`, runners per kernel process (`MCP_RUNNER_LIMIT_REACHED` beyond). |
+
+KEK rotation (platform admin):
+
+1. Set the new `SECRETS_KEK` with a **new** `SECRETS_KEK_ID`, move the old pair into
+   `SECRETS_PREVIOUS_KEKS`, and roll it out to **every** API and kernel process.
+   New writes use the new key; existing ciphertexts stay readable through the
+   previous map.
+2. `GET /api/admin/secrets/kek` shows rows per kek id for `integration_secrets` and
+   the stored evidence signing key, `remaining_by_kek_id`, `unconfigured_kek_ids`
+   (data no configured KEK can read) and whether a rotation is `running`.
+3. `POST /api/admin/secrets/kek/rotate` with `{"confirm_kek_id": "<new id>"}`
+   re-encrypts both under the current KEK. `confirm_kek_id` must equal the
+   current `SECRETS_KEK_ID` of the replica that serves the request (400
+   `KEK_ROTATION_CONFIRMATION_MISMATCH` otherwise, e.g. a replica still on the old
+   configuration). One rotation runs cluster-wide (database advisory lock; a second
+   call gets 409 `KEK_ROTATION_IN_PROGRESS`). Work commits in batches
+   (`batch_size`, default 200) and one call handles at most `max_rows` rows
+   (default 10000): repeat the call until `complete` is true. A failed or partial
+   call is resumed by the next one; rows held by another transaction are reported
+   in `remaining_by_kek_id`, never as done. Every call is audited as
+   `admin.kek_rotation` (kek ids and counts only, never key material). A key
+   mismatch for a kek id is refused 409 `KEK_KEY_MISMATCH`.
+4. Remove the old pair from `SECRETS_PREVIOUS_KEKS` only when the status reports
+   `complete` (no rows under any previous id), then restart API and kernel.
+
 ## Observability
 
 Local initialization generates `METRICS_TOKEN` for authenticated API metrics;
@@ -229,9 +404,24 @@ Prometheus endpoint, and restrict it with network policy. Monitor:
 - projector lag and hash/integrity failures;
 - PostgreSQL connections, storage, locks, and forced-RLS errors;
 - sandbox quota, provider latency, and object-storage failures.
+- governance counters: `policy_decisions_total`, `policy_drift_total`,
+  `approval_escalations_total`, `credential_leak_blocked_total`,
+  `secret_redactions_total`, `credential_redactions_total`,
+  `injection_classifier_fallbacks_total`,
+  `evidence_anchor_unavailable_total`, `sandbox_chromium_sandbox_fallback_total`
+  and the `execution_approval_audit_parked_rows` gauge. With
+  `monitoring.prometheusRule.enabled` the chart alerts on policy drift, blocked
+  credential leaks, evidence anchor failures and parked approval audit rows.
+  Most of these are recorded in the kernel: scrape the kernel metrics port
+  (`9108`) too, or those alerts never see data; see the
+  [observability runbook](observability.md#governance-counters-phase-4).
 
 An integrity or OwnerScope error is fail-closed and requires investigation;
 do not bypass it by modifying event rows.
+
+OpenTelemetry GenAI trace export, the Compose `observability` profile, Helm
+`observability.otel.*` and the Grafana dashboards are covered in the
+[observability runbook](observability.md).
 
 ## Helm
 
@@ -258,7 +448,7 @@ the Actuator is reachable only from API/kernel and still requires a persisted
 approval. Their RBAC is a namespaced `Role`/`RoleBinding` rendered per allowed
 namespace, not a cluster-wide `ClusterRole`.
 
-These templates have separate deployment switches: NetworkPolicy and egress proxy default on; `pdb.enabled`, `backup.enabled`, `monitoring.serviceMonitor.enabled`, and `monitoring.prometheusRule.enabled` default off. The backup CronJob also requires chart-managed PostgreSQL. Squid uses the static address/port ACLs; `egressProxy.allowedDomains` is not consumed. Alerts require Prometheus Operator CRDs, matching selectors, and actual scrapes; API scraping uses a generated strong token when ServiceMonitor is enabled, or an explicit `secrets.metricsToken` override. Compose Nginx templates set CSP/nosniff and HTTPS HSTS. Helm supplies security headers only through optional Ingress annotations for ingress-nginx, subject to controller support.
+These templates have separate deployment switches: NetworkPolicy and egress proxy default on; `pdb.enabled`, `backup.enabled`, `monitoring.serviceMonitor.enabled`, and `monitoring.prometheusRule.enabled` default off. The backup CronJob also requires chart-managed PostgreSQL. Squid applies the static address/port ACLs first, then the deployment-global egress include (Operations Policy `egress_proxy.mode`, `denylist` by default; see the chart README for `egressProxy.mode` and `egressProxy.allowlist.*`, and the egress section below for Compose). Alerts require Prometheus Operator CRDs, matching selectors, and actual scrapes; API scraping uses a generated strong token when ServiceMonitor is enabled, or an explicit `secrets.metricsToken` override. Compose Nginx templates set CSP/nosniff and HTTPS HSTS. Helm supplies security headers only through optional Ingress annotations for ingress-nginx, subject to controller support.
 
 For chart-managed PostgreSQL, `files/postgres/init-app-role.sh` creates the
 distinct migration, API, and kernel roles before the greenfield migration.

@@ -85,9 +85,43 @@ Schema；内核只有 Append、Claim 与 Projection 所需的运行权限。
 | `topologySpread.enabled`                 | `true`                                 | 将 api/内核副本跨节点分散                             |
 | `monitoring.prometheusRule.enabled`      | `false`                                | 渲染基线 PrometheusRule 告警                          |
 | `backup.enabled`                         | `false`                                | 定时 pg_dump 备份 CronJob（写入 PVC）                 |
+| `monitoring.grafanaDashboards.enabled`   | `false`                                | 以 sidecar ConfigMap 渲染三个 Grafana 面板            |
+| `observability.otel.enabled`             | `false`                                | 通过 OTLP/gRPC 导出 GenAI Span（需 `exporterEndpoint`） |
 | `opsCollector.enabled`                   | `false`                                | 固定只读 Patrol Collector                             |
 | `opsActuator.enabled`                    | `false`                                | 白名单写操作与能力发现 Patrol Actuator                |
+| `sandbox.runtimeClassName`               | `""`                                   | 沙箱 Pod `runtimeClassName` 种子值（如 `gvisor`、`kata`） |
+| `sandbox.runtimeClassUserNamespaces`     | `false`                                | 种子值：运行时为 Chromium 提供用户命名空间            |
+| `sandbox.chromiumSandbox`                | `auto`                                 | 种子值：`auto` / `enabled` / `disabled`（是否传 `--no-sandbox`） |
+| `mcpRunner.enabled`                      | `true`                                 | stdio MCP 在 mcp-runner Pod 中运行（不进内核进程）    |
+| `mcpRunner.image`                        | `""`                                   | runner 镜像（空 = `image.mcpRunner`，tag 取 appVersion） |
+| `mcpRunner.runtimeClassName`             | `""`                                   | runner Pod `runtimeClassName`（如 `gvisor`）          |
+| `mcpRunner.stdioInProcess`               | `false`                                | 仅开发：stdio MCP 在内核进程内启动（打警告）          |
 | `migrate.enabled`                        | `true`                                 | 运行串行化的 Migration initContainer                  |
+
+`sandbox.*` 以 `SANDBOX_RUNTIME_CLASS_NAME`、`SANDBOX_RUNTIME_CLASS_USER_NAMESPACES`、
+`SANDBOX_CHROMIUM_SANDBOX` 透传给 Migration、API 与执行内核，并覆盖 `env` 中的同名键。
+它们是种子默认值：仅在迁移首次写入 Operations Policy 时生效，之后以在线策略
+（`sandbox.runtime_class_name`、`runtime_class_user_namespaces`、`chromium_sandbox`）
+为准，已有安装升级后不变。`runtimeClassName` 非空且 `rbac.create=true` 时，Chart 额外
+渲染 ClusterRole/ClusterRoleBinding，授予执行内核 ServiceAccount 对该 `node.k8s.io`
+RuntimeClass 的 `get`（`resourceNames` 锁定名称，集群级、只读、无 list/watch）：
+RuntimeClass 是集群级对象，安装需要创建集群 RBAC 的权限。在线策略改用其它运行时类时
+需同步更新该 Helm 值，否则检查以 `RUNTIME_CLASS_UNVERIFIABLE` 失败关闭。内核每次建 Pod 前检查该 RuntimeClass，缺失时工具调用以
+`RUNTIME_CLASS_MISSING` 失败（无该授权时为 `RUNTIME_CLASS_UNVERIFIABLE`，API Server 出错或限流时为
+`RUNTIME_CLASS_PREFLIGHT_UNAVAILABLE`）。Chromium
+决策表见 `sandbox/README.zh-CN.md`。真实 gVisor/Kata 启动不在 Chart 测试覆盖范围内
+（`external_evidence_required`）。
+
+`mcpRunner.*` 以 `MCP_RUNNER_*` / `MCP_STDIO_IN_PROCESS` 透传给 API 与执行内核。每个
+stdio MCP 集成按记录 + 工作区 + 内核 MCP 管理器由内核创建一个 runner Pod：securityContext
+与沙箱 Pod 相同（加 `runtimeClassName`，空 = `sandbox.runtimeClassName`），带
+`activeDeadlineSeconds`（`mcpRunner.maxLifetimeSeconds`），集成 `env` 与 runner Bearer token
+放在归属该 Pod 的 per-runner Secret 中；内核的 Role 对 Secret 只有 `create`。每个内核进程最多
+`mcpRunner.maxRunners` 个 runner（超出为 `MCP_RUNNER_LIMIT_REACHED`）。内核会删除本部署中
+本进程未跟踪且已 Succeeded/Failed 或超过所标注启动截止时间仍 Pending 的 runner Pod（Secret 随 Pod 被回收）。`networkpolicy-mcp-runner`
+只放行内核访问 8090，runner 出站只能到 DNS 与 egress 代理。`mcpRunner.enabled=false` 时
+stdio 集成以 `MCP_RUNNER_NOT_CONFIGURED` 失败。详见 `mcp-runner/README.zh-CN.md`。
+gVisor/Kata 下的 runner Pod 不在 Chart 测试覆盖范围内（`external_evidence_required`）。
 
 `values.schema.json` 会验证执行内核契约并拒绝已淘汰的部署键。
 
@@ -99,9 +133,21 @@ Schema；内核只有 Append、Claim 与 Projection 所需的运行权限。
   跨节点分散，单节点集群仍可调度。
 - `monitoring.prometheusRule.enabled=true` 渲染 `PrometheusRule`（需 Prometheus
   Operator），包含基线告警：审批决策超时率、审计链验证失败、执行 outbox 投递滞后/重投
-  堆积、沙箱准入拒绝率、HTTP 5xx 率、限流拒绝率。API 已实现
+  堆积、沙箱准入拒绝率、HTTP 5xx 率、限流拒绝率，以及第四阶段治理告警：策略漂移（5m 内
+  `policy_drift_total` > 0）、凭据外泄拦截（`credential_leak_blocked_total` > 0）、证据锚定
+  失败（`evidence_anchor_unavailable_total`，1h 窗口）与审批审计搁置（`execution_approval_audit_parked_rows`）。API 已实现
   `http_requests_total` / `rate_limit_rejected_total`；必须实际抓取才会有数据。
 - `backup.enabled=true` 且 `postgresql.enabled=true` 才渲染 `<release>-postgres-backup` CronJob/PVC，按份数保留 `pg_dump`。此模板不提供 HTTP 状态端点；`opsCollector.registeredBackups` 还需独立提供 `status_url`，不能填 CronJob 名称代替 URL。PVC 转储仅覆盖数据库、仅评估级；生产应采用一致的数据库/对象存储备份。
+
+OpenTelemetry 导出在 `observability.otel` 下配置：`enabled`、`serviceName`、
+`exporterEndpoint`（OTLP/gRPC Collector 地址）、`captureContent`（`none` 或
+`redacted_preview`）、`reexportOnRebuild`、`traceUrlTemplate`。它们渲染为
+`OTEL_ENABLED`、`OTEL_SERVICE_NAME`、`OTEL_EXPORTER_ENDPOINT`、`OTEL_CAPTURE_CONTENT`、
+`OTEL_REEXPORT_ON_REBUILD`、`OTEL_TRACE_URL_TEMPLATE`；显式 `env.OTEL_*` 优先。
+`monitoring.grafanaDashboards.enabled=true` 渲染 `<release>-grafana-dashboards`
+（标签 `grafana_dashboard: "1"`，额外标签用 `monitoring.grafanaDashboards.labels`），包含
+内核健康、模型用量与费用、治理三个面板。详见
+[可观测性运维手册](../../../docs/operations/observability.zh-CN.md)。
 
 启用 `monitoring.serviceMonitor.enabled=true` 后，使用自动生成的强指标 Token（或显式 `secrets.metricsToken` 覆盖）通过 Bearer 认证抓取 `/api/metrics`；空 Token 返回 404。ServiceMonitor 当前只抓取 API；内核的 9108 指标 Service 需要另外配置 Prometheus 抓取。所有监控 CRD、Selector 和内核指标 Egress/Ingress 都需与实际 Prometheus 部署匹配。
 
@@ -121,6 +167,45 @@ Collector/Actuator 时生成各自 Token。
 保留角色隔离：PostgreSQL 管理员凭据只属于 Bootstrap 与可选备份，Migration 凭据不得
 进入运行时 API/Kernel 容器。
 
+### 集成凭据 KEK（`SECRETS_KEK`）
+
+`secrets.secretsKek` 用于加密集成凭据（`integration_secrets`），须为至少 32 字节随机数的
+URL-safe base64（`python -c "import secrets; print(secrets.token_urlsafe(48))"`）。留空时
+只在首次生成一次（48 字节随机数），之后永不重新生成：已存储的值始终优先；已有 KEK 的
+Release 若在升级时丢失 KEK，渲染直接失败而不是生成新值。使用
+`existingSecrets.application` 时该 Secret 必须包含 `SECRETS_KEK`。
+
+轮换：设置新的 `secrets.secretsKek`、新的 `secrets.secretsKekId`（小写，最多 32 字符），并设
+`secrets.secretsPreviousKeks: '{"<原 id>": "<原 Key>"}'`，轮换报告完成前保留旧 Key；用原 id
+挂新 Key 会被拒绝。`helm template` 与 GitOps 渲染无法读取已存储的 Secret，必须显式传入
+`secrets.secretsKek`（或使用 `existingSecrets`），否则每次渲染都会生成不同的 KEK。
+
+### 证据签名密钥（Ed25519）
+
+API 首次启动自动生成证据包 manifest 签名密钥，私钥以 `SECRETS_KEK` 加密存入
+`evidence_signing_keys`，无需 Chart 配置。公钥经 `GET /api/compliance/signing-keys` 发布，
+并随每个证据包附带 `signing-keys.json`。
+
+如需预置，使用仅作用于 API 的 `evidenceSigning` 配置，不要放进共享的应用 Secret（执行内核与
+迁移 Pod 也会读取它）：
+
+- `evidenceSigning.keyId` 加 `evidenceSigning.existingSecret` / `existingSecretKey`（默认
+  `EVIDENCE_SIGNING_PRIVATE_KEY_B64`），引用自行管理的 Secret；或
+- `evidenceSigning.keyId` 加 `evidenceSigning.privateKeyB64`（32 字节 Ed25519 原始私钥的标准
+  base64），Chart 渲染独立的 `<release>-evidence-signing` Secret。
+
+生产与 GitOps 场景推荐使用 `evidenceSigning.existingSecret`（由 Secret Manager 或
+Sealed/External Secrets 管理）：内联的 `privateKeyB64` 会保存在 Helm Release 记录以及携带它的
+values 文件与渲染清单中。
+
+只有 API 容器通过 `secretKeyRef` 获得 `EVIDENCE_SIGNING_*`。轮换预置密钥须使用新的 `keyId`；
+预置密钥生效后若移除，API 拒绝启动。
+
+证据锚定与 `include_content` 预算没有专用 value：设置 `env.EVIDENCE_ANCHOR`（`rfc3161` 或
+`transparency_log`）、`env.EVIDENCE_ANCHOR_URL`、`env.EVIDENCE_ANCHOR_TIMEOUT_SECONDS` 与
+`env.EVIDENCE_MAX_CONTENT_BYTES`（见部署文档的治理配置表）。`rfc3161` 模式需要以 `WITH_ANCHOR=1`（可选依赖组 `anchor`）
+构建的 API 镜像；锚定失败从不阻断导出。
+
 升级时若预期 Secret 或必需 Key 缺失，会拒绝生成替代密钥。旧 Release 没有独立数据库签名
 Key 时，继续保留原 `SESSION_SECRET` 回退。因此无集群访问的 `helm template --is-upgrade`
 需要显式凭据；实际升级通过 Kubernetes Lookup 读取已有值。首次安装渲染清单包含 Secret，
@@ -136,7 +221,20 @@ Key 时，继续保留原 `SESSION_SECRET` 回退。因此无集群访问的 `he
   `deploy/squid/squid.conf` 的私网/元数据黑名单。api/内核的
   `SANDBOX_HTTP_PROXY`、`SANDBOX_HTTPS_PROXY`、`SANDBOX_CHROME_ARGS` 默认指向
   `http://<release>-egress-proxy:3128`。关闭它会使沙箱除 DNS 外全部 fail-closed，
-  如需外部代理，除覆盖 `env.SANDBOX_*` 地址外，还必须让 NetworkPolicy 允许该精确代理目标。当前 Squid 配置仅使用地址黑名单与 Safe_ports；`egressProxy.allowedDomains` 预留且未生效。
+  如需外部代理，除覆盖 `env.SANDBOX_*` 地址外，还必须让 NetworkPolicy 允许该精确代理目标。Squid 先拒绝不安全端口与私网/链路本地/元数据地址，再 include
+  `<release>-egress-proxy-allowlist` ConfigMap，即部署全局出站模式（Operations
+  Policy `egress_proxy.mode`）：`denylist`（默认，与原行为一致）放行其余目的地；
+  `allowlist` 只放行 `source_access.url_allowlist` 中的域名及其子域，其余拒绝
+  （列表为空即全部拒绝）。即使允许清单中的域名解析到上述地址段，地址拒绝仍然生效。
+  `egressProxy.mode` 只决定 ConfigMap 首次安装时的种子，并以 `EGRESS_PROXY_MODE` 传给代理（`allowlist` 种子为全部拒绝，fail-closed）。
+  `egressProxy.allowlist.managedByApi=true`（默认，需 `rbac.create`）时 API 使用独立
+  ServiceAccount，仅对该 ConfigMap 名称有 `get`/`update` 权限，在启动及每次发布
+  Operations Policy 时改写它，Helm 升级保留其内容。代理入口脚本每
+  `egressProxy.allowlist.pollIntervalSeconds` 秒检查挂载目录，内容变化且
+  严格 include 语法与 `squid -k parse` 均通过时才 reconfigure（被拒绝记错误日志；reload 失败则代理 Pod
+  不就绪）。API 另每约 5 分钟重新发布，Helm 回滚或手工修改 ConfigMap 会被还原。生效延迟约为 kubelet ConfigMap 同步延迟
+  （默认约 1 分钟）加轮询间隔。模式切换记录审计 `runtime_policy.egress_proxy.publish`。
+  沙箱 NetworkPolicy 不变（仅 DNS 与代理）。
 - Collector 保持只读；Actuator 独立部署并使用明确白名单。
 - 提供真实 HTTPS `publicUrl`；OAuth 与安全 Cookie 默认值从它推导。
 - 精确设置可信 Proxy CIDR、出站端口与私网主机白名单。
@@ -180,3 +278,8 @@ Release Tag 发布
 不允许溢出），沿用当前应用/kernel 数据库角色及签名请求授权。连接获取上限为
 10 秒，单次意图写入总期限为 10 秒；运行时关闭时统一释放。部署时须在普通
 连接池之外计入这两个连接，避免持有交付物锁时等待同一连接池的第二条连接。
+
+execution kernel 另给 activity worker 的租约路径（claim、心跳、defer、标记调用开始）
+开一个独立的 PostgreSQL 连接池，每个 kernel 进程 `EXECUTION_ACTIVITY_MAX_CONCURRENCY + 1`
+个连接（不允许溢出，获取上限 10 秒，回收间隔与普通连接池相同）。部署时同样须计入这些
+连接（默认并发 8 时为 9 个），避免租约心跳排在普通连接池里长事务的后面。

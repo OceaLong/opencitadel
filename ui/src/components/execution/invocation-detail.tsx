@@ -1,4 +1,5 @@
 "use client";
+import { Fragment } from "react";
 import { useTranslations } from "next-intl";
 
 import { MarkdownContent } from "@/components/markdown-content";
@@ -11,6 +12,8 @@ import type { StepView } from "@/lib/api/types/execution-view";
 export function InvocationDetail({ detail }: { detail: StepView }) {
   const t = useTranslations("executionDetail");
   const te = useTranslations("executionEffects");
+  const tu = useTranslations("executionUsage");
+  const unknown = tu("unknownValue");
   const statuses = {
     new: t("statusValue.new"),
     queued: t("statusValue.queued"),
@@ -62,6 +65,28 @@ export function InvocationDetail({ detail }: { detail: StepView }) {
             ? t("notRecorded")
             : t("milliseconds", { value: detail.duration_ms })}
         </dd>
+        {detail.kind === "model" && (
+          <>
+            {(["queue_wait_ms", "ttft_ms", "stream_ms", "total_ms"] as const).map((field) => (
+              <Fragment key={field}>
+                <dt>{tu(`latency.${field}`)}</dt>
+                <dd className="font-mono" data-latency={field}>
+                  {detail.latency?.[field] == null
+                    ? unknown
+                    : tu("milliseconds", { value: detail.latency[field] })}
+                </dd>
+              </Fragment>
+            ))}
+            {(["input", "output", "cache_read", "cache_write"] as const).map((field) => (
+              <Fragment key={field}>
+                <dt>{tu(`tokens.${field}`)}</dt>
+                <dd className="font-mono" data-tokens={field}>
+                  {detail.tokens?.[field] ?? unknown}
+                </dd>
+              </Fragment>
+            ))}
+          </>
+        )}
         {detail.business_outcome && (
           <>
             <dt>{t("outcome")}</dt>

@@ -16,10 +16,34 @@ from app.application.execution.run_context import run_execution_context
 from app.domain.execution.commands import CommandContext, JsonValue, RegisteredCommand
 from app.domain.execution.definition import DefinitionUnavailable
 from app.domain.execution.run import RunState
+from app.domain.execution.trace_identity import SpanKind, span_id_for, trace_id_for
 from core.otel import get_tracer
 
 logger = logging.getLogger(__name__)
 _tracer = get_tracer("opencitadel.execution.decision")
+
+
+def _genai_link(trace_root: UUID, kind: SpanKind, identity: str) -> list:
+    """Link an internal kernel span to the GenAI span the projector derives.
+
+    The link's trace is the best root this worker knows without a parent-chain
+    lookup (the parent Run, else the Run itself); for deeper child Runs only
+    the span ID is exact.
+    """
+    try:
+        from opentelemetry.trace import Link, SpanContext, TraceFlags
+    except ImportError:  # pragma: no cover - opentelemetry-api is a hard dependency
+        return []
+    return [
+        Link(
+            SpanContext(
+                trace_id=int(trace_id_for(trace_root), 16),
+                span_id=int(span_id_for(kind, identity), 16),
+                is_remote=False,
+                trace_flags=TraceFlags(TraceFlags.SAMPLED),
+            )
+        )
+    ]
 
 
 class DecisionCandidate(BaseModel):
@@ -109,7 +133,10 @@ class DecisionWorker:
         idle_run_ids: list[UUID] = []
         for candidate in candidates:
             state = candidate.state
-            with _tracer.start_as_current_span("run.decision") as span:
+            with _tracer.start_as_current_span(
+                "run.decision",
+                links=_genai_link(state.parent_run_id or state.run_id, "run", str(state.run_id)),
+            ) as span:
                 run_context = run_execution_context(state)
                 span.set_attribute("opencitadel.run_id", str(state.run_id))
                 span.set_attribute("opencitadel.correlation_id", str(run_context.correlation_id))
@@ -148,7 +175,8 @@ class DecisionWorker:
                     continue
                 span.set_attribute("opencitadel.command_type", command.command_type)
                 if (
-                    command.command_type == "RequestApproval"
+                    # A round batch may carry an approval batch: same TTL rule.
+                    command.command_type in {"RequestApproval", "DeclareRoundBatch"}
                     and self._approval_ttl_minutes is not None
                     and command.payload.get("ttl_minutes") is None
                 ):

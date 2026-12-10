@@ -7,6 +7,8 @@ from app.domain.execution.context_index import OriginalContentIndex
 from app.domain.execution.context_models import AcceptedContextCut
 from app.domain.models.authorization import AuthorizationContext
 from app.infrastructure.execution.context_activity_sources import ContextActivitySources
+from app.infrastructure.execution.context_effect_notes import PREFIX as NOTE_PREFIX
+from app.infrastructure.execution.context_effect_notes import resolve_notes
 from app.infrastructure.execution.context_source_descriptors import ContextSourceDescriptors
 from app.infrastructure.execution.context_source_reader import ContextSourceReader
 from app.infrastructure.execution.verified_run_loader import PostgresVerifiedRunLoader
@@ -72,7 +74,7 @@ class ContextOriginalReader:
                 work.db_session, self.storage, authorizer=live
             ).read_span(cut, descriptor, offset=offset, limit=limit)
         if source.run_id != state.run_id:
-            key = (source.run_id, not source.source_id.startswith("effects:"))
+            key = (source.run_id, not source.source_id.startswith(("effects:", NOTE_PREFIX)))
             if key not in states:
                 states[key] = await self.sources.source_state(
                     work, scope, boundary, source.run_id, require_completed=key[1]
@@ -135,6 +137,23 @@ class ContextOriginalReader:
             if obligations is None or obligations.ref != source:
                 raise ValueError("CONTEXT_SOURCE_IDENTITY_CONFLICT")
             content = obligations.messages[0].content
+        elif source.source_id.startswith(NOTE_PREFIX):
+            notes = await resolve_notes(
+                work,
+                self.objects,
+                scope,
+                boundary,
+                state,
+                [
+                    ref
+                    for ref in manifest.original_closure
+                    if ref.run_id == source.run_id and ref.source_id.startswith(NOTE_PREFIX)
+                ],
+                epoch=epoch,
+            )
+            if source.source_id not in notes:
+                raise ValueError("CONTEXT_SOURCE_IDENTITY_CONFLICT")
+            content = notes[source.source_id].messages[0].content
         elif source.source_id.startswith("activity:"):
             identity, generation = ContextActivitySources.identity(source)
             ref = next(

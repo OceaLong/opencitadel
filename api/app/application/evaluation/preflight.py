@@ -198,7 +198,7 @@ class PreflightService:
                 evidence["config:" + str(version.id)] = version.fingerprint
             except (DatasetNotFound, ResourceUnavailable, ValueError):
                 errors.append("configuration_unavailable")
-        authority = self.recordings if suite.mode == "recorded" else self.environments
+        authority = self.environments if suite.mode == "isolated" else self.recordings
         borrowed_check = getattr(authority, "check_in_uow", None)
         metadata = (
             await borrowed_check(

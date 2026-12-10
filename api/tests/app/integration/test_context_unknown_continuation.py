@@ -168,8 +168,10 @@ async def test_cancel_then_continue_preserves_unknown_identity_at_actual_model_s
     ]
     assert len(wires) == 1
     evidence = "\n".join(message.get("content", "") for message in wires[0]["messages"])
-    assert str(prior.spec.operation_id) in evidence
-    assert str(prior.spec.invocation_id) in evidence
+    # The earlier Run's operation reaches the model by turn and Activity handle.
+    assert '"operation":"' in evidence
+    assert str(prior.spec.operation_id) not in evidence
+    assert str(prior.spec.invocation_id) not in evidence
     assert prior.spec.contract_digest in evidence
     expected_state = "applied" if resolve_after_history else "unknown"
     assert f'"state":"{expected_state}"' in evidence

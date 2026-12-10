@@ -180,7 +180,7 @@ export function SuiteEditor({
         onChange={(mode) =>
           onChange({
             ...value,
-            mode: mode as "recorded" | "isolated",
+            mode: mode as "recorded" | "isolated" | "replay_full",
             environment_version: null,
             recording_versions: [],
           })
@@ -188,8 +188,9 @@ export function SuiteEditor({
       >
         <option value="recorded">{t("recorded")}</option>
         <option value="isolated">{t("isolated")}</option>
+        <option value="replay_full">{t("replayFull")}</option>
       </Choice>
-      {value.mode === "recorded" ? (
+      {value.mode === "recorded" || value.mode === "replay_full" ? (
         <>
           <p className="text-sm">{t("recordingSafety")}</p>
           <RecordingPicker

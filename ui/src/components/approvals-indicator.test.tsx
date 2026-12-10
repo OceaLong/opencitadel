@@ -72,4 +72,25 @@ describe("ApprovalsIndicator event-driven refresh", () => {
     window.dispatchEvent(new CustomEvent(APPROVALS_CHANGED_EVENT));
     expect(mocks.list).toHaveBeenCalledTimes(2);
   });
+
+  it("flags pending two-approver (T2) requests in the label", async () => {
+    mocks.list.mockResolvedValue({
+      items: [
+        { approval_id: "a-1", tier: "T1" },
+        { approval_id: "a-2", tier: "T2" },
+      ],
+    });
+    const { container, unmount } = await renderComponent(<ApprovalsIndicator />);
+    const link = container.querySelector("a");
+    expect(link?.getAttribute("aria-label")).toBe("indicatorHighRisk");
+    expect(container.querySelector('[data-high-risk="true"]')).not.toBeNull();
+    await unmount();
+  });
+
+  it("keeps the plain label when no pending request is T2", async () => {
+    const { container, unmount } = await renderComponent(<ApprovalsIndicator />);
+    expect(container.querySelector("a")?.getAttribute("aria-label")).toBe("indicatorLabel");
+    expect(container.querySelector('[data-high-risk="true"]')).toBeNull();
+    await unmount();
+  });
 });

@@ -10,34 +10,55 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
+from opentelemetry import metrics
+
 from app.application.evaluation.budget_candidates import BudgetPayloadGuard
 from app.application.execution import activity_types
 from app.application.execution.activity_inputs import ActivityObjectStore
+from app.application.execution.context_safety import (
+    context_assessment,
+    guard_history,
+    manifest_suspicion,
+    run_safety_policy,
+)
+from app.application.execution.loaded_skills import with_loaded_skills
+from app.application.execution.policy_evaluation import safety_assessment_context
 from app.application.execution.tool_catalog import ExecutionToolCatalog, ToolDefinition
+from app.application.execution.tool_exposure import round_snapshot
 from app.application.ports.inference_dispatch import (
     candidate_authority_context,
     dispatch_context,
     owned_inference_adapter,
+    replay_transport_context,
 )
-from app.application.services.execution_usage_service import ExecutionUsageService
+from app.application.services.credential_proxy import record_credential_leak_blocked
+from app.application.services.execution_usage_service import (
+    ExecutionUsageService,
+    settlement_total_tokens,
+)
 from app.application.services.file_service import FileService
 from app.application.services.inference_model_service import InferenceModelService
 from app.application.services.llm_token_usage_service import LLMTokenUsageService
 from app.application.services.skill_service import SkillService
-from app.domain.errors import TooManyRequestsError
+from app.domain.errors import AppException, TooManyRequestsError
 from app.domain.execution.activity import (
     ActivityContext,
     ActivityOutcome,
     ActivityRequest,
 )
 from app.domain.execution.commands import JsonValue
-from app.domain.execution.context_models import ContextCompilation
+from app.domain.execution.context_models import ContextCompilation, validate_reasoning_block
 from app.domain.external.llm import LLM
+from app.domain.models.error_codes import MODEL_TIMEOUT, MODEL_UNAVAILABLE
 from app.domain.models.scope import OwnerScope
 
 if TYPE_CHECKING:
     from app.application.services.quota_service import QuotaService
 from app.domain.services.skills.skill_loader import render_active
+from app.domain.services.tools.credential_patterns import (
+    credential_kinds,
+    scan_for_credentials,
+)
 from app.domain.services.vision_service import (
     build_user_message,
     prepare_media_attachments_from_files,
@@ -47,6 +68,20 @@ logger = logging.getLogger(__name__)
 
 _MAX_TOOL_CALLS = 16
 _MAX_ARGUMENT_BYTES = 64 * 1024
+_MAX_STREAM_BYTES = 1024 * 1024
+_MAX_DELTA_CHARS = 4096
+# Delivered public deltas diverged from the formal result (the formal result wins).
+_STREAM_RESULT_MISMATCH = metrics.get_meter(__name__).create_counter(
+    "opencitadel.model_call.stream_result_mismatch"
+)
+# A settled call without provider usage was charged a conservative estimate (P3-07).
+_USAGE_ESTIMATED = metrics.get_meter(__name__).create_counter(
+    "opencitadel.model_call.usage_estimated"
+)
+
+
+class _StreamInvalid(ValueError):
+    """The provider stream broke the bounded text contract; nothing more is sent."""
 
 
 class ModelCallActivityHandler:
@@ -69,7 +104,9 @@ class ModelCallActivityHandler:
         judge=None,
         text_stream: bool = False,
         context_validation=None,
+        replay_runtime=None,
     ) -> None:
+        self._replay_runtime = replay_runtime
         self._text_stream = text_stream
         self._judge = judge
         self._objects = objects
@@ -118,8 +155,6 @@ class ModelCallActivityHandler:
                 expected_digest=request.input_digest,
                 limit=prepared.policy.read_bytes,
             )
-            if payload.get("thinking_enabled"):
-                return ActivityOutcome.failed(failure_code="CONTEXT_INPUT_MODE_UNSUPPORTED")
         else:
             payload = await self._objects.load_input(
                 key=request.input_ref, expected_digest=request.input_digest
@@ -144,6 +179,12 @@ class ModelCallActivityHandler:
         history = [] if restricted or prepared is not None else await self._load_history(request)
         if history is None:
             return ActivityOutcome.failed(failure_code="MODEL_HISTORY_INVALID")
+        # P4-07: tool results enter an unprepared context redacted; a prepared
+        # context was redacted and annotated by context.prepare (manifest).
+        safety = run_safety_policy(context)
+        history, history_suspicion = guard_history(
+            history, safety, keys=request.input_payload.get("history_refs") or ()
+        )
         scope = _owner_scope(context)
         model_id = payload.get("model_id")
         if model_id is not None and not isinstance(model_id, str):
@@ -183,6 +224,8 @@ class ModelCallActivityHandler:
             thinking_enabled=payload.get("thinking_enabled") is True,
             inference_model_service=self._models,
             scope=scope,
+            # The typed thinking budget applies to prepared-context calls only.
+            **({"typed_thinking": True} if prepared is not None else {}),
         )
         # The factory returns a fresh adapter owned by this activity.
         async with owned_inference_adapter(client):
@@ -197,7 +240,16 @@ class ModelCallActivityHandler:
                 except TooManyRequestsError:
                     return ActivityOutcome.failed(failure_code="MODEL_CALL_BUDGET_EXCEEDED")
             allow_tools = not restricted and request.input_payload.get("allow_tools") is True
-            snapshot = await self._tools.definitions(payload, context) if allow_tools else None
+            snapshot = (
+                await self._tools.definitions(
+                    with_loaded_skills(payload, request.input_payload), context
+                )
+                if allow_tools
+                else None
+            )
+            if snapshot is not None:
+                # P3-08 round-0 plan_required override; context.prepare applies the same.
+                snapshot = round_snapshot(snapshot, request.input_payload)
             if not allow_tools and not restricted:
                 capture_disabled = getattr(self._tools, "capture_disabled", None)
                 if capture_disabled is not None:
@@ -276,32 +328,55 @@ class ModelCallActivityHandler:
                 guard = _PreparedContextGuard(
                     guard, self._context_validation, prepared, request, context, snapshot
                 )
+            # replay_full only: the cassette replaces the network send (after before_send).
+            replay = (
+                await self._replay_runtime.transport(context, request=request)
+                if self._replay_runtime is not None
+                else None
+            )
             with (
                 candidate_authority_context(candidates)
                 if candidates is not None
                 else nullcontext(),
                 dispatch_context(guard, model),
+                replay_transport_context(replay) if replay is not None else nullcontext(),
             ):
                 try:
                     if (
                         self._text_stream
-                        and model.provider.value in {"openai", "azure", "ollama"}
+                        and replay is None
                         and callable(getattr(client, "stream_invoke", None))
-                        and context.run.family.value == "ask"
-                        and context.run.source_entity_type == "session"
-                        and not allow_tools
+                        and not restricted
+                        and not (context.run.source_entity_type or "").startswith("evaluation")
                         and purpose in {"production", "unknown"}
                     ):
-                        response = await self._stream_response(client, messages, context)
+                        response = await self._stream_response(
+                            client,
+                            messages,
+                            tools=schemas or None,
+                            context=context,
+                            allow_tools=allow_tools,
+                        )
                     else:
                         response = await client.invoke(messages, tools=schemas or None)
-                except Exception:
+                except Exception as error:
+                    if replay is not None and replay.mismatch not in (None, error):
+                        # Adapters wrap errors; a cassette divergence stays fatal.
+                        raise replay.mismatch from error
+                    if isinstance(error, _StreamInvalid):
+                        return ActivityOutcome.failed(failure_code="MODEL_STREAM_INVALID")
+                    shape = request_shape_failure(error)
+                    if shape is not None:
+                        return ActivityOutcome.failed(failure_code=shape)
                     if (
                         isinstance(guard, _PreparedContextGuard)
                         and guard.rejection_code is not None
                         and guard.accepted == 0
                     ):
                         return ActivityOutcome.failed(failure_code=guard.rejection_code)
+                    retryable = _retryable_model_failure(error)
+                    if retryable is not None:
+                        return ActivityOutcome.failed(failure_code=retryable)
                     raise
             await self._record_usage(
                 request=request,
@@ -327,16 +402,60 @@ class ModelCallActivityHandler:
                 )
             ):
                 return ActivityOutcome.failed(failure_code="MODEL_TOOL_CALL_FORBIDDEN")
+            agent_policy = getattr(context.run.policy_snapshot.family_policy, "agent", None)
             normalized = _normalize_tool_calls(
                 response.get("tool_calls"),
                 definitions,
+                max_calls=agent_policy.max_tool_calls_per_round
+                if agent_policy is not None
+                else _MAX_TOOL_CALLS,
+                withheld=_withheld_names(snapshot),
             )
             if normalized is None:
                 return ActivityOutcome.failed(failure_code="MODEL_TOOL_CALL_INVALID")
+            leaks = credential_kinds(
+                tuple(
+                    match
+                    for item in normalized
+                    for match in scan_for_credentials(item["arguments"])
+                )
+            )
+            if leaks:
+                # P4-06: a credential or ``secret://`` reference in model tool
+                # arguments is rejected before the call is frozen or persisted.
+                record_credential_leak_blocked("model_tool_call", leaks)
+                return ActivityOutcome.failed(failure_code="TOOL_CALL_REJECTED")
+            # Prepared thinking turns keep provider reasoning (opaque, signed) for
+            # the next round's context; it never reaches public data or progress.
+            reasoning = (
+                _reasoning_result(response.get("reasoning_blocks"))
+                if prepared is not None and payload.get("thinking_enabled") is True
+                else []
+            )
+            if reasoning is None:
+                return ActivityOutcome.failed(failure_code="MODEL_REASONING_INVALID")
             if snapshot is not None:
                 from app.application.execution.invocation_contracts import freeze_calls
 
-                normalized = await freeze_calls(self._objects, request, snapshot, normalized)
+                # A withheld deferred tool has no exposed definition: it is
+                # never frozen (no contract, no verdict) and never sent.
+                exposed = set(snapshot.tool_names)
+                # The round's context suspicion (and an external detector's
+                # one-tier raise) reaches each call's policy evaluation.
+                assessment = context_assessment(
+                    safety,
+                    heuristic=manifest_suspicion(prepared)
+                    if prepared is not None
+                    else history_suspicion,
+                    classification=request.input_payload.get("safety"),
+                )
+                with safety_assessment_context(assessment):
+                    await freeze_calls(
+                        self._objects,
+                        request,
+                        snapshot,
+                        [item for item in normalized if item["name"] in exposed],
+                    )
             provider_calls = [
                 {
                     "id": item["call_id"],
@@ -359,6 +478,8 @@ class ModelCallActivityHandler:
             if provider_calls:
                 message["tool_calls"] = provider_calls
             result_body = {"kind": "model", "message": message}
+            if reasoning:
+                result_body["reasoning"] = reasoning
             result_ref = (
                 await self._objects.put_context_result(
                     request.activity_id, result_body, run=context.run
@@ -382,6 +503,16 @@ class ModelCallActivityHandler:
                     "judge_round": request.input_payload["round"],
                     "judge_status": judge_status,
                 }
+            if not restricted:
+                decision_data.update(
+                    _charged_usage(
+                        response,
+                        messages=messages,
+                        prepared=prepared,
+                        content=content,
+                        max_output=getattr(client, "max_tokens", None),
+                    )
+                )
             if snapshot is not None:
                 # 目录快照摘要（D9）：只落工具名单与指纹，避免撑大 decision payload。
                 decision_data["catalog"] = {
@@ -554,53 +685,130 @@ class ModelCallActivityHandler:
                 }
             )
 
-    async def _stream_response(self, client, messages, context):
-        fragments, size, finish, usage = [], 0, None, None
+    async def _stream_response(self, client, messages, *, tools, context, allow_tools):
+        """Receive any provider's stream; publish text only, never tool-call deltas.
+
+        Adapter chunks: ``content`` / ``reasoning_content`` text, ``tool_calls``
+        (complete, once, at the end), ``finish_reason`` and ``usage``.
+        """
+        agent_policy = getattr(context.run.policy_snapshot.family_policy, "agent", None)
+        reasoning_public = bool(getattr(agent_policy, "stream_reasoning_summary", False))
+        report = context.report_progress
+        fragments, delivered, tool_calls = [], [], None
+        size = reasoning_size = seq = 0
+        finish = usage = blocks = None
+
+        async def emit(text, phase):
+            nonlocal seq
+            for start in range(0, len(text), _MAX_DELTA_CHARS):
+                piece = text[start : start + _MAX_DELTA_CHARS]
+                acknowledged = await report(
+                    {
+                        "kind": "text_delta",
+                        "phase": phase,
+                        "status": None,
+                        "progress": 0,
+                        "seq": seq,
+                        "text": piece,
+                    }
+                )
+                seq += 1
+                if acknowledged and phase == "model_response":
+                    delivered.append(piece)
+
         # Close the adapter generator synchronously on consumer rejection/cancel.
         # The transport owns physical evidence; never synthesize settlement here.
-        async with owned_inference_adapter(client.stream_invoke(messages, tools=None)) as stream:
+        async with owned_inference_adapter(client.stream_invoke(messages, tools=tools)) as stream:
             async for chunk in stream:
-                if (
-                    not isinstance(chunk, dict)
-                    or chunk.get("tool_calls")
-                    or chunk.get("_raw_tool_calls")
-                ):
-                    raise ValueError("text stream contains unsupported output")
-                content = chunk.get("content")
-                if content is not None and not isinstance(content, str):
-                    raise ValueError("text stream content is invalid")
-                if content:
-                    if finish is not None:
-                        raise ValueError("text stream content follows terminal")
-                    size += len(content.encode("utf-8"))
-                    if size > 1024 * 1024:
-                        raise ValueError("text stream exceeds bounded output")
-                    fragments.append(content)
-                    if context.report_progress is not None:
-                        # Zero means no percentage estimate; counts are actual
-                        # received nonempty fragments, never tokens/raw output.
-                        await context.report_progress(
+                if not isinstance(chunk, dict):
+                    raise TypeError("model stream chunk is invalid")
+                if chunk.get("stream_reset") is True:
+                    # Same-candidate transport retry after the first chunk: drop the
+                    # partial answer and restart numbering, so the client clears its
+                    # buffer and accepts ``seq == 0`` as the first delta of the retry.
+                    fragments, delivered, tool_calls = [], [], None
+                    size = reasoning_size = seq = 0
+                    finish = usage = blocks = None
+                    if report is not None:
+                        await report(
                             {
-                                "kind": "step",
+                                "kind": "stream_reset",
                                 "phase": "model_response",
                                 "status": None,
                                 "progress": 0,
-                                "message": f"Received fragments: {len(fragments)}",
+                            }
+                        )
+                    continue
+                content = chunk.get("content")
+                if content is not None and not isinstance(content, str):
+                    raise _StreamInvalid("model stream content is not text")
+                if content:
+                    if finish is not None or tool_calls is not None:
+                        raise ValueError("model stream content follows terminal")
+                    size += len(content.encode("utf-8"))
+                    if size > _MAX_STREAM_BYTES:
+                        raise _StreamInvalid("model stream exceeds bounded output")
+                    fragments.append(content)
+                    if report is not None:
+                        await emit(content, "model_response")
+                reasoning = chunk.get("reasoning_content")
+                if reasoning_public and isinstance(reasoning, str) and reasoning:
+                    # Display-only summary: bounded publication, never part of the result.
+                    reasoning_size += len(reasoning.encode("utf-8"))
+                    if report is not None and reasoning_size <= _MAX_STREAM_BYTES:
+                        await emit(reasoning, "reasoning_summary")
+                if chunk.get("tool_calls") is not None:
+                    if tool_calls is not None or not isinstance(chunk["tool_calls"], list):
+                        raise ValueError("model stream tool calls are invalid")
+                    tool_calls = chunk["tool_calls"]
+                    if report is not None and tool_calls and allow_tools:
+                        # Arguments stay private; only the tool names are announced.
+                        # Calls without granted tools are rejected below, never started.
+                        names = [
+                            call["function"]["name"]
+                            for call in tool_calls
+                            if isinstance(call, dict)
+                            and isinstance(call.get("function"), dict)
+                            and isinstance(call["function"].get("name"), str)
+                        ]
+                        await report(
+                            {
+                                "kind": "tool_calls_started",
+                                "phase": "model_response",
+                                "status": None,
+                                "progress": 0,
+                                "message": ", ".join(names)[:1024],
                             }
                         )
                 if chunk.get("finish_reason") is not None:
-                    if finish is not None or chunk["finish_reason"] != "stop":
-                        raise ValueError("text stream did not finish normally")
+                    # Any provider terminal (incl. length / content_filter) is accepted,
+                    # exactly as the non-streaming path accepts a truncated answer.
+                    if finish is not None or not isinstance(chunk["finish_reason"], str):
+                        raise ValueError("model stream terminal is invalid")
                     finish = chunk["finish_reason"]
                 if "usage" in chunk:
                     if not isinstance(chunk["usage"], dict) or usage is not None:
-                        raise ValueError("text stream usage is invalid")
+                        raise ValueError("model stream usage is invalid")
                     usage = chunk["usage"]
-        if finish != "stop":
-            raise ValueError("text stream has no terminal evidence")
-        response = {"content": "".join(fragments), "tool_calls": []}
+                if chunk.get("reasoning_blocks") is not None:
+                    # Complete provider reasoning, once, on the terminal: kept
+                    # private for the formal result, never sent to progress.
+                    if blocks is not None or not isinstance(chunk["reasoning_blocks"], list):
+                        raise ValueError("model stream reasoning is invalid")
+                    blocks = chunk["reasoning_blocks"]
+        if finish is None:
+            raise ValueError("model stream has no terminal evidence")
+        content = "".join(fragments)
+        if report is not None and (
+            hashlib.sha256("".join(delivered).encode()).digest()
+            != hashlib.sha256(content.encode()).digest()
+        ):
+            _STREAM_RESULT_MISMATCH.add(1)
+        response = {"content": content, "tool_calls": tool_calls or []}
         if usage is not None:
             response["_usage"] = usage
+        if blocks:
+            response["reasoning_blocks"] = blocks
         return response
 
     async def _attachment_context(
@@ -644,10 +852,161 @@ class ModelCallActivityHandler:
         return "\n".join(manifest), media
 
 
+def _error_chain(error: BaseException):
+    """``__cause__``, or ``__context__`` unless explicitly suppressed; cycle-safe."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = (
+            current.__cause__
+            if current.__cause__ is not None
+            else (None if current.__suppress_context__ else current.__context__)
+        )
+
+
+def _provider_status(error: BaseException) -> int | None:
+    # ``AppException.status_code`` is our own API mapping (ServerRequestsError is
+    # always 500), never a provider answer.
+    if isinstance(error, AppException):
+        return None
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if status is None:
+        status = getattr(error, "status_code", None)
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
+def _provider_server_error(error: BaseException) -> bool:
+    """True when the nearest provider HTTP answer in the error's chain is a 5xx.
+
+    The first provider status found decides, so a 4xx raised while handling an
+    earlier 5xx stays non-retryable.
+    """
+    for current in _error_chain(error):
+        status = _provider_status(current)
+        if status is not None:
+            return 500 <= status < 600
+    return False
+
+
+# Model-transport timeouts by exact class name (httpx and provider SDKs), so the
+# application layer imports neither; DB-pool or config "timeouts" never match.
+_TRANSPORT_TIMEOUT_NAMES = frozenset(
+    {
+        "TimeoutException",
+        "ReadTimeout",
+        "ConnectTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+        "APITimeoutError",
+    }
+)
+
+
+def _is_timeout(error: BaseException) -> bool:
+    if isinstance(error, AppException):
+        return False
+    return isinstance(error, TimeoutError) or any(
+        cls.__name__ in _TRANSPORT_TIMEOUT_NAMES for cls in type(error).__mro__
+    )
+
+
+_REQUEST_SHAPE_FAILURES = frozenset({"MODEL_MESSAGE_ORDER_INVALID"})
+
+
+def request_shape_failure(error: BaseException) -> str | None:
+    """A request the adapter refused to build (never sent): its stable code."""
+    for current in _error_chain(error):
+        code = getattr(current, "failure_code", None)
+        if code in _REQUEST_SHAPE_FAILURES:
+            return code
+    return None
+
+
+def _retryable_model_failure(error: BaseException) -> str | None:
+    """Activity failure code for a transient model fault, else None (re-raise).
+
+    The nearest provider status or SDK/transport timeout in the chain decides:
+    5xx -> ``MODEL_PROVIDER_UNAVAILABLE``, timeout -> ``MODEL_CALL_TIMEOUT``,
+    any 4xx (auth, content policy, rate limit) stays non-retryable. Without
+    either, the resilience layer's own code decides: an open circuit (or an
+    exhausted transient error) is ``MODEL_UNAVAILABLE`` -> provider unavailable.
+    """
+    codes: set[object] = set()
+    for current in _error_chain(error):
+        status = _provider_status(current)
+        if status is not None:
+            return "MODEL_PROVIDER_UNAVAILABLE" if 500 <= status < 600 else None
+        if _is_timeout(current):
+            return "MODEL_CALL_TIMEOUT"
+        codes.add(getattr(current, "error_code", None))
+    if MODEL_TIMEOUT in codes:
+        return "MODEL_CALL_TIMEOUT"
+    if MODEL_UNAVAILABLE in codes:
+        return "MODEL_PROVIDER_UNAVAILABLE"
+    return None
+
+
+_MAX_REASONING_BLOCKS = 64
+
+
+def _reasoning_result(raw: object) -> list[dict[str, JsonValue]] | None:
+    """Provider reasoning blocks for the formal result, verbatim; None if malformed.
+
+    Blocks are copied field for field (signatures / encrypted content are never
+    rewritten) and come from exactly one provider turn.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > _MAX_REASONING_BLOCKS:
+        return None
+    try:
+        blocks = [dict(validate_reasoning_block(block)) for block in raw]
+    except ValueError:
+        return None
+    if len({block["provider"] for block in blocks}) > 1:
+        return None
+    return blocks
+
+
 def _owner_scope(context: ActivityContext) -> OwnerScope:
     if context.owner_user_id is not None:
         return OwnerScope.personal(context.owner_user_id)
     return OwnerScope.team("execution-kernel", context.team_id or "")
+
+
+def _charged_usage(
+    response, *, messages, prepared, content: str, max_output: int | None = None
+) -> dict[str, JsonValue]:
+    """The tokens this settled call charges the Run's cap (P3-07).
+
+    The provider-reported total (prompt incl. cache reads/writes plus
+    completion incl. reasoning; the larger of normalized and native), never
+    below the visible output's estimate (a 0/1 report cannot slip under the
+    cap). Without a report (provider without usage, a stream that ended
+    without its usage chunk) a conservative estimate: the estimated input plus
+    the larger of the maximum output (the manifest's, else the requested
+    ``max_tokens`` when known, so hidden reasoning is covered) and the visible
+    output, counted by a metric.
+    """
+    calls = response.get("tool_calls") or ()
+    output = (len(content) + len(json.dumps(calls, default=str))) // 4 + 1
+    total = settlement_total_tokens(response.get("_usage"))
+    if total is not None:
+        if total >= output:
+            return {"usage_tokens": total}
+        return {"usage_tokens": output, "usage_estimated": True}
+    if prepared is not None:
+        estimate = prepared.estimated_tokens + max(prepared.output_tokens, output)
+    else:
+        from app.domain.utils.vision_tokens import estimate_messages_tokens
+
+        requested = max_output if type(max_output) is int and max_output > 0 else 0
+        estimate = estimate_messages_tokens(messages) + max(requested, output)
+    _USAGE_ESTIMATED.add(1)
+    logger.warning("model usage unreported; charged estimate tokens=%s", estimate)
+    return {"usage_tokens": estimate, "usage_estimated": True}
 
 
 def _usage_integer(value: object) -> int:
@@ -689,10 +1048,20 @@ def _public_bindings(payload: dict[str, JsonValue]) -> list[JsonValue]:
 def _normalize_tool_calls(
     raw_calls: object,
     definitions: tuple[ToolDefinition, ...],
+    *,
+    max_calls: int = _MAX_TOOL_CALLS,
+    withheld: frozenset[str] = frozenset(),
 ) -> list[dict[str, JsonValue]] | None:
+    """Validate and normalize the model's tool calls; None rejects the whole turn.
+
+    ``withheld`` are deferred catalog tools this round does not expose (P3-06):
+    a call to one is kept as a read-only, approval-free entry that is never
+    frozen, so tool.call answers it with a "not exposed" failed result and the
+    Run goes on. A name in neither set still rejects the turn.
+    """
     if raw_calls in (None, []):
         return []
-    if not isinstance(raw_calls, list) or len(raw_calls) > _MAX_TOOL_CALLS:
+    if not isinstance(raw_calls, list) or len(raw_calls) > max_calls:
         return None
     by_name = {definition.name: definition for definition in definitions}
     normalized: list[dict[str, JsonValue]] = []
@@ -704,12 +1073,14 @@ def _normalize_tool_calls(
         if not isinstance(function, dict):
             return None
         name = function.get("name")
-        if not isinstance(name, str) or name not in by_name:
+        if not isinstance(name, str) or (name not in by_name and name not in withheld):
             return None
         arguments = _arguments(function.get("arguments"))
         if arguments is None:
             return None
-        definition = by_name[name]
+        definition = by_name.get(name)
+        if definition is None:
+            definition = _withheld_definition(name)
         if definition.approval_feedback_param:
             # The model may propose options, but cannot impersonate the user's
             # eventual choice through a server-owned feedback parameter.
@@ -735,6 +1106,12 @@ def _normalize_tool_calls(
             "requires_approval": definition.requires_approval,
             "risk_summary": definition.risk_summary,
             "approval_kind": definition.approval_kind,
+            # Round routing/scheduling metadata from the tool's declared policy:
+            # the planner routes on activity_type and serialises by group and
+            # effect — never by tool name.
+            "activity_type": definition.activity_type,
+            "concurrency_group": definition.concurrency_group,
+            "effect": definition.effect,
         }
         # Declarative approval-card metadata (clarification tools): the card's
         # prompt text and selectable options come from the tool's own
@@ -755,6 +1132,24 @@ def _normalize_tool_calls(
                 entry["approval_choices"] = choices[:6]
         normalized.append(entry)
     return normalized
+
+
+def _withheld_names(snapshot) -> frozenset[str]:
+    exposure = getattr(snapshot, "exposure", None) if snapshot is not None else None
+    if exposure is None:
+        return frozenset()
+    return frozenset(name for name, _ in exposure.deferred_catalog)
+
+
+def _withheld_definition(name: str) -> ToolDefinition:
+    """Scheduling shape of a call to a withheld deferred tool: read-only, ungated."""
+    return ToolDefinition(
+        name=name,
+        tool_schema={"type": "function", "function": {"name": name}},
+        requires_approval=False,
+        risk_summary=f"not exposed: {name}",
+        exposure_tier="deferred",
+    )
 
 
 def _arguments(raw: object) -> dict[str, JsonValue] | None:
@@ -801,8 +1196,8 @@ class _PreparedContextGuard:
         self.accepted += 1
         return permit
 
-    async def after_send(self, identity, usage, revision):
-        return await self.downstream.after_send(identity, usage, revision)
+    async def after_send(self, identity, usage, revision, *, response=None):
+        return await self.downstream.after_send(identity, usage, revision, response=response)
 
-    async def after_completion(self, identity, revision):
-        return await self.downstream.after_completion(identity, revision)
+    async def after_completion(self, identity, revision, **evidence):
+        return await self.downstream.after_completion(identity, revision, **evidence)

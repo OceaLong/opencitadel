@@ -17,6 +17,11 @@ spec:
         {{- include "opencitadel.selectorLabels" (dict "root" $ "component" "api") | nindent 8 }}
     spec:
       terminationGracePeriodSeconds: {{ .Values.shutdown.terminationGracePeriodSeconds }}
+      {{- $egressManaged := and .Values.egressProxy.enabled .Values.rbac.create (.Values.egressProxy.allowlist | default dict).managedByApi }}
+      {{- if $egressManaged }}
+      # Only for the egress allowlist ConfigMap (rbac-api.yaml).
+      serviceAccountName: {{ include "opencitadel.fullname" . }}-api
+      {{- end }}
       {{- if .Values.topologySpread.enabled }}
       topologySpreadConstraints:
         - maxSkew: 1
@@ -126,6 +131,16 @@ spec:
               value: ""
             - name: POSTGRES_ADMIN_PASSWORD
               value: ""
+            {{- include "opencitadel.evidenceSigningEnv" . | nindent 12 }}
+            {{- if $egressManaged }}
+            # Publish Operations Policy egress_proxy.mode to the egress proxy.
+            - name: EGRESS_POLICY_PUBLISHER
+              value: configmap
+            - name: EGRESS_POLICY_CONFIGMAP_NAME
+              value: {{ printf "%s-egress-proxy-allowlist" (include "opencitadel.fullname" .) | quote }}
+            - name: EGRESS_POLICY_CONFIGMAP_NAMESPACE
+              value: {{ .Release.Namespace | quote }}
+            {{- end }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp

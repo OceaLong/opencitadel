@@ -31,6 +31,7 @@ async def test_seed_session_factory_receives_database_authorization_secret(monke
 
         async def seed_if_missing(self, **_kwargs) -> bool:
             captured["initial_policy"] = _kwargs["execution_policy"]
+            captured["initial_operations"] = _kwargs["operations_policy"]
             return True
 
     def fake_sessionmaker(_engine, **kwargs):
@@ -55,6 +56,41 @@ async def test_seed_session_factory_receives_database_authorization_secret(monke
     assert knowledge.rerank.enabled is False
     assert knowledge.graphrag.enabled is False
     assert knowledge.ocr.mode == "off"
+    assert captured["initial_operations"] == OperationsPolicy()
+
+
+@pytest.mark.asyncio
+async def test_seed_takes_sandbox_runtime_defaults_from_deployment(monkeypatch) -> None:
+    module = import_module("app.migrate_runtime_policy_seed")
+    captured: dict[str, object] = {}
+
+    class FakeEngine:
+        async def dispose(self) -> None:
+            return None
+
+    class FakeRepository:
+        def __init__(self, **_kwargs) -> None:
+            return None
+
+        async def seed_if_missing(self, **kwargs) -> bool:
+            captured["operations"] = kwargs["operations_policy"]
+            return True
+
+    monkeypatch.setattr(module, "create_async_engine", lambda *_args, **_kwargs: FakeEngine())
+    monkeypatch.setattr(module, "async_sessionmaker", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(module, "PostgresRuntimePolicyRepository", FakeRepository)
+    monkeypatch.setenv("SANDBOX_RUNTIME_CLASS_NAME", "gvisor")
+    monkeypatch.setenv("SANDBOX_RUNTIME_CLASS_USER_NAMESPACES", "true")
+    monkeypatch.setenv("SANDBOX_CHROMIUM_SANDBOX", "enabled")
+
+    await module.seed_runtime_policy_heads(
+        DeploymentSettings(env="test", session_secret="seed-signing-secret")
+    )
+
+    sandbox = captured["operations"].sandbox
+    assert sandbox.runtime_class_name == "gvisor"
+    assert sandbox.runtime_class_user_namespaces is True
+    assert sandbox.chromium_sandbox == "enabled"
 
 
 @pytest.fixture

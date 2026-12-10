@@ -1,0 +1,44 @@
+{{- if and .Values.networkPolicy.enabled (.Values.mcpRunner | default dict).enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "opencitadel.fullname" . }}-mcp-runner
+spec:
+  podSelector:
+    matchLabels:
+      opencitadel.io/mcp-runner: "true"
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Only the execution kernel calls a runner (bearer-authenticated :8090).
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "opencitadel.selectorLabels" (dict "root" $ "component" "execution-kernel") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8090
+  egress:
+    # DNS, then the egress proxy only: the MCP server reaches the Internet
+    # exactly like a sandbox (allowlist/denylist enforced by squid).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "opencitadel.selectorLabels" (dict "root" $ "component" "egress-proxy") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 3128
+{{- end }}

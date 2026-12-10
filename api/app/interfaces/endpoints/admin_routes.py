@@ -202,6 +202,10 @@ async def delete_user(
         user = await uow.user.get_by_id(user_id)
         if not user:
             raise NotFoundError("用户不存在")
+        # First lock, every strategy: a send for one of this user's Runs holds
+        # the row (P4-05); fail 409 after a bounded wait while holding nothing,
+        # never after touching the user's resources.
+        await uow.user.lock_against_sends(user_id)
         if strategy == "cascade":
             await uow.user.delete_owned_resources(user_id)
             await uow.user.delete_by_id(user_id)

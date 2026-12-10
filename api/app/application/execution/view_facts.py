@@ -10,6 +10,7 @@ from pydantic import TypeAdapter
 
 from app.application.dto.execution_view import (
     ApprovalIntentPreview,
+    ApprovalQuorumView,
     ArtifactReference,
     CitationReference,
     Completeness,
@@ -18,6 +19,8 @@ from app.application.dto.execution_view import (
     ContextSummaryView,
     RunView,
     SourceReference,
+    StageLatency,
+    UsageTokens,
 )
 from app.application.execution import activity_types
 from app.domain.execution.events import StoredEvent, _reject_public_secrets
@@ -77,6 +80,12 @@ class ProjectionFact:
         }
 
 
+# Public projection keys never contain "token" (the secret-bearing key guard);
+# the public DTO field ``tokens`` is stored as ``usage_counts`` and renamed only
+# when a view model is assembled.
+STORED_TOKENS_KEY = "usage_counts"
+
+
 _FIELDS = {
     "run": {
         "status",
@@ -119,6 +128,8 @@ _FIELDS = {
         "citation_refs",
         "input_ref",
         "output_ref",
+        "latency",
+        STORED_TOKENS_KEY,
     },
     "approval": {
         "approval_id",
@@ -128,10 +139,54 @@ _FIELDS = {
         "status",
         "subject_digest",
         "public_preview",
+        "batch_id",
+        # Phase 4: policy tier and T2 quorum progress ({approvals, required}).
+        "tier",
+        "quorum_progress",
     },
     "message": {"role", "public_summary", "step_id", "progress", "phase", "progress_status"},
     "artifact": {"artifact_id", "version", "availability"},
 }
+
+
+def _rename_group(group, source, target):
+    if not isinstance(group, dict):
+        return group
+    renamed = {target if key == source else key: value for key, value in group.items()}
+    for nested in ("groups", "by_model"):
+        if isinstance(renamed.get(nested), dict):
+            renamed[nested] = {
+                name: _rename_group(item, source, target) for name, item in renamed[nested].items()
+            }
+    return renamed
+
+
+def usage_to_public(usage):
+    """Stored usage summary → ``RunView.usage`` field names."""
+    if not isinstance(usage, dict):
+        return usage
+    return {
+        purpose: _rename_group(group, STORED_TOKENS_KEY, "tokens")
+        for purpose, group in usage.items()
+    }
+
+
+def usage_to_stored(usage):
+    if not isinstance(usage, dict):
+        return usage
+    return {
+        purpose: _rename_group(group, "tokens", STORED_TOKENS_KEY)
+        for purpose, group in usage.items()
+    }
+
+
+def step_to_public(raw_step: dict) -> dict:
+    """Stored step payload → ``StepView`` field names."""
+    if STORED_TOKENS_KEY not in raw_step:
+        return raw_step
+    step = {k: v for k, v in raw_step.items() if k != STORED_TOKENS_KEY}
+    step["tokens"] = raw_step[STORED_TOKENS_KEY]
+    return step
 
 
 def sanitize_patch(kind: str, patch: dict) -> dict:
@@ -171,16 +226,22 @@ def sanitize_patch(kind: str, patch: dict) -> dict:
                 .items()
             }
         elif key == "usage":
-            result[key] = TypeAdapter(RunView.model_fields["usage"].annotation).dump_python(
-                TypeAdapter(RunView.model_fields["usage"].annotation).validate_python(value),
-                mode="json",
+            adapter = TypeAdapter(RunView.model_fields["usage"].annotation)
+            result[key] = usage_to_stored(
+                adapter.dump_python(adapter.validate_python(usage_to_public(value)), mode="json")
             )
+        elif key == "latency" and value is not None:
+            result[key] = StageLatency.model_validate(value).model_dump(mode="json")
+        elif key == STORED_TOKENS_KEY and value is not None:
+            result[key] = UsageTokens.model_validate(value).model_dump(mode="json")
         elif key == "execution_mode":
             result[key] = TypeAdapter(
                 RunView.model_fields["execution_mode"].annotation
             ).validate_python(value)
         elif key == "completeness":
             result[key] = Completeness.model_validate(value).model_dump(mode="json")
+        elif key == "quorum_progress" and value is not None:
+            result[key] = ApprovalQuorumView.model_validate(value).model_dump(mode="json")
         elif key in ("input_ref", "output_ref") and value is not None:
             result[key] = ContentReference.model_validate(value).model_dump(mode="json")
         elif key == "citation_refs" and value is not None:
@@ -273,12 +334,26 @@ def to_view_fact(event: StoredEvent) -> ProjectionFact | None:
             )
             if p.get("failure_code"):
                 patch["end_reason"] = safe_text(p["failure_code"], 128)
+    elif name in _APPROVAL_BATCH_EVENTS:
+        # A batch names several approvals; to_view_facts emits one fact each.
+        return None
+    elif name in {
+        "ApprovalEscalated",
+        "ApprovalExtended",
+        "ApprovalTimerDeferred",
+        "ApprovalSuperseded",
+    }:
+        # Notices only (Phase 4; a deferred timer, P3 final review I3): the
+        # approval keeps its waiting status. A superseded approval (changed
+        # preview, decision ⑪) stays decided; its re-approval is a new one.
+        return None
     elif name.startswith("Approval"):
         kind, entity = "approval", str(UUID(str(p["approval_id"])))
         patch = {
             "approval_id": entity,
             "status": {
                 "ApprovalRequested": "waiting",
+                "ApprovalQuorumProgress": "waiting",
                 "ApprovalDecided": "decided",
                 "ApprovalExpired": "expired",
             }[name],
@@ -289,6 +364,12 @@ def to_view_fact(event: StoredEvent) -> ProjectionFact | None:
         if name == "ApprovalRequested":
             patch["subject_digest"] = p.get("subject_digest")
             patch["public_preview"] = p.get("public_preview") or None
+            if p.get("tier"):
+                patch["tier"] = safe_text(p["tier"], 8)
+        if name == "ApprovalQuorumProgress":
+            patch["quorum_progress"] = _quorum_progress(p)
+        if p.get("batch_id"):
+            patch["batch_id"] = str(UUID(str(p["batch_id"])))
     elif name.startswith("Run"):
         statuses = {
             "RunCreated": "queued",
@@ -333,7 +414,46 @@ def to_view_fact(event: StoredEvent) -> ProjectionFact | None:
     return ProjectionFact(event.position, 0, None, kind, entity, patch, "formal")
 
 
+_APPROVAL_BATCH_EVENTS = frozenset({"ApprovalBatchRequested", "ApprovalBatchExpired"})
+
+
+def _quorum_progress(payload: dict) -> dict[str, int]:
+    """Counted approvals of a T2 against its quorum (approver ids stay off the view)."""
+    return {"approvals": int(payload["approvals"]), "required": int(payload["required"])}
+
+
+def _approval_batch_facts(event: StoredEvent) -> tuple[ProjectionFact, ...]:
+    """One approval fact per batch item, shaped like the single-approval facts."""
+    p = event.public_payload
+    batch_id = str(UUID(str(p["batch_id"])))
+    if event.event_type == "ApprovalBatchRequested":
+        patches = [
+            {
+                "approval_id": str(UUID(str(item["approval_id"]))),
+                "batch_id": batch_id,
+                "status": "waiting",
+                "subject_activity_id": safe_text(item["subject_activity_id"], 128),
+                "approval_kind": safe_text(item["approval_kind"], 128),
+                "subject_digest": item.get("subject_digest"),
+                "public_preview": item.get("public_preview") or None,
+                **({"tier": safe_text(item["tier"], 8)} if item.get("tier") else {}),
+            }
+            for item in p["subjects"]
+        ]
+    else:
+        patches = [
+            {"approval_id": str(UUID(str(approval_id))), "batch_id": batch_id, "status": "expired"}
+            for approval_id in p["approval_ids"]
+        ]
+    return tuple(
+        ProjectionFact(event.position, 0, None, "approval", patch["approval_id"], patch, "formal")
+        for patch in patches
+    )
+
+
 def to_view_facts(event: StoredEvent) -> tuple[ProjectionFact, ...]:
+    if event.stream_type == "run" and event.event_type in _APPROVAL_BATCH_EVENTS:
+        return _approval_batch_facts(event)
     fact = to_view_fact(event)
     facts = [fact] if fact else []
     data = event.public_payload.get("public_data") or {}

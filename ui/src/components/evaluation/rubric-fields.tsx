@@ -13,6 +13,7 @@ export const emptyRubric = (
   t: ReturnType<typeof useTranslations<"evaluations">>,
 ): RubricDefinition => ({
   judge_config_version: "",
+  judge_mode: "pointwise",
   reference_policy: "optional",
   reference_dimensions: [],
   required_conditions: [],
@@ -28,6 +29,7 @@ export const emptyRubric = (
         t("correctness4"),
       ],
       evidence_required: false,
+      evidence: "output",
     },
     {
       id: "completeness",
@@ -40,6 +42,7 @@ export const emptyRubric = (
         t("completeness4"),
       ],
       evidence_required: false,
+      evidence: "output",
     },
     {
       id: "source_support",
@@ -52,6 +55,33 @@ export const emptyRubric = (
         t("sourceSupport4"),
       ],
       evidence_required: true,
+      evidence: "output",
+    },
+    {
+      id: "process_efficiency",
+      name: t("defaultProcessEfficiency"),
+      anchors: [
+        t("processEfficiency0"),
+        t("processEfficiency1"),
+        t("processEfficiency2"),
+        t("processEfficiency3"),
+        t("processEfficiency4"),
+      ],
+      evidence_required: false,
+      evidence: "trajectory",
+    },
+    {
+      id: "tool_appropriateness",
+      name: t("defaultToolAppropriateness"),
+      anchors: [
+        t("toolAppropriateness0"),
+        t("toolAppropriateness1"),
+        t("toolAppropriateness2"),
+        t("toolAppropriateness3"),
+        t("toolAppropriateness4"),
+      ],
+      evidence_required: false,
+      evidence: "trajectory",
     },
   ],
 });
@@ -76,6 +106,17 @@ export function RubricFields({
         access={access}
         judgeOnly
       />
+      <Choice
+        label={t("judgeMode")}
+        // Stored pointwise rubrics omit the default judge_mode.
+        value={value.judge_mode ?? "pointwise"}
+        onChange={(mode) =>
+          onChange({ ...value, judge_mode: mode as RubricDefinition["judge_mode"] })
+        }
+      >
+        <option value="pointwise">{t("judgeModePointwise")}</option>
+        <option value="pairwise">{t("judgeModePairwise")}</option>
+      </Choice>
       <Choice
         label={t("referencePolicy")}
         value={value.reference_policy ?? "optional"}
@@ -121,6 +162,21 @@ export function RubricFields({
               })
             }
           />
+          <Choice
+            label={t("evidenceSource")}
+            value={dimension.evidence ?? "output"}
+            onChange={(evidence) =>
+              onChange({
+                ...value,
+                dimensions: dimensions.map((v, i) =>
+                  i === index ? { ...v, evidence: evidence as "output" | "trajectory" } : v,
+                ),
+              })
+            }
+          >
+            <option value="output">{t("evidenceOutput")}</option>
+            <option value="trajectory">{t("evidenceTrajectory")}</option>
+          </Choice>
           <Check
             label={t("evidenceRequired")}
             checked={dimension.evidence_required ?? false}
@@ -202,6 +258,7 @@ export function RubricFields({
                 name: "",
                 anchors: ["", "", "", "", ""],
                 evidence_required: false,
+                evidence: "output",
               },
             ],
           })

@@ -57,7 +57,8 @@ post-commit 阶段作为提示发生。
 - Auditor 只读。
 - Admin 管理全局资源与平台配置。
 - 跨 scope 查询关闭失败，通常返回未找到。
-- LLM 与集成 Secret 只使用版本化 `fernet_v2` 信封。
+- LLM Endpoint Secret 只使用版本化 `fernet_v2` 信封；集成凭据以 `SECRETS_KEK` 加密存于
+  `integration_secrets`（记录只保留 `secret://` 引用）。
 
 ## 核心 HTTP 契约
 

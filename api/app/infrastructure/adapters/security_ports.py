@@ -7,10 +7,8 @@ from typing import Any
 import jwt
 
 from app.application.ports.crypto import (
-    EncryptedMapping,
-    EncryptedValue,
+    CredentialClassifier,
     SecretCipherError,
-    SecretEnvelopePort,
     TokenCodecError,
     TokenCodecPort,
     TokenKind,
@@ -18,7 +16,7 @@ from app.application.ports.crypto import (
 )
 from app.infrastructure.security.api_key_cipher import ApiKeyCipherError
 from app.infrastructure.security.jwt_service import JwtService
-from app.infrastructure.security.secret_dict_cipher import encrypt_secret_dict, encrypt_url
+from app.infrastructure.security.secret_dict_cipher import _looks_secret, _url_has_sensitive_parts
 
 
 class JwtTokenCodecAdapter(TokenCodecPort):
@@ -70,14 +68,11 @@ class FernetVersionedSecretCipherAdapter(VersionedSecretCipher):
             raise SecretCipherError("secret cannot be decrypted") from exc
 
 
-class FernetSecretEnvelopeAdapter(SecretEnvelopePort):
-    def __init__(self, cipher: VersionedSecretCipher) -> None:
-        self._cipher = cipher
+class HeuristicCredentialClassifier(CredentialClassifier):
+    """Same key/URL heuristics the legacy Fernet columns used (secret_dict_cipher)."""
 
-    def encrypt_mapping(self, value: dict[str, Any] | None) -> EncryptedMapping:
-        encrypted, scheme = encrypt_secret_dict(value, self._cipher)
-        return EncryptedMapping(value=encrypted, scheme=scheme)
+    def is_credential(self, key: str, value: Any) -> bool:
+        return _looks_secret(key, value)
 
-    def encrypt_url(self, value: str | None) -> EncryptedValue:
-        encrypted, scheme = encrypt_url(value, self._cipher)
-        return EncryptedValue(value=encrypted, scheme=scheme)
+    def url_has_credentials(self, url: str) -> bool:
+        return _url_has_sensitive_parts(url)

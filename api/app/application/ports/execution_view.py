@@ -60,6 +60,22 @@ class ExecutionViewPort(Protocol):
     async def definition_availability(
         self, session: Any, scope: OwnerScope, run_id: UUID
     ) -> dict: ...
+    async def tool_exposure(self, session: Any, scope: OwnerScope, run_id: UUID) -> dict:
+        """Projected tool exposure rows and the newest exposure plan of one Run (P3-06)."""
+        ...
+
+    async def delegations(self, session: Any, scope: OwnerScope, run_id: UUID) -> list[dict]:
+        """Projected delegations of one parent Run with child statuses (P3-07)."""
+        ...
+
+    async def run_plan(self, session: Any, scope: OwnerScope, run_id: UUID) -> dict:
+        """The Run's recorded plan head and its recorded versions, oldest first (P3-08).
+
+        ``{"head": PlanHead JSON or None, "versions": [{digest, version,
+        created_from_round, recorded_at, body}], "truncated": older versions omitted}``.
+        """
+        ...
+
     async def capture_run(
         self, session: Any, scope: OwnerScope, run_id: UUID
     ) -> PlaybackBoundary: ...
@@ -91,6 +107,7 @@ class ExecutionViewPort(Protocol):
     async def first_replayable(
         self, session: Any, scope: OwnerScope, boundary: PlaybackBoundary
     ) -> PlaybackBoundary | None: ...
+    async def root_run_id(self, session: Any, scope: OwnerScope, run_id: UUID) -> UUID: ...
     async def capture_cohort(
         self, session: Any, scope: OwnerScope, filters: dict[str, Any], generation: str
     ) -> str: ...

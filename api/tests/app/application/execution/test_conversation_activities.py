@@ -18,6 +18,7 @@ from app.domain.models.inference import (
     ResolvedInferenceModel,
 )
 from app.domain.runtime_policy import ExecutionPolicy, ModelResiliencePolicy
+from app.domain.services.tools.untrusted import wrap_untrusted_text
 from tests.app.execution_test_support import run_execution_context_for
 
 
@@ -244,11 +245,19 @@ async def test_model_activity_rehydrates_history_and_governs_tool_intent() -> No
                 "requires_approval": True,
                 "risk_summary": "Write workspace file",
                 "approval_kind": "tool_effect",
+                # P3-06: round routing metadata (ToolDefinition defaults here)
+                "activity_type": "tool.call",
+                "concurrency_group": "none",
+                "effect": "read_only",
             }
         ],
         # 目录快照摘要随决策落库（D9）
         "catalog": {"tool_names": ["write_file"], "fingerprint": "catalog-fp-1"},
+        # P3-07: the fake provider reports no usage, so the cap is charged an estimate.
+        "usage_tokens": outcome.decision_data["usage_tokens"],
+        "usage_estimated": True,
     }
+    assert outcome.decision_data["usage_tokens"] > 0
     messages, schemas = client.calls[0]
     assert [message["role"] for message in messages] == [
         "system",
@@ -454,7 +463,10 @@ async def test_retrieval_activity_persists_citable_context() -> None:
                     "sources": [
                         {
                             "kind": "memory",
-                            "content": "<long_term_memory>fact</long_term_memory>",
+                            # P4-07: live memory recall is fenced.
+                            "content": wrap_untrusted_text(
+                                "<long_term_memory>fact</long_term_memory>"
+                            ),
                         },
                         {"kind": "knowledge_base", "content": "design"},
                     ],
@@ -540,3 +552,69 @@ async def test_model_call_reports_token_usage_progress_when_sink_present() -> No
             "message": "Model response complete",
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_p3_plan_required_override_restricts_the_model_calls_catalog() -> None:
+    """P3-08: under ``exposure_override=plan_required`` the write tool is not sent,
+    so the model's call to it is rejected like any unknown tool."""
+    from app.domain.services.tools.capability_policy import PLAN_KERNEL_STATE
+    from tests.app.application.execution.test_agent_v3_decisions import _contracted
+
+    class PlanCatalog(Catalog):
+        async def definitions(self, payload, context):
+            snapshot = await super().definitions(payload, context)
+            plan_write = _contracted("plan_write", PLAN_KERNEL_STATE, pack="plan")
+            return snapshot.model_copy(update={"definitions": (*snapshot.definitions, plan_write)})
+
+    client = Client()
+    handler = ModelCallActivityHandler(
+        objects=Objects(),
+        models=Models(),
+        tools=PlanCatalog(),
+        client_factory=lambda *args, **kwargs: client,
+    )
+    outcome = await handler.execute(
+        request(
+            "model.call",
+            input_payload={
+                "allow_tools": True,
+                "history_refs": [],
+                "round": 0,
+                "exposure_override": "plan_required",
+            },
+        ),
+        CONTEXT,
+    )
+    assert outcome.status == "failed"
+    assert outcome.failure_code == "MODEL_TOOL_CALL_INVALID"
+    _messages, schemas = client.calls[0]
+    assert [schema["function"]["name"] for schema in schemas] == ["plan_write"]
+
+
+@pytest.mark.asyncio
+async def test_p3_plan_required_override_is_off_without_plan_write_in_the_roster() -> None:
+    """Final review I2 safety net: a Run whose roster has no ``plan_write`` could
+    never plan, so the override does not restrict it (no read-only-forever Run)."""
+    client = Client()
+    handler = ModelCallActivityHandler(
+        objects=Objects(),
+        models=Models(),
+        tools=Catalog(),
+        client_factory=lambda *args, **kwargs: client,
+    )
+    outcome = await handler.execute(
+        request(
+            "model.call",
+            input_payload={
+                "allow_tools": True,
+                "history_refs": [],
+                "round": 0,
+                "exposure_override": "plan_required",
+            },
+        ),
+        CONTEXT,
+    )
+    assert outcome.status == "succeeded"
+    _messages, schemas = client.calls[0]
+    assert [schema["function"]["name"] for schema in schemas] == ["write_file"]

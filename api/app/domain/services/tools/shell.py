@@ -3,6 +3,7 @@ from app.domain.models.tool_result import ToolResult
 
 from .base import BaseTool, tool
 from .capability_policy import SHELL_INTERACTIVE
+from .untrusted import fence_untrusted_tool_result
 
 
 class ShellTool(BaseTool):
@@ -57,7 +58,7 @@ class ShellTool(BaseTool):
         self._inflight_sessions.add(session_id)
         result = await self.sandbox.exec_command(session_id, exec_dir, command)
         self._inflight_sessions.discard(session_id)
-        return result
+        return fence_untrusted_tool_result(result, fields=True)
 
     @tool(
         name="shell_read_output",
@@ -73,7 +74,9 @@ class ShellTool(BaseTool):
     )
     async def shell_read_output(self, session_id: str) -> ToolResult:
         """根据会话id查看Shell会话内容"""
-        return await self.sandbox.read_shell_output(session_id)
+        return fence_untrusted_tool_result(
+            await self.sandbox.read_shell_output(session_id), fields=True
+        )
 
     @tool(
         name="shell_wait_process",
@@ -96,7 +99,7 @@ class ShellTool(BaseTool):
         self._inflight_sessions.add(session_id)
         result = await self.sandbox.wait_process(session_id, seconds)
         self._inflight_sessions.discard(session_id)
-        return result
+        return fence_untrusted_tool_result(result, fields=True)
 
     @tool(
         name="shell_write_input",
@@ -125,7 +128,9 @@ class ShellTool(BaseTool):
         press_enter: str,
     ) -> ToolResult:
         """向指定shell会话正在运行的进程写入输入"""
-        return await self.sandbox.write_shell_input(session_id, input_text, press_enter)
+        return fence_untrusted_tool_result(
+            await self.sandbox.write_shell_input(session_id, input_text, press_enter), fields=True
+        )
 
     @tool(
         name="shell_kill_process",
@@ -141,4 +146,4 @@ class ShellTool(BaseTool):
     )
     async def shell_kill_process(self, session_id: str) -> ToolResult:
         """在指定Shell会话中终止正在运行的进程"""
-        return await self.sandbox.kill_process(session_id)
+        return fence_untrusted_tool_result(await self.sandbox.kill_process(session_id), fields=True)

@@ -80,6 +80,11 @@ class _Write(BaseTool):
 
 
 async def _setup(pack):
+    *setup, _ = await _setup_with_call(pack)
+    return tuple(setup)
+
+
+async def _setup_with_call(pack):
     context = ActivityContext(
         worker_id="worker",
         claim_generation=1,
@@ -143,10 +148,20 @@ async def _setup(pack):
             "input_payload": {
                 "tool_call": {key: call[key] for key in ("call_id", "name", "arguments")},
                 "subject": call["subject"],
+                # The frozen policy verdict travels with the intent (planner payload).
+                "policy_decision": call["policy_decision"],
             },
         }
     )
-    return context, uow, catalog, built, objects, request
+    return context, uow, catalog, built, objects, request, call
+
+
+@pytest.mark.asyncio
+async def test_p3_frozen_call_carries_recovery_safe_only_for_native_safe_contracts():
+    *_, native = await _setup_with_call(_Read())
+    *_, manual = await _setup_with_call(_Write())
+    assert native["recovery_safe"] is True
+    assert manual["recovery_safe"] is False
 
 
 @pytest.mark.asyncio
@@ -367,7 +382,7 @@ async def test_feedback_precedes_exact_preview_and_aggregate_binds_the_approved_
         selected, run_execution_context(selected), outcomes={model_id: data}, now=NOW
     )
     assert preview.command_type == "RequestApproval"
-    assert preview.command_schema_version == 2
+    assert preview.command_schema_version == 3
     assert preview.payload["approval_kind"] == "tool_effect"
     assert json.loads(preview.payload["public_preview"]["arguments_json"])["choice"] == "production"
     assert preview.payload["subject"]["arguments_digest"] == digest(
@@ -412,7 +427,7 @@ async def test_feedback_precedes_exact_preview_and_aggregate_binds_the_approved_
     activity = next_command(
         approved, run_execution_context(approved), outcomes={model_id: data}, now=NOW
     )
-    assert activity.command_schema_version == 4
+    assert activity.command_schema_version == 5
     assert activity.payload["input_payload"]["tool_call"]["arguments"] == {
         "key": "original",
         "choice": "production",

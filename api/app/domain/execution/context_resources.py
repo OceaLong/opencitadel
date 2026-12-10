@@ -80,9 +80,71 @@ class ContextSkillEvidence(DefinitionValue):
     rendered: str = Field(max_length=262144)
 
 
+# Mirrors app.domain.models.session.MAX_SKILL_BINDINGS (no model import here).
+_MAX_SKILL_BINDINGS = 16
+
+
+class ContextSkillCatalogEntry(DefinitionValue):
+    """One loadable (non-primary) skill frozen at admission: metadata only (P3-11)."""
+
+    skill_id: str = Field(min_length=1, max_length=255)
+    name: str = Field(max_length=255)
+    # ``render_metadata`` text as listed in the platform instructions.
+    rendered: str = Field(max_length=16384)
+
+
+def skill_catalog_entry(skill):
+    """A skill's loadable-catalog entry (its ``render_metadata`` listing)."""
+    from app.domain.services.skills.skill_loader import render_metadata
+
+    return ContextSkillCatalogEntry(
+        skill_id=skill.id, name=skill.name, rendered=render_metadata(skill)
+    )
+
+
+def loadable_skill_ids(payload):
+    """The Run input's loadable (non-primary) skill ids, validated (P3-11)."""
+    ids = payload.get("skill_bindings")
+    if ids is None:
+        return ()
+    if (
+        not isinstance(ids, list)
+        or not 0 < len(ids) <= _MAX_SKILL_BINDINGS
+        # Skill ids enter ``skill:`` source ids, so they cannot contain ``:``.
+        or any(not isinstance(item, str) or not item or ":" in item for item in ids)
+        or len(set(ids)) != len(ids)
+        or payload.get("skill_id") in ids
+    ):
+        raise ValueError("CONTEXT_RESOURCE_IDENTITY_CONFLICT")
+    return tuple(ids)
+
+
+def skill_catalog(payload):
+    """The frozen loadable-skill catalog of a Run input, in binding order (P3-11)."""
+    loadable = loadable_skill_ids(payload)
+    raw = payload.get("_context_skill_catalog")
+    if not loadable:
+        if raw is not None:
+            raise ValueError("CONTEXT_RESOURCE_IDENTITY_CONFLICT")
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("CONTEXT_RESOURCE_IDENTITY_CONFLICT")  # noqa: TRY004 - typed context failure
+    entries = tuple(ContextSkillCatalogEntry.model_validate(item) for item in raw)
+    if tuple(entry.skill_id for entry in entries) != loadable:
+        raise ValueError("CONTEXT_RESOURCE_IDENTITY_CONFLICT")
+    return entries
+
+
 def skill_content_digest(skill):
     # Include tool restrictions and ownership as well as rendered instructions.
-    return context_digest(skill.model_dump(mode="json", exclude={"created_at", "updated_at"}))
+    value = skill.model_dump(mode="json", exclude={"created_at", "updated_at"})
+    # SKILL.md interop fields (P3-11) enter only when set, so a skill without
+    # them keeps the digest it had before they existed.
+    if value.get("metadata") == {}:
+        value.pop("metadata")
+    if value.get("license") is None:
+        value.pop("license", None)
+    return context_digest(value)
 
 
 class ContextFileEvidence(DefinitionValue):

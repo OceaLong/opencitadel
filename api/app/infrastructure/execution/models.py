@@ -14,6 +14,8 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    Numeric,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -597,6 +599,8 @@ class ExecutionRunProjectionORM(Base):
     # decision worker once a decision round found nothing to do (disarm).
     wait_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
     active_activity_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    # len(state.pending_approvals): undecided approvals, batched or single.
+    pending_approval_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     decision_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     parent_run_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
     correlation_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
@@ -776,6 +780,10 @@ class ExecutionActivityProjectionORM(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     terminal_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # GenAI span facts (phase 5): call start of the current attempt and the
+    # tool invocation the request carried; terminal events carry neither.
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    invocation_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
 
 
 class ExecutionApprovalProjectionORM(Base):
@@ -785,7 +793,8 @@ class ExecutionApprovalProjectionORM(Base):
     __table_args__ = (
         _owner_scope_constraint("execution_approval_projection"),
         CheckConstraint(
-            "status IN ('pending', 'approved', 'rejected', 'cancelled', 'expired')",
+            "status IN ('pending', 'approved', 'rejected', 'declined_with_feedback', "
+            "'cancelled', 'expired')",
             name="ck_execution_approval_projection_status",
         ),
         Index(
@@ -807,6 +816,7 @@ class ExecutionApprovalProjectionORM(Base):
             "requested_at",
             postgresql_where=text("team_id IS NOT NULL"),
         ),
+        Index("ix_execution_approval_projection_batch", "batch_id"),
     )
 
     approval_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
@@ -827,13 +837,84 @@ class ExecutionApprovalProjectionORM(Base):
     decision_event_position: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Approval batch (P3-02): every subject of one ApprovalBatchRequested
+    # shares its batch_id; single approvals leave it NULL.
+    batch_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+    # Lineage of the requesting Run; delegation_id stays NULL until delegated
+    # child Runs carry one in their semantic payload.
+    root_run_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+    parent_run_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+    delegation_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+    # Tool invocation the approved subject binds (from the private subject).
+    invocation_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+    # Frozen PolicyDecision the approval was requested under (Phase 4, 0054);
+    # NULL on approvals requested before it was recorded.
+    tier: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    self_approval_permitted: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # T2 quorum (Phase 4, 0055): approvals the request needs, and the user ids
+    # of the approvals counted so far while it is pending. NULL on rows
+    # projected before they were recorded (one approval, no votes).
+    quorum_required: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    quorum_approvers: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    # Approval card (Phase 4, 0057), frozen on the request: the policy ids the
+    # PolicyDecision matched, and the integration credential scopes the call
+    # would use ([{integration_name, scope}] -- names only, never values).
+    # NULL on rows projected before they were recorded.
+    matched_policy_ids: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    credential_scopes: Mapped[list[dict[str, str]] | None] = mapped_column(JSONB, nullable=True)
+    # Tool preview frozen on the request (Phase 4, 0060): ready /
+    # preview_unavailable / none, and the sanitized summary (<= 2048 chars) of a
+    # ready preview. NULL on rows projected before they were recorded (none).
+    preview_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    preview_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class ExecutionApprovalAuditOutboxORM(Base):
+    """Approval-decision audit entries awaiting delivery into ``audit_logs`` (Phase 4).
+
+    The API writes one row in the transaction that writes the decision command
+    (``dedupe_key`` = that command's id, so a retried command adds nothing);
+    the kernel delivers it into the audit chain, using ``outbox_id`` as the
+    audit row id and marking the row delivered in the same transaction.
+    """
+
+    __tablename__ = "execution_approval_audit_outbox"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_execution_approval_audit_outbox_dedupe_key"),
+        _owner_scope_constraint("execution_approval_audit_outbox"),
+        Index(
+            "ix_execution_approval_audit_outbox_pending",
+            "created_at",
+            postgresql_where=text("delivered_at IS NULL AND parked_at IS NULL"),
+        ),
+    )
+
+    outbox_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    run_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    # The audit entry: actor, action, resource and metadata (no tool arguments,
+    # no reviewer feedback text).
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    owner_user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    team_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    last_error: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Backoff after a failed delivery (NULL: due now), and when the row was
+    # parked after too many failures (kept undelivered, no longer retried).
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    parked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 __all__ = [
     "ExecutionActivityProjectionORM",
     "ExecutionActivityTaskORM",
+    "ExecutionApprovalAuditOutboxORM",
     "ExecutionApprovalProjectionORM",
     "ExecutionCommandInboxORM",
+    "ExecutionDelegatedGrantORM",
+    "ExecutionDelegationORM",
     "ExecutionEventORM",
     "ExecutionOutboxORM",
     "ExecutionPoisonedRunORM",
@@ -841,11 +922,13 @@ __all__ = [
     "ExecutionProjectorCheckpointORM",
     "ExecutionPublicEventORM",
     "ExecutionResourceBuildProjectionORM",
+    "ExecutionRunPrincipalORM",
     "ExecutionRunProjectionORM",
     "ExecutionScheduledCommandORM",
     "ExecutionScopeHeadORM",
     "ExecutionSnapshotORM",
     "ExecutionStreamOwnerORM",
+    "ExecutionToolExposureORM",
 ]
 
 
@@ -861,3 +944,226 @@ class ExecutionRecoveryRequestORM(Base):
     result: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ExecutionToolExposureORM(Base):
+    """Rebuildable projection of the tools each Run exposed (P3-06).
+
+    One row per (Run, tool): ``core`` from the round's exposure plan, ``search``
+    from ``ToolExposureChanged``; ``round_index`` is the first round that
+    exposed it. Frozen as explicit DDL in 0061tool_exposure.
+    """
+
+    __tablename__ = "execution_tool_exposure"
+    __table_args__ = (
+        _owner_scope_constraint("execution_tool_exposure"),
+        CheckConstraint(
+            "source IN ('core', 'search')",
+            name="ck_execution_tool_exposure_source",
+        ),
+        CheckConstraint("round_index >= 0", name="ck_execution_tool_exposure_round"),
+        Index("ix_execution_tool_exposure_owner_user_id", "owner_user_id"),
+        Index("ix_execution_tool_exposure_team_id", "team_id"),
+    )
+
+    run_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
+    tool_name: Mapped[str] = mapped_column(String(255), primary_key=True)
+    round_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    owner_user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    team_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class ExecutionRunPrincipalORM(Base):
+    """A Run's ``agent:{run_id}`` principal, created at admission (P4-05).
+
+    Frozen as explicit DDL in 0062run_principals_grants. Owner-scoped RLS like
+    every execution root table.
+    """
+
+    __tablename__ = "execution_run_principals"
+    __table_args__ = (
+        _owner_scope_constraint("execution_run_principals"),
+        CheckConstraint("depth >= 0", name="ck_execution_run_principals_depth"),
+        Index("ix_execution_run_principals_owner_user_id", "owner_user_id"),
+        Index("ix_execution_run_principals_team_id", "team_id"),
+    )
+
+    run_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
+    principal_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    requester_user_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    purpose: Mapped[str] = mapped_column(String(32), nullable=False)
+    definition_pin_digest: Mapped[str] = mapped_column(String(128), nullable=False)
+    depth: Mapped[int] = mapped_column(Integer, nullable=False)
+    external_ids: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    owner_user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    team_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class ExecutionDelegatedGrantORM(Base):
+    """The scoped, expiring grant a requester issued a Run (P4-05).
+
+    ``digest`` is the canonical grant digest (it enters the Run's
+    authorization epoch); only ``revoked_at`` / ``revoked_reason`` ever change.
+    Frozen as explicit DDL in 0062run_principals_grants.
+    """
+
+    __tablename__ = "execution_delegated_grants"
+    __table_args__ = (
+        _owner_scope_constraint("execution_delegated_grants"),
+        CheckConstraint("epoch >= 1", name="ck_execution_delegated_grants_epoch"),
+        UniqueConstraint("run_id", "epoch", name="uq_execution_delegated_grants_run_epoch"),
+        Index("ix_execution_delegated_grants_owner_user_id", "owner_user_id"),
+        Index("ix_execution_delegated_grants_team_id", "team_id"),
+    )
+
+    grant_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
+    run_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("execution_run_principals.run_id"),
+        nullable=False,
+    )
+    tools: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    kb_versions: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    integrations: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    budget: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    issuer_user_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    team_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class ExecutionDelegationORM(Base):
+    """Rebuildable projection of a parent Run's delegations (P3-07).
+
+    One row per ``delegation_id`` from ``DelegationStarted`` /
+    ``DelegationCompleted`` / ``DelegationFailed`` (``unknown`` from the
+    delegating activity's ``ActivityOutcomeUnknown``); ``brief`` is the
+    delegate call's public brief. Frozen as explicit DDL in 0064delegations.
+    """
+
+    __tablename__ = "execution_delegations"
+    __table_args__ = (
+        _owner_scope_constraint("execution_delegations"),
+        CheckConstraint(
+            "status IN ('started', 'completed', 'failed', 'unknown')",
+            name="ck_execution_delegations_status",
+        ),
+        CheckConstraint(
+            "budget_fraction > 0 AND budget_fraction <= 1",
+            name="ck_execution_delegations_budget_fraction",
+        ),
+        Index("ix_execution_delegations_parent_run_id", "parent_run_id"),
+        Index("ix_execution_delegations_root_run_id", "root_run_id"),
+        Index("ix_execution_delegations_child_run_id", "child_run_id"),
+        Index("ix_execution_delegations_owner_user_id", "owner_user_id"),
+        Index("ix_execution_delegations_team_id", "team_id"),
+    )
+
+    delegation_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
+    root_run_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    parent_run_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    child_run_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    invocation_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    activity_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    brief: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    budget_fraction: Mapped[Any] = mapped_column(Numeric(4, 3), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failure_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # A replayed evaluation Run's delegation: served from its recording, no child.
+    replayed: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    owner_user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    team_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class ExecutionRunPlanORM(Base):
+    """Content-addressed ``RunPlan`` versions of a Run (P3-08).
+
+    One immutable row per ``digest``; a repeated put of the same version is a
+    no-op (``activity_id`` keeps the first call that stored it). Written by the plan tools (kernel role), read by them and by the
+    API role. Frozen as explicit DDL in 0065run_plans.
+    """
+
+    __tablename__ = "execution_run_plans"
+    __table_args__ = (
+        _owner_scope_constraint("execution_run_plans"),
+        CheckConstraint("version >= 1", name="ck_execution_run_plans_version"),
+        CheckConstraint("created_from_round >= 0", name="ck_execution_run_plans_round"),
+        Index("ix_execution_run_plans_run_id_version", "run_id", "version"),
+        Index("ix_execution_run_plans_run_id_activity_id", "run_id", "activity_id"),
+        Index("ix_execution_run_plans_owner_user_id", "owner_user_id"),
+        Index("ix_execution_run_plans_team_id", "team_id"),
+    )
+
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    plan_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_from_round: Mapped[int] = mapped_column(Integer, nullable=False)
+    # The plan call (Activity) that stored this version first.
+    activity_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    body: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    owner_user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    team_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class ExecutionMcpInputRequestORM(Base):
+    """Server-initiated MCP input requests (elicitation) of a tool invocation (P3-10).
+
+    One row per request, bound to its Run, invocation, Activity and MCP server.
+    The kernel role inserts it ``pending`` and marks it ``expired``; the API
+    role records the requester's answer (``answered``). Not a projection and
+    never rebuilt from events. Frozen as explicit DDL in 0066mcp_input_requests.
+    """
+
+    __tablename__ = "execution_mcp_input_requests"
+    __table_args__ = (
+        _owner_scope_constraint("execution_mcp_input_requests"),
+        CheckConstraint(
+            "status IN ('pending', 'answered', 'expired')",
+            name="ck_execution_mcp_input_requests_status",
+        ),
+        CheckConstraint("kind = 'elicitation'", name="ck_execution_mcp_input_requests_kind"),
+        CheckConstraint(
+            "(status = 'answered') = (answer IS NOT NULL AND answered_at IS NOT NULL)",
+            name="ck_execution_mcp_input_requests_answer",
+        ),
+        Index("ix_execution_mcp_input_requests_run_id_status", "run_id", "status", "created_at"),
+        Index("ix_execution_mcp_input_requests_invocation_id", "invocation_id"),
+        Index("ix_execution_mcp_input_requests_owner_user_id", "owner_user_id"),
+        Index("ix_execution_mcp_input_requests_team_id", "team_id"),
+    )
+
+    request_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
+    run_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    invocation_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    activity_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    # The integration's MCP server name the request came from (the answer goes
+    # back only to that server's session).
+    server_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    # Sanitized (redacted, bounded) display text and schema.
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    requested_schema: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    answer: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    answered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    answered_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    team_id: Mapped[str | None] = mapped_column(String(255), nullable=True)

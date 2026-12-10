@@ -23,7 +23,7 @@ def test_greenfield_schema_is_the_single_root() -> None:
     assert revision is not None
     assert revision.down_revision is None
     assert script.get_bases() == ["0001greenfield"]
-    assert script.get_heads() == ["0045execution_object_retention"]
+    assert script.get_heads() == ["0070delegated_usage_summary"]
     chain = list(script.walk_revisions())
     assert chain[-1].revision == "0001greenfield"
     assert all(newer.down_revision == older.revision for newer, older in pairwise(chain))
@@ -76,6 +76,31 @@ def test_greenfield_schema_is_the_single_root() -> None:
         "0043context_content_dependencies.py",
         "0044definition_management.py",
         "0045execution_object_retention.py",
+        "0046observability_projection.py",
+        "0047usage_fact_latency.py",
+        "0048round_batches.py",
+        "0049evaluation_trajectories.py",
+        "0050replay_settlements.py",
+        "0051cedar_policy_revisions.py",
+        "0052evaluation_pairwise.py",
+        "0053patrol_remediation_policy.py",
+        "0054approver_groups.py",
+        "0055approval_quorum.py",
+        "0056approver_groups_kernel_read.py",
+        "0057approval_audit_outbox.py",
+        "0058service_api_key_scopes.py",
+        "0059integration_secrets.py",
+        "0060approval_preview_fields.py",
+        "0061tool_exposure.py",
+        "0062run_principals_grants.py",
+        "0063run_grant_claims.py",
+        "0064delegations.py",
+        "0065run_plans.py",
+        "0066mcp_input_requests.py",
+        "0067evidence_sign_keys_anchors.py",
+        "0068mcp_negotiation.py",
+        "0069session_skill_bindings.py",
+        "0070delegated_usage_summary.py",
     ]
 
 
@@ -162,6 +187,10 @@ def test_runtime_policy_tables_replace_app_config_tables() -> None:
     assert {"app_configs", "app_config_revisions"}.isdisjoint(tables)
     assert tables["execution_policy_revisions"].c.digest.unique is not True
     assert tables["operations_policy_revisions"].c.digest.unique is not True
+    cedar = tables["runtime_policy_cedar_revisions"]
+    assert cedar.c.digest.unique is True
+    assert cedar.c.sequence.unique is True
+    assert "runtime_policy_cedar_revisions" in tenant_rls.POLICY_ROOT_TABLES
     assert tables["runtime_policy_heads"].c.id.primary_key is True
     assert tables["runtime_policy_heads"].c.version.nullable is False
 
@@ -224,3 +253,32 @@ def test_export_forward_tables_are_not_pulled_into_initial_create_all():
         }
         & set(model_metadata.tables)
     )
+
+
+def test_integration_secrets_metadata_matches_the_frozen_0059_shape():
+    import importlib.util
+
+    from sqlalchemy.dialects import postgresql
+
+    spec = importlib.util.spec_from_file_location(
+        "migration_0059", Path("alembic/versions/0059integration_secrets.py")
+    )
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    table = model_metadata.tables["integration_secrets"]
+    information_schema = {
+        "UUID": "uuid",
+        "VARCHAR(255)": "character varying",
+        "TEXT": "text",
+        "BYTEA": "bytea",
+        "TIMESTAMP WITH TIME ZONE": "timestamp with time zone",
+    }
+    for frozen_table, frozen in (
+        (table, migration.COLUMNS),
+        (model_metadata.tables["integration_secret_keks"], migration.KEK_COLUMNS),
+    ):
+        assert {
+            column.name: information_schema[column.type.compile(dialect=postgresql.dialect())]
+            for column in frozen_table.columns
+        } == frozen
+    assert "integration_secrets" in PRIVATE_ROOT_TABLES

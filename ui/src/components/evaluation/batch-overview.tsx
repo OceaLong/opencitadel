@@ -24,6 +24,9 @@ export function BatchOverview({ id, access }: { id: string; access: EvaluationAc
   const [batch, setBatch] = useState<S["BatchView"] | null>(null);
   const [environments, setEnvironments] = useState<S["BatchEnvironmentPage"] | null>(null);
   const [summary, setSummary] = useState<S["SummaryPage"] | null>(null);
+  const [pairwise, setPairwise] = useState<S["PairwisePage"] | null>(null);
+  const [pairwiseMode, setPairwiseMode] = useState<boolean | null>(null);
+  const [pairwiseFailed, setPairwiseFailed] = useState(false);
   const [rubricFilter, setRubricFilter] = useState("");
   const [rubricDraft, setRubricDraft] = useState("");
   const [source, setSource] = useState("model");
@@ -124,6 +127,41 @@ export function BatchOverview({ id, access }: { id: string; access: EvaluationAc
     refresh();
   }, [refresh, cancelRead, filterKey]);
   useEvaluationFeed(access, id, refresh);
+  // Pairwise reads are independent of the overview: a pointwise rubric never asks
+  // for them, and a failure stays local to the pairwise panel.
+  const summaryRubric = summary?.rubric_id;
+  const summaryRevision = summary?.evaluation_revision;
+  const workspaceId = access.workspaceId;
+  useEffect(() => {
+    if (!summaryRubric) return;
+    const abort = new AbortController();
+    evaluationApi
+      .version("rubrics", summaryRubric, { workspaceId, signal: abort.signal })
+      .then((version) => {
+        // Stored rubrics omit the default judge_mode; read it with the pointwise fallback.
+        const mode = "judge_mode" in version ? (version.judge_mode ?? "pointwise") : "pointwise";
+        if (!abort.signal.aborted) setPairwiseMode(mode === "pairwise");
+      })
+      .catch(() => {
+        if (!abort.signal.aborted) setPairwiseMode(null);
+      });
+    return () => abort.abort();
+  }, [summaryRubric, workspaceId]);
+  useEffect(() => {
+    if (!pairwiseMode || summaryRevision === undefined) return;
+    const abort = new AbortController();
+    evaluationApi
+      .pairwise(id, { workspaceId, signal: abort.signal })
+      .then((page) => {
+        if (abort.signal.aborted) return;
+        setPairwise(page);
+        setPairwiseFailed(false);
+      })
+      .catch(() => {
+        if (!abort.signal.aborted) setPairwiseFailed(true);
+      });
+    return () => abort.abort();
+  }, [id, pairwiseMode, summaryRevision, workspaceId]);
   const scoreCut = pin ?? summary?.evaluation_revision;
   useEffect(() => {
     if (!selected || scoreCut === undefined) return;
@@ -189,6 +227,10 @@ export function BatchOverview({ id, access }: { id: string; access: EvaluationAc
     summary?.selected_result?.id === selected
       ? summary.selected_result
       : summary?.items.find((row) => row.id === selected);
+  const showPairwise = pairwiseMode === true;
+  const configLabel = (configId: string) => configs.get(configId) ?? configId;
+  const percent = (value: number | null) =>
+    value === null ? t("pairwiseRateUnavailable") : `${(value * 100).toFixed(1)}%`;
   const changed = (value: S["ReviewReceipt"]) => {
     setReceipt(value);
     refresh();
@@ -477,6 +519,44 @@ export function BatchOverview({ id, access }: { id: string; access: EvaluationAc
               );
             })}
           </dl>
+          {showPairwise && (
+            <section aria-label={t("pairwiseTitle")} className="space-y-2">
+              <h2 className="text-lg font-semibold">{t("pairwiseTitle")}</h2>
+              {pairwiseFailed && (
+                <p role="status" className="text-destructive text-sm">
+                  {t("pairwiseUnavailable")}
+                </p>
+              )}
+              {pairwise && pairwise.pairs.length > 0 ? (
+                <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {pairwise.pairs.map((pair) => (
+                    <div
+                      key={`${pair.config_a}:${pair.config_b}`}
+                      data-pair={`${pair.config_a}:${pair.config_b}`}
+                      className="rounded border p-3 break-words"
+                    >
+                      <dt>
+                        {configLabel(pair.config_a)} {t("pairwiseVersus")}{" "}
+                        {configLabel(pair.config_b)}
+                      </dt>
+                      <dd>
+                        {t("pairwiseWinRate")}: {percent(pair.rate)} · {t("pairwiseInterval")}:{" "}
+                        {percent(pair.ci_low)} – {percent(pair.ci_high)}
+                      </dd>
+                      <dd>
+                        {t("pairwiseRecord")}: {pair.wins} / {pair.losses} / {pair.ties}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : (
+                !pairwiseFailed && (
+                  <p className="text-muted-foreground text-sm">{t("pairwiseNoResults")}</p>
+                )
+              )}
+              <p className="text-muted-foreground text-sm">{t("pairwiseTieNote")}</p>
+            </section>
+          )}
           <div className="space-y-1 text-sm">
             {summary.allocations.map((a, index) => (
               <p key={a.intent_id ?? index}>

@@ -20,6 +20,7 @@ def build_execution_content_service(
             session_factory=resources.postgres.session_factory, authorization=authorization
         ),
         cursor_secret=secret,
+        trace_url_template=settings.otel_trace_url_template,
     )
     return ExecutionContentService(
         lambda: uow_factory(authorization_context=authorization),
@@ -41,6 +42,7 @@ def build_execution_view_service(
             session_factory=resources.postgres.session_factory, authorization=authorization
         ),
         cursor_secret=secret,
+        trace_url_template=settings.otel_trace_url_template,
     )
 
 

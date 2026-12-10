@@ -13,6 +13,11 @@ CONTEXT_PREPARE = "context.prepare"
 CONTEXT_COMPACT = "context.compact"
 TOOL_CALL = "tool.call"
 TOOL_INTENT_REFRESH = "tool.intent_refresh"
+# Phase 4: read-only dry run of an approval-gated call (before RequestApproval).
+TOOL_PREVIEW = "tool.preview"
+# Phase 4 (P4-07): read-only external injection classification of a prepared
+# context; contextual like context.prepare (declared by definitions that run it).
+SAFETY_CLASSIFY = "safety.classify"
 KNOWLEDGE_BUILD = "knowledge.build"
 CHILD_RUN_START = "child_run.start"
 PATROL_EXECUTE = "patrol.execute"
@@ -25,6 +30,7 @@ ALL_ACTIVITY_TYPES: frozenset[str] = frozenset(
         MODEL_CALL,
         TOOL_CALL,
         TOOL_INTENT_REFRESH,
+        TOOL_PREVIEW,
         KNOWLEDGE_BUILD,
         CHILD_RUN_START,
         PATROL_EXECUTE,
@@ -42,6 +48,8 @@ __all__ = [
     "PATROL_VALIDATE",
     "REMEDIATION_EXECUTE",
     "RETRIEVAL_SEARCH",
+    "SAFETY_CLASSIFY",
     "TOOL_CALL",
     "TOOL_INTENT_REFRESH",
+    "TOOL_PREVIEW",
 ]

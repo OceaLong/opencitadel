@@ -3,6 +3,7 @@
 
 import json
 import resource
+import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from time import perf_counter_ns, process_time_ns
@@ -20,7 +21,10 @@ from app.application.execution.activities.context_prepare import ContextPrepareA
 from app.application.execution.activities.model_call import ModelCallActivityHandler
 from app.application.execution.activity_inputs import ActivityObjectStore
 from app.application.execution.activity_registry import ActivityRegistry
-from app.application.execution.activity_worker import ActivityWorker
+from app.application.execution.activity_worker import (
+    DEFAULT_ACTIVITY_MAX_CONCURRENCY,
+    ActivityWorker,
+)
 from app.application.execution.context_compaction import summary_activity_key
 from app.application.execution.context_compiler import compile_context
 from app.application.execution.decisions.base import activity_identity
@@ -60,7 +64,7 @@ from app.infrastructure.repositories.db_evaluation_budget_policy_repository impo
 from app.infrastructure.security.api_key_cipher import ApiKeyCipher
 from core.config import load_deployment_settings
 from tests.app.alembic.test_execution_view_migration import isolated_database
-from tests.app.application.execution.test_context_compiler import source
+from tests.app.application.execution.test_context_compiler import identity_handles, source
 from tests.app.application.execution.test_context_objects import Storage
 from tests.app.application.services.test_execution_usage_postgres import fresh_f07_database
 from tests.app.execution_test_support import authenticated_session_factory
@@ -78,6 +82,50 @@ from tests.app.infrastructure.repositories.test_evaluation_execution_slots impor
 )
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("fresh_f07_database")]
+
+
+def anthropic_texts(wire):
+    """One pseudo message per text block: merged native turns keep each original text."""
+    return [
+        {"role": message["role"], "content": block["text"]}
+        for message in wire["messages"]
+        for block in (
+            message["content"]
+            if isinstance(message["content"], list)
+            else [{"type": "text", "text": message["content"]}]
+        )
+        if block.get("type") == "text"
+    ]
+
+
+# Which preparation step a storage read serves, by the innermost known frame.
+_READ_CATEGORIES = (
+    ("ready_manifests", "manifest"),
+    ("publish_completed", "checkpoint_publish"),
+    ("context_effect_notes", "effect_notes"),
+    ("completed_summaries", "summaries"),
+    ("context_checkpoints", "checkpoints"),
+    ("postgres_context_checkpoint", "checkpoints"),
+    ("context_reasoning_sources", "reasoning"),
+    ("context_round_results", "history"),
+    ("context_activity_sources", "history"),
+    ("context_original_reader", "originals"),
+    ("context_original_lookup", "originals"),
+    ("context_file_authority", "attachments"),
+    ("context_source_reader", "session_history"),
+    ("context_session_effects", "effect_notes"),
+)
+
+
+def _read_category():
+    frame = sys._getframe(1)
+    while frame is not None:
+        name, path = frame.f_code.co_name, frame.f_code.co_filename
+        for marker, category in _READ_CATEGORIES:
+            if marker in path or marker == name:
+                return category
+        frame = frame.f_back
+    return "other"
 
 
 @pytest.fixture
@@ -168,15 +216,17 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
             initial_definition_heads,
         )
 
-        definitions = build_code_definitions()
+        released = build_code_definitions()
         definition = next(
-            item for item in initial_definition_heads(definitions) if item.family == snapshot.family
+            item for item in initial_definition_heads(released) if item.family == snapshot.family
         )
         policy = definition.context_policy
         definitions = DefinitionRegistry()
+        # The released planner for this exact pin (v3 Agent: declared round
+        # batches), not the family's legacy planner.
         definitions.register(
             definition,
-            planner=DECISION_PLANNERS[definition.family].planner,
+            planner=released.resolve(definition.pin).planner,
             compiler=compile_context,
         )
     storage = Storage()
@@ -245,6 +295,7 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
         candidates=context_profiles(candidates, output_tokens=8192),
         summary_candidates=context_profiles(summary_candidates, output_tokens=1024),
         sources=sources,
+        handles=identity_handles(sources),
     )
     plan = compile_context(
         pin=inputs.pin,
@@ -253,6 +304,7 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
         candidates=inputs.candidates,
         summary_candidates=inputs.summary_candidates,
         sources=sources,
+        handles=identity_handles(sources),
     )
     assert plan.status == ("ready" if options.get("ready") else "needs_compaction")
     checks = SimpleNamespace(revoked=False, invalid=False, revoke_in_uow=False, count=0)
@@ -391,14 +443,13 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
                 return built
 
             catalog._build = build_with_knowledge
-        original_source = f"input:{binding.run_id}" if reader else None
+        # The model names sources by their Run-independent handles: the current
+        # task, the first collection message, round 0's first tool call.
+        original_source = "task" if reader else None
         if options.get("read_collection"):
-            original_source = f"collection:{binding.run_id}:0000"
+            original_source = "history:0"
         if options.get("read_early_tool"):
-            first_tool = activity_identity(
-                SimpleNamespace(run_id=binding.run_id, retry_generation=0), "tool:0:0:read-0-0"
-            )
-            original_source = f"activity:{first_tool}:0"
+            original_source = "tool:0.0"
         responses = ModelResponses(
             automatic,
             original_source=original_source,
@@ -434,13 +485,19 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
             if not ordinary:
                 assert demand["batch_id"] == str(binding.namespace_id)
         sends.append(wire)
+        if options.get("anthropic_thinking"):
+            answer = responses.anthropic(wire)
+            # A factory may answer like the provider would, including a 400.
+            if isinstance(answer, httpx.Response):
+                return answer
+            return httpx.Response(200, json=answer)
         if options.get("summary_transport_timeout"):
             raise httpx.ReadTimeout("owned summary response timeout", request=request)
         if options.get("fallback_before_first_chunk"):
             if wire["model"] == "claude-haiku-4-5-20251001":
                 if wire["max_tokens"] == 1024:
                     content = responses.message(
-                        {"max_completion_tokens": 1024, "messages": wire["messages"]}
+                        {"max_completion_tokens": 1024, "messages": anthropic_texts(wire)}
                     )["content"]
                 else:
                     assert wire["max_tokens"] == 4096
@@ -532,7 +589,13 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
         if model.provider.value == "anthropic":
             from app.infrastructure.external.llm.anthropic_llm import AnthropicLLM
 
-            adapter = AnthropicLLM(model)
+            # The typed thinking budget applies to prepared-context calls only.
+            adapter = AnthropicLLM(
+                model,
+                thinking_enabled=bool(
+                    kwargs.get("thinking_enabled") and kwargs.get("typed_thinking")
+                ),
+            )
             originals.append(SimpleNamespace(close=adapter._client.aclose))
             adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(http_send))
             return adapter
@@ -588,24 +651,43 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
         preparation = prepare_handler.preparation
         real_materialize = preparation.materialize
 
+        # By storage.reads index: a scenario may also read through another path.
+        read_categories = {}
+        counted_read = storage.get_bounded_bytes
+
+        async def categorized_read(key, limit):
+            read_categories[len(storage.reads)] = f"{_read_category()}:{key.split('/')[1]}"
+            return await counted_read(key, limit)
+
+        storage.get_bounded_bytes = categorized_read
+
         async def measured_materialize(request, context, payload, *, definition):
             start = len(storage.reads)
             started_at, started_cpu = perf_counter_ns(), process_time_ns()
-            value = await real_materialize(request, context, payload, definition=definition)
-            reads = storage.reads[start:]
-            preparation_reads.append(
-                {
-                    "activity_id": str(request.activity_id),
-                    "elapsed_ms": (perf_counter_ns() - started_at) / 1_000_000,
-                    "cpu_ms": (process_time_ns() - started_cpu) / 1_000_000,
-                    "process_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-                    "read_count": len(reads),
-                    "read_bytes": sum(
-                        min(limit, len(storage.objects[key])) for key, limit in reads
-                    ),
-                }
-            )
-            return value
+            try:
+                return await real_materialize(request, context, payload, definition=definition)
+            finally:
+                reads = storage.reads[start:]
+                by_category = {}
+                for index, (key, limit) in enumerate(reads, start):
+                    category = read_categories.get(index, "other")
+                    by_category[category] = by_category.get(category, 0) + min(
+                        limit, len(storage.objects.get(key, b""))
+                    )
+                preparation_reads.append(
+                    {
+                        "activity_id": str(request.activity_id),
+                        "round": request.input_payload.get("round"),
+                        "elapsed_ms": (perf_counter_ns() - started_at) / 1_000_000,
+                        "cpu_ms": (process_time_ns() - started_cpu) / 1_000_000,
+                        "process_peak_rss_bytes": resource.getrusage(
+                            resource.RUSAGE_SELF
+                        ).ru_maxrss,
+                        "read_count": len(reads),
+                        "read_bytes": sum(by_category.values()),
+                        "read_by_category": by_category,
+                    }
+                )
 
         preparation = SimpleNamespace(materialize=measured_materialize)
     registry = ActivityRegistry()
@@ -635,6 +717,25 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
         )
 
         registry.register(ToolIntentRefreshActivityHandler(objects=objects, tools=catalog))
+        # Agent v4 (the released head, phase 4) admits the tool.preview dry run.
+        from app.application.execution.activities.tool_preview import (
+            ToolPreviewActivityHandler,
+        )
+
+        registry.register(ToolPreviewActivityHandler(objects=objects, tools=catalog))
+        # Agent v5 (the released head, P4-07) admits safety.classify; a test
+        # selects the external classifier (a fake HTTP endpoint) by option.
+        from app.application.execution.activities.safety_classify import (
+            SafetyClassifyActivityHandler,
+        )
+
+        registry.register(
+            SafetyClassifyActivityHandler(
+                objects=objects,
+                classifier=options.get("injection_classifier"),
+                replay=replay,
+            )
+        )
 
         async def recall(*args, **kwargs):
             return None
@@ -677,6 +778,22 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
         registry.register(
             ToolCallActivityHandler(objects=objects, tools=catalog, execution_usage=usage)
         )
+        from app.application.execution.activities.child_run import ChildRunActivityHandler
+
+        async def _no_delegation(*args, **kwargs):
+            raise AssertionError("this fixture does not exercise child_run.start")
+
+        # The v3 agent definition declares child_run.start in its handler
+        # closure; these scenarios never delegate, so admission fails loudly.
+        # Suites that patch in their own child_run.start double keep it.
+        if ChildRunActivityHandler.activity_type not in registry.registered_types:
+            registry.register(
+                ChildRunActivityHandler(
+                    objects=objects,
+                    admission=SimpleNamespace(admit=_no_delegation),
+                    runs=SimpleNamespace(status_for_run=_no_delegation),
+                )
+            )
     orchestrator = SqlAlchemyExecutionOrchestrator(
         session_factory=sessions,
         aggregates={"run": RunAggregate()},
@@ -732,7 +849,14 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
         if automatic:
             from tests.app.integration.long_context_support import activate_iterations
 
-            real_pair = await activate_iterations(service.policies, principal, scope, automatic)
+            real_pair = await activate_iterations(
+                service.policies,
+                principal,
+                scope,
+                automatic,
+                agent=options.get("agent_policy"),
+                safety=options.get("safety_policy"),
+            )
 
         attachments = []
         async with uow(auth) as work:
@@ -813,6 +937,7 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
                 private_input={
                     "message": options.get("message", "retain exact facts"),
                     "model_id": "e02-model",
+                    **({"thinking_enabled": True} if options.get("anthropic_thinking") else {}),
                     **({"attachments": attachments} if attachments else {}),
                     **({"skill_id": "context-skill"} if options.get("skill_evidence") else {}),
                     **(knowledge.payload if knowledge is not None else {}),
@@ -850,13 +975,17 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
             candidates=inputs.candidates,
             summary_candidates=inputs.summary_candidates,
             sources=sources,
+            handles=identity_handles(sources),
         )
     else:
         await command("CreateRun", version=3)
     if automatic:
         from redis.asyncio import Redis
 
-        from app.composition.kernel_runtime import build_execution_kernel_runtime
+        from app.composition.kernel_runtime import (
+            build_execution_kernel_runtime,
+            open_activity_lease_sessions,
+        )
         from app.infrastructure.execution.postgres_execution_content import ExecutionContentWriter
 
         content_writer = (
@@ -866,19 +995,28 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
         )
         # The outbox publisher is not used by this direct poll driver.
         redis = Redis()
-        runtime = build_execution_kernel_runtime(
-            session_factory=sessions,
-            redis=redis,
-            authorization=auth,
-            activity_registry=registry,
-            definitions=definitions,
-            worker_id="long-context-worker",
-            content_writer=content_writer,
-            evaluation_execution=EvaluationExecutionGuard(
-                execution, session_factory=sessions, authorization=auth
-            ),
+        # As in production (composition/kernel.py), claims and lease heartbeats
+        # use their own pool; ``uow`` is a single shared connection, and a
+        # heartbeat queued behind a long handler transaction lost its lease.
+        lease_engine, lease_sessions = open_activity_lease_sessions(
+            uow().session_factory.kw["bind"].url.render_as_string(hide_password=False),
+            signing_secret=load_deployment_settings().database_authorization_signing_secret,
+            activity_max_concurrency=DEFAULT_ACTIVITY_MAX_CONCURRENCY,
         )
         try:
+            runtime = build_execution_kernel_runtime(
+                session_factory=sessions,
+                lease_session_factory=lease_sessions,
+                redis=redis,
+                authorization=auth,
+                activity_registry=registry,
+                definitions=definitions,
+                worker_id="long-context-worker",
+                content_writer=content_writer,
+                evaluation_execution=EvaluationExecutionGuard(
+                    execution, session_factory=sessions, authorization=auth
+                ),
+            )
             yield SimpleNamespace(
                 kernel=runtime,
                 sessions=sessions,
@@ -915,6 +1053,7 @@ async def compact_runtime(budget_binding_fixture, object_sessions, monkeypatch, 
             await redis.aclose()
             for original in originals:
                 await original.close()
+            await lease_engine.dispose()
         return
     await command("StartRun")
     prepare_id = uuid4()
@@ -1059,6 +1198,9 @@ async def test_a06_persisted_summary_before_completion_recovers_without_second_n
     )
     first = await runtime.compact.execute(claim.request, context)
     assert first.status == "succeeded"
+    # P3-07: the summary call charges the provider-reported total (20), never
+    # below the visible summary's estimate (the fixture's JSON summary is longer).
+    assert first.decision_data["usage_tokens"] >= 20
     assert len(runtime.sends) == 1
     assert await runtime.compact.recovery_safe(claim.request, context.run)
     # Drop the returned outcome, exactly as a process loss before CompleteActivity.
@@ -1097,6 +1239,50 @@ async def test_a06_persisted_summary_before_completion_recovers_without_second_n
             )
             == 1
         )
+
+
+async def _usage_accrued(runtime):
+    async with runtime.uow(runtime.auth) as work:
+        return (
+            await work.db_session.execute(
+                text(
+                    "SELECT public_payload,internal_payload FROM execution_events "
+                    "WHERE event_type='RunUsageAccrued' AND stream_id=:run ORDER BY stream_version"
+                ),
+                {"run": str(runtime.binding.run_id)},
+            )
+        ).all()
+
+
+async def test_p3_summary_call_charges_the_run_token_cap_once(compact_runtime):
+    runtime = compact_runtime
+    stats = await runtime.worker.run_once(now=datetime.now(UTC), limit=1)
+    assert stats.succeeded == 1
+    [(public, internal)] = await _usage_accrued(runtime)
+    # Token counts stay internal; the provider total (10 + 10) is charged, raised
+    # to the visible summary's estimate when that is larger.
+    assert public == {"activity_id": str(runtime.activity_id)}
+    assert internal["source"] == "model_call"
+    assert internal["usage_tokens"] >= 20
+    assert internal["estimated"] is (internal["usage_tokens"] > 20)
+    async with runtime.uow(runtime.auth) as work:
+        state = (
+            await PostgresVerifiedRunLoader(work.db_session).load(
+                str(runtime.binding.run_id), owner_scope=(runtime.scope.user_id, None)
+            )
+        ).replay.state
+    assert state.usage_total == internal["usage_tokens"]
+
+
+async def test_p3_recovered_summary_without_usage_charges_an_estimate(compact_runtime):
+    from app.application.execution.activities.context_compact import _summary_usage
+
+    runtime = compact_runtime
+    chunk = runtime.plan.chunks[0]
+    usage = _summary_usage({"content": "x"}, runtime.plan, chunk)
+    assert usage["usage_estimated"] is True
+    # Conservative: at least the summary's maximum output plus the chunk's wire bytes.
+    assert usage["usage_tokens"] > runtime.plan.output_tokens
 
 
 async def test_c08_revoked_summary_sources_produce_zero_native_sends_and_receipts(compact_runtime):
@@ -1465,11 +1651,14 @@ async def test_original_reader_uses_current_run_scope_and_rejects_forged_tool_li
         reader=reader, validator=runtime.source_validator, signing_secret="owned-original-cursor"
     )
     manifest = runtime.model_manifest
-    first = await pages.read(manifest, source_id=f"input:{runtime.binding.run_id}", limit=4)
+    # The model names the current task by its Run-independent handle.
+    first = await pages.read(manifest, source_id="task", limit=4)
     second = await pages.read(manifest, source_id=first.source_id, cursor=first.next_cursor)
+    assert first.source_id == "task"
     assert first.text + second.text == "retain exact facts"
-    with pytest.raises(ValueError, match="UNAVAILABLE"):
-        await pages.read(manifest, source_id=f"input:{uuid4()}")
+    for name in (f"input:{runtime.binding.run_id}", f"input:{uuid4()}", "tool:0"):
+        with pytest.raises(ValueError, match="UNAVAILABLE"):
+            await pages.read(manifest, source_id=name)
     async with runtime.uow(runtime.auth) as work:
         state = (
             await PostgresVerifiedRunLoader(work.db_session).load(

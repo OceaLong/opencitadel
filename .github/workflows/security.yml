@@ -74,6 +74,8 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # cedarpy (api/pyproject.toml) is a Rust extension wheel dependency (Cedar 4.12); the Trivy fs scan
+      # covers it via api/uv.lock. No scan-scope change needed.
       - name: Gate on fixable HIGH/CRITICAL findings
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -135,6 +137,10 @@ jobs:
             context: sandbox
             file: sandbox/Dockerfile
             target: ""
+          - name: mcp-runner
+            context: mcp-runner
+            file: mcp-runner/Dockerfile
+            target: ""
           - name: api
             context: api
             file: api/Dockerfile
@@ -172,6 +178,7 @@ jobs:
           image-ref: opencitadel-${{ matrix.name }}:scan
           severity: HIGH,CRITICAL
           ignore-unfixed: true
+          trivyignores: .trivyignore
           exit-code: "1"
           format: table
           output: trivy-image.txt

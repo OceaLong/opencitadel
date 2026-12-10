@@ -55,6 +55,10 @@ class InferenceCapabilities(BaseModel):
     max_video_frames: int = Field(default=8, ge=1)
     image_encoding: Literal["data_url", "url"] = "data_url"
     structured_output: Literal["auto", "json_schema", "json_object", "none"] = "auto"
+    # Declares that the adapter replays provider reasoning blocks (thinking +
+    # signature / encrypted items) unchanged. Omitted while false so existing
+    # stored capabilities and candidate proofs keep their exact shape.
+    reasoning_passthrough: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
 class ChatModelSettings(BaseModel):
@@ -63,6 +67,45 @@ class ChatModelSettings(BaseModel):
     kind: Literal[InferenceModelKind.CHAT] = InferenceModelKind.CHAT
     temperature: float = Field(default=0.7, ge=0, le=2)
     max_output_tokens: int = Field(default=8192, ge=1)
+    # Provider thinking. ``adaptive`` lets the model decide (current Anthropic
+    # models); ``budget`` sends an explicit token budget (older models only).
+    # Both are omitted while unset so stored settings and frozen candidate
+    # proofs keep their digest.
+    thinking_mode: Literal["adaptive", "budget"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    thinking_budget_tokens: int | None = Field(
+        default=None, ge=1024, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def thinking_budget(self):
+        if (self.thinking_mode == "budget") != (self.thinking_budget_tokens is not None):
+            raise ValueError("thinking_budget_tokens is required exactly for thinking_mode budget")
+        if (
+            self.thinking_budget_tokens is not None
+            and self.thinking_budget_tokens >= self.max_output_tokens
+        ):
+            raise ValueError("thinking_budget_tokens must be below max_output_tokens")
+        return self
+
+
+_THINKING_SETTINGS = ("thinking_mode", "thinking_budget_tokens")
+
+
+def fit_thinking_budget(settings: dict[str, Any], *, keep: bool = True) -> dict[str, Any]:
+    """Chat settings after an output override: thinking that no longer fits is dropped.
+
+    ``keep=False`` (summaries) drops thinking entirely. A budget that no longer
+    fits the output cap is never enlarged: the call does not think, and
+    admission rejects thinking for such a candidate.
+    """
+    if settings.get("thinking_mode") is None:
+        return settings
+    budget = settings.get("thinking_budget_tokens")
+    if keep and (budget is None or budget < settings.get("max_output_tokens", 0)):
+        return settings
+    return {key: value for key, value in settings.items() if key not in _THINKING_SETTINGS}
 
 
 class EmbeddingModelSettings(BaseModel):
@@ -192,6 +235,18 @@ class ResolvedInferenceModel(BaseModel):
     @property
     def max_tokens(self) -> int:
         return self.max_output_tokens
+
+    @property
+    def thinking_mode(self) -> str | None:
+        if not isinstance(self.model.settings, ChatModelSettings):
+            return None
+        return self.model.settings.thinking_mode
+
+    @property
+    def thinking_budget_tokens(self) -> int | None:
+        if not isinstance(self.model.settings, ChatModelSettings):
+            return None
+        return self.model.settings.thinking_budget_tokens
 
 
 class InferenceProbeResult(BaseModel):

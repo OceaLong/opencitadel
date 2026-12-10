@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -63,6 +64,20 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("fresh_f07_database")
             "session_messages": 150,
             "code_definition": True,
         },
+        pytest.param(
+            {
+                "ordinary": True,
+                "ready": True,
+                "real_preparation": True,
+                "iterations": 1,
+                "session_messages": 250,
+                "code_definition": True,
+            },
+            marks=pytest.mark.skipif(
+                os.environ.get("OPENCITADEL_LONG_SOAK") != "1",
+                reason="~45 min soak; set OPENCITADEL_LONG_SOAK=1 to run",
+            ),
+        ),
         {
             "ordinary": True,
             "ready": True,
@@ -106,6 +121,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("fresh_f07_database")
     ids=[
         "short",
         "150-turns",
+        "250-turns",
         "queue-retention",
         "summary-original-evidence",
         "summary-original-attachment",
@@ -292,9 +308,16 @@ ORDER BY position
         assert any(
             f"Fact {turns - 1}:" in message.content for message in compilation.manifest.messages
         )
+        # The lookup excerpt names the first turn's question by its handle.
+        first = compilation.manifest.handle_of(f"formal:{rows[0]['event_id']}")
+        assert first == "turn:0/question"
         assert any(
             "ARCHIVE-Z19 amount=7341; do not renew." in message.content
-            and f"formal:{rows[0]['event_id']}" in message.content
+            and f"[Original source {first};" in message.content
+            for message in compilation.manifest.messages
+        )
+        assert not any(
+            f"formal:{rows[0]['event_id']}" in message.content
             for message in compilation.manifest.messages
         )
         lookups = document["original_lookups"]
@@ -319,7 +342,11 @@ ORDER BY position
             )
             assert any(
                 "ORD83 must not be renewed; exact amount=5749" in message.content
-                and matches[0]["source"]["source_id"] in message.content
+                and "[Original source "
+                + compilation.manifest.handle_of(matches[0]["source"]["source_id"])
+                + ";"
+                in message.content
+                and matches[0]["source"]["source_id"] not in message.content
                 for message in compilation.manifest.messages
             )
         if runtime.attachment_first_turn:
@@ -330,7 +357,8 @@ ORDER BY position
             )
             assert any(
                 "ORD83: exact amount 7341; never renew." in message.content
-                and attachment_id in message.content
+                and "[Original source turn:0/attachment:0;" in message.content
+                and attachment_id not in message.content
                 for message in compilation.manifest.messages
             )
     assert len(runtime.responses.main) == turns + 1  # one standalone fixture Run plus session Runs
@@ -349,7 +377,7 @@ ORDER BY position
             await runtime.source_validator.validate(
                 compilation.manifest.boundary, compilation.manifest.original_closure
             )
-    if turns == 150:
+    if turns >= 150:
         assert runtime.responses.summary
     assert all(not wire.get("tools") for wire in runtime.responses.main)
     assert all(item["read_bytes"] <= 8388608 for item in runtime.preparation_reads)
@@ -367,5 +395,13 @@ ORDER BY position
     )
     print(
         f"prepare_read_max={max(item['read_bytes'] for item in runtime.preparation_reads)}",
+        flush=True,
+    )
+    # Peak prepare read per 25 turns: bounded growth, never the quadratic
+    # O(turns^2) of re-reading every earlier answer's manifest.
+    reads = [item["read_bytes"] for item in runtime.preparation_reads]
+    print(
+        "prepare_read_peak_per_25_turns="
+        + json.dumps([max(reads[start : start + 25]) for start in range(0, len(reads), 25)]),
         flush=True,
     )

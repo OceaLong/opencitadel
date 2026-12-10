@@ -132,6 +132,8 @@ export const evaluationApi = {
       undefined,
       o,
     ),
+  pairwise: (id: string, o: RequestOptions) =>
+    get<S["PairwisePage"]>(`/evaluation/batches/${segment(id)}/pairwise`, undefined, o),
   batchEvents: async (
     id: string,
     o: RequestOptions,
@@ -227,6 +229,8 @@ export const evaluationApi = {
     post<S["RecordingJob"]>("/evaluation/recordings", body, o),
   recording: (id: string, o: RequestOptions) =>
     get<S["RecordingJob"]>(`/evaluation/recordings/${segment(id)}`, undefined, o),
+  rerecordRecording: (id: string, body: S["RerecordRequest"], o: RequestOptions) =>
+    post<S["RecordingJob"]>(`/evaluation/recordings/${segment(id)}/rerecord`, body, o),
   recordingResult: (id: string, o: RequestOptions) =>
     get<S["RecordingResult"]>(`/evaluation/recordings/${segment(id)}/result`, undefined, o),
 };

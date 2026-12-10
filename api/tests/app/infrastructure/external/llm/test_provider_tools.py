@@ -19,6 +19,8 @@ def test_anthropic_converts_assistant_tool_calls_to_tool_use_blocks():
     llm = AnthropicLLM(_model())
     _, converted = llm._convert_messages(
         [
+            # Anthropic requires the first message to be user.
+            {"role": "user", "content": "read it"},
             {
                 "role": "assistant",
                 "content": "calling tool",
@@ -33,10 +35,11 @@ def test_anthropic_converts_assistant_tool_calls_to_tool_use_blocks():
                     }
                 ],
             },
+            {"role": "tool", "tool_call_id": "call_1", "content": "a"},
         ]
     )
-    assert converted[0]["role"] == "assistant"
-    blocks = converted[0]["content"]
+    assert converted[1]["role"] == "assistant"
+    blocks = converted[1]["content"]
     assert blocks[0]["type"] == "text"
     assert blocks[1]["type"] == "tool_use"
     assert blocks[1]["name"] == "read_file"

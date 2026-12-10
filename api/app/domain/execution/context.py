@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 from app.domain.execution.definition import DefinitionManifest, DefinitionPin
 from app.domain.execution.family import RunFamily
+from app.domain.execution.run_plan import PlanHead
 from app.domain.models.scope import OwnerScope
 from app.domain.runtime_policy.snapshot import (
     RunPolicySnapshot,
@@ -30,6 +31,14 @@ class RunExecutionContext(BaseModel):
     # event feed without a projection lookup per report.
     source_entity_type: str | None = None
     source_entity_id: str | None = None
+    # Deferred tools a tool_search hit exposed (P3-06): every later round's
+    # catalog exposes them, so Activities read them from the Run state.
+    exposed_deferred_tools: tuple[str, ...] = ()
+    # Every Run this one was delegated from, root first (P3-07): a kill switch
+    # naming any of them stops this Run's sends too.
+    ancestor_run_ids: tuple[UUID, ...] = ()
+    # The recorded plan version (P3-08): plan calls build on it.
+    plan_head: PlanHead | None = None
 
     @model_validator(mode="after")
     def validate_policy_family(self) -> RunExecutionContext:

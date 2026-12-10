@@ -6,6 +6,7 @@ from app.infrastructure.models.base import Base
 
 MODEL_MODULES = (
     "app.infrastructure.models.resource_pin",
+    "app.infrastructure.models.approver_group",
     "app.infrastructure.execution.models",
     "app.infrastructure.models.audit_log",
     "app.infrastructure.models.execution_view",
@@ -14,6 +15,7 @@ MODEL_MODULES = (
     "app.infrastructure.models.evaluation_configuration",
     "app.infrastructure.models.delivery_artifact",
     "app.infrastructure.models.file",
+    "app.infrastructure.models.integration_secret",
     "app.infrastructure.models.integration_server",
     "app.infrastructure.models.invitation",
     "app.infrastructure.models.knowledge_base",
@@ -28,6 +30,7 @@ MODEL_MODULES = (
     "app.infrastructure.models.patrol",
     "app.infrastructure.models.refresh_token",
     "app.infrastructure.models.runtime_policy",
+    "app.infrastructure.models.runtime_policy_cedar",
     "app.infrastructure.models.scheduled_job",
     "app.infrastructure.models.service_api_key",
     "app.infrastructure.models.session",

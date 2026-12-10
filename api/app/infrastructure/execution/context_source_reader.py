@@ -158,7 +158,8 @@ class ContextSourceReader:
             raise ValueError("CONTEXT_READ_UTF8_BOUNDARY_INVALID") from error
         return text, following, total
 
-    async def read(self, cut, descriptor, *, limit=65536):
+    async def read(self, cut, descriptor, *, limit=65536, handle="this source"):
+        """``handle`` is the source's model-visible name in an excerpt notice."""
         body, authorization_epoch = await self._load(cut, descriptor, limit=limit)
         if "_context_index" in body:
             index = self._index(cut, descriptor, body)
@@ -172,7 +173,7 @@ class ContextSourceReader:
             )
             text = data.decode()
             if next_offset is not None:
-                text += f"\n[Original source {descriptor.source_id}: excerpt bytes 0..{next_offset} of {index.content_bytes}; remaining content requires read_source.]"
+                text += f"\n[Original source {handle}: excerpt bytes 0..{next_offset} of {index.content_bytes}; remaining content requires read_source.]"
         else:
             text = self._text(descriptor, body)
         if await self.authorizer(cut, descriptor) != authorization_epoch:

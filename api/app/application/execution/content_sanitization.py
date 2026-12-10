@@ -49,3 +49,34 @@ def sanitize_content(value, depth=0):
     if value is None or type(value) in (bool, int, float):
         return value
     raise ResourceUnavailable("unsupported content value")
+
+
+def without_private_reasoning(value):
+    """A model result or context preparation without provider reasoning blocks.
+
+    Thinking text, signatures and encrypted reasoning items are private provider
+    state replayed only to the next model request; public content never has them.
+    Other values (and other keys named ``reasoning``) are returned unchanged.
+    """
+    if not isinstance(value, dict):
+        return value
+    if value.get("kind") == "model" and "reasoning" in value:
+        return {key: item for key, item in value.items() if key != "reasoning"}
+    compilation = value.get("compilation")
+    manifest = compilation.get("manifest") if isinstance(compilation, dict) else None
+    if value.get("kind") == "context_prepare" and isinstance(manifest, dict):
+        messages = manifest.get("messages")
+        if isinstance(messages, list) and any(
+            isinstance(message, dict) and "reasoning" in message for message in messages
+        ):
+            manifest = {
+                **manifest,
+                "messages": [
+                    {key: item for key, item in message.items() if key != "reasoning"}
+                    if isinstance(message, dict)
+                    else message
+                    for message in messages
+                ],
+            }
+            return {**value, "compilation": {**compilation, "manifest": manifest}}
+    return value

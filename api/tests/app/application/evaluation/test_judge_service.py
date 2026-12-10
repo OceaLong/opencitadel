@@ -45,7 +45,9 @@ async def test_scoring_capacity_pressure_defers_pending_judges_without_killing_l
     async def get_version(owner, principal, kind, _version):
         assert owner == scope
         assert principal.user_id == "owner"
-        assert kind == "suite"
+        assert kind in {"suite", "rubric"}
+        if kind == "rubric":
+            return SimpleNamespace(judge_mode="pointwise")
         return SimpleNamespace(rubric_version=uuid4())
 
     service = JudgeService(
@@ -536,3 +538,88 @@ async def test_unknown_judge_diagnostic_requires_exact_failed_authorized_subject
     judges.output.assert_not_awaited()
     work.evaluation_budget_control.namespace.assert_not_awaited()
     work.evaluation_budget_control.close.assert_not_awaited()
+
+
+def _trajectory_evidence(*, with_trajectory=True):
+    from uuid import uuid4
+
+    from app.domain.evaluation.rule_engine import RuleEvidence
+    from app.domain.evaluation.trajectory import Trajectory, TrajectoryStep
+    from app.infrastructure.evaluation.rule_evidence_reader import ScoringEvidence
+
+    trajectory = Trajectory(
+        run_id=uuid4(),
+        steps=(
+            TrajectoryStep(
+                ordinal=0,
+                kind="tool_call",
+                logical_identity="t0",
+                tool="web_search",
+                args_digest="a" * 64,
+                arg_digests={"query": "b" * 64},
+                result_digest="c" * 64,
+                round_index=0,
+            ),
+        ),
+    )
+    return ScoringEvidence(
+        subject="answer",
+        evidence=RuleEvidence(trajectory=trajectory if with_trajectory else None),
+    )
+
+
+def _judge_materials(dimensions, evidence):
+    from uuid import uuid4
+
+    from app.application.evaluation.judge_service import judge_materials
+    from app.domain.evaluation.dataset import CaseRevision
+    from app.domain.evaluation.rubric import RubricDefinition
+
+    return judge_materials(
+        CaseRevision(case_key="c", input="question"),
+        RubricDefinition(judge_config_version=uuid4(), dimensions=dimensions),
+        evidence,
+    )
+
+
+def test_trajectory_dimension_materials_have_summary_but_no_raw_arguments():  # P5-A13
+    import json
+
+    from app.domain.evaluation.rubric import default_dimensions
+
+    materials = _judge_materials(default_dimensions(), _trajectory_evidence())
+    assert materials["trajectory"][0]["tool"] == "web_search"
+    text = json.dumps(materials)
+    assert "arg_digests" not in text
+    assert "b" * 64 not in text
+    assert materials["subject"] == "answer"
+    assert not {"process_efficiency", "tool_appropriateness"} & set(materials["unavailable"])
+
+
+def test_missing_trajectory_marks_dimension_unavailable():
+    from app.domain.evaluation.rubric import default_dimensions
+
+    materials = _judge_materials(default_dimensions(), _trajectory_evidence(with_trajectory=False))
+    unavailable = materials["unavailable"]
+    assert unavailable["process_efficiency"] == "trajectory_unavailable"
+    assert unavailable["tool_appropriateness"] == "trajectory_unavailable"
+    assert "correctness" not in unavailable
+    assert "completeness" not in unavailable
+
+
+def test_rubric_without_trajectory_dimensions_has_unchanged_request_materials():
+    from app.domain.evaluation.rubric import default_dimensions
+
+    materials = _judge_materials(default_dimensions()[:3], _trajectory_evidence())
+    assert set(materials) == {
+        "task",
+        "subject",
+        "reference",
+        "rubric",
+        "evidence",
+        "unavailable",
+        "resources",
+        "recording",
+    }
+    assert all("evidence" not in d or d["evidence"] != "output" for d in materials["rubric"])
+    assert all("evidence" not in d for d in materials["rubric"])

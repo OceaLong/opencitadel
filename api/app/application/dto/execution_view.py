@@ -34,7 +34,9 @@ class DefinitionAvailabilityView(PublicViewModel):
 
 
 class ToolContractDriftView(PublicViewModel):
-    reason: Literal["contract_changed", "authorization_changed"]
+    # preview_changed / policy_drift: not-sent send-time stops; a changed
+    # preview goes back to approval by itself (decision ⑪), no renewal action.
+    reason: Literal["contract_changed", "authorization_changed", "preview_changed", "policy_drift"]
     subject_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     tool_name: Annotated[str, Field(min_length=1, max_length=255)]
 
@@ -137,6 +139,24 @@ class ConfigurationSummary(PublicViewModel):
     top_p: float | None = None
 
 
+class UsageTokens(PublicViewModel):
+    """Provider-reported token categories; None means not reported, never zero."""
+
+    input: NonNegative | None = None
+    output: NonNegative | None = None
+    cache_read: NonNegative | None = None
+    cache_write: NonNegative | None = None
+
+
+class StageLatency(PublicViewModel):
+    """Stage durations in milliseconds; None means not observed."""
+
+    queue_wait_ms: NonNegative | None = None
+    ttft_ms: NonNegative | None = None
+    stream_ms: NonNegative | None = None
+    total_ms: NonNegative | None = None
+
+
 class UsageCostGroup(PublicViewModel):
     calls: NonNegative
     unknown_usage_calls: NonNegative
@@ -144,10 +164,15 @@ class UsageCostGroup(PublicViewModel):
     known_input_count: NonNegative
     known_output_count: NonNegative
     known_cost_usd: str
+    tokens: UsageTokens = Field(default_factory=UsageTokens)
+    latency: StageLatency | None = None
+    # default_factory keeps the generated client field optional (no breaking change).
+    replayed_calls: NonNegative = Field(default_factory=int)
 
 
 class UsagePurposeSummary(UsageCostGroup):
     groups: dict[Literal["main_answer", "context_summary", "other"], UsageCostGroup] | None = None
+    by_model: dict[str, UsageCostGroup] | None = None
 
 
 class RunView(PublicViewModel):
@@ -169,8 +194,12 @@ class RunView(PublicViewModel):
     duration_ms: NonNegative | None = None
     public_summary: str | None = None
     configuration: ConfigurationSummary | None = None
-    execution_mode: Literal["production", "recorded", "isolated", "unknown"] | None = None
+    execution_mode: (
+        Literal["production", "recorded", "isolated", "replay_full", "unknown"] | None
+    ) = None
     first_replayable_cursor: str | None = None
+    trace_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")] | None = None
+    trace_url: str | None = None
     usage: (
         dict[
             Literal["production", "evaluation_subject", "evaluation_judge", "unknown"],
@@ -222,9 +251,16 @@ class StepView(PublicViewModel):
     artifact_refs: list[ArtifactReference] | None = None
     citation_refs: list[CitationReference] | None = None
     configuration: ConfigurationSummary | None = None
+    latency: StageLatency | None = None
+    tokens: UsageTokens | None = None
     projection_revision: NonNegative
     completeness: Completeness
     schema_version: Annotated[int, Field(ge=1)] = 1
+
+
+class ApprovalQuorumView(PublicViewModel):
+    approvals: NonNegative
+    required: Annotated[int, Field(ge=2)]
 
 
 class ApprovalView(PublicViewModel):
@@ -235,6 +271,12 @@ class ApprovalView(PublicViewModel):
     status: str | None = None
     subject_digest: str | None = None
     public_preview: ApprovalIntentPreview | None = None
+    # Approval batch (P3-02); None for single approvals.
+    batch_id: Identifier | None = None
+    # Frozen policy tier of the request (Phase 4); None before it was recorded.
+    tier: Literal["T0", "T1", "T2", "T3"] | None = None
+    # A T2 still collecting approvals: counted approvals of ``required``.
+    quorum_progress: ApprovalQuorumView | None = None
 
 
 class MessageView(PublicViewModel):

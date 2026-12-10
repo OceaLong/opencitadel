@@ -19,6 +19,10 @@ spec:
         - podSelector:
             matchLabels:
               opencitadel.io/sandbox: "true"
+        # stdio MCP servers in mcp-runner Pods egress through the proxy too.
+        - podSelector:
+            matchLabels:
+              opencitadel.io/mcp-runner: "true"
       ports:
         - protocol: TCP
           port: 3128

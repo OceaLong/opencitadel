@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import socket
 import uuid
@@ -19,10 +20,12 @@ from app.application.execution.activities.patrol import (
 from app.application.execution.activities.remediation import RemediationActivityHandler
 from app.application.execution.activities.resource_build import KnowledgeBuildActivityHandler
 from app.application.execution.activities.retrieval import RetrievalActivityHandler
+from app.application.execution.activities.safety_classify import SafetyClassifyActivityHandler
 from app.application.execution.activities.tool_call import ToolCallActivityHandler
 from app.application.execution.activities.tool_intent_refresh import (
     ToolIntentRefreshActivityHandler,
 )
+from app.application.execution.activities.tool_preview import ToolPreviewActivityHandler
 from app.application.execution.activity_registry import (
     ActivityRegistry,
     create_activity_registry,
@@ -49,7 +52,11 @@ from app.composition.evaluation import (
 from app.composition.evaluation_execution import build_evaluation_execution
 from app.composition.execution_comparison import build_comparison_diff_worker
 from app.composition.execution_export import build_export_worker
-from app.composition.kernel_runtime import build_execution_kernel_runtime
+from app.composition.kernel_runtime import (
+    build_execution_kernel_runtime,
+    open_activity_lease_sessions,
+)
+from app.composition.outbound_policy import outbound_network_policy
 from app.composition.resources import (
     DEFAULT_RESOURCE_FACTORIES,
     ResourceFactories,
@@ -68,6 +75,7 @@ from app.domain.services.knowledge_base.ingestion_runner import KBIngestionRunne
 from app.infrastructure.adapters.execution_ports import (
     SqlAlchemyExecutionQueueRetentionStore,
 )
+from app.infrastructure.adapters.injection_classifier import SsrfSafeInjectionClassifier
 from app.infrastructure.adapters.query_ports import SqlAlchemyPatrolRetentionStore
 from app.infrastructure.adapters.redis_capabilities import (
     RedisLeaseManager,
@@ -75,9 +83,14 @@ from app.infrastructure.adapters.redis_capabilities import (
     RedisSandboxActivityStore,
     RedisWakeupAdapter,
 )
+from app.infrastructure.execution.delegation_reader import PostgresDelegationReader
+from app.infrastructure.execution.evaluation_delegation import EvaluationDelegationBinder
 from app.infrastructure.execution.postgres_artifact_provenance import ArtifactProvenanceMaintenance
 from app.infrastructure.execution.postgres_execution_view import PostgresExecutionView
+from app.infrastructure.execution.postgres_mcp_input_requests import PostgresMcpInputRequests
+from app.infrastructure.execution.postgres_mcp_negotiation import PostgresMcpNegotiationStore
 from app.infrastructure.execution.postgres_recovery import PostgresRecoveryWorker
+from app.infrastructure.execution.postgres_run_plans import PostgresRunPlanStore
 from app.infrastructure.external.knowledge.web_connector import HttpWebDocumentGateway
 from app.infrastructure.external.runtime_policy_notifier import RuntimePolicyHintListener
 from app.infrastructure.external.sandbox.factory import PooledSandboxFactory
@@ -90,9 +103,27 @@ from app.infrastructure.external.scheduler.job_scheduler import (
 from app.runtime_role import ProcessRole
 from core.config import DeploymentSettings
 
+logger = logging.getLogger(__name__)
+
 
 def _worker_id(kind: str) -> str:
     return f"{socket.gethostname()}:{os.getpid()}:{kind}:{uuid.uuid4().hex[:8]}"
+
+
+def bind_mcp_input_requests(pool, port) -> bool:
+    """Bind the kernel's MCP input-request port before any MCP manager exists (P3-10).
+
+    A pool that cannot bind is logged as an error and elicitation stays
+    explicitly disabled (servers are offered none, so nothing is ever
+    answered). Binding after a manager was created fails startup: managers
+    with and without elicitation must never coexist.
+    """
+    bind = getattr(pool, "bind_input_requests", None)
+    if bind is None:
+        logger.error("MCP 连接池不支持输入请求绑定：本内核禁用 MCP elicitation")
+        return False
+    bind(port)
+    return True
 
 
 def _build_activity_registry(
@@ -100,16 +131,21 @@ def _build_activity_registry(
     *,
     replay=None,
     isolated=None,
-    text_stream=False,
     effects=None,
     definitions=None,
+    root_run_resolver=None,
+    run_grants=None,
+    injection_classifier=None,
 ) -> ActivityRegistry:
     from app.application.evaluation.contract_capture import ContractCapture
     from app.composition.execution_definitions import build_code_definitions
 
     definitions = definitions if definitions is not None else build_code_definitions()
 
+    # One evaluation entry (shared services) for tool calls and remediations.
+    policy_evaluation = shared.policy_evaluation
     tools = AgentToolCatalog(
+        policy_evaluation=policy_evaluation,
         replay=replay,
         isolated=isolated,
         contract_capture=ContractCapture(shared.uow_factory),
@@ -128,6 +164,12 @@ def _build_activity_registry(
         memories=shared.memory_service,
         embeddings=shared.embedding_service,
         llm_factory=shared.resilient_llm_factory,
+        # delegation.auto_approve_read_only reads the live Operations Policy.
+        operations=shared.runtime_policy_reader,
+        # P4-05: database-checked grant held across each physical send.
+        run_grants=run_grants,
+        # P3-08: content-addressed plan versions for plan_write / plan_update.
+        run_plans=PostgresRunPlanStore(shared.uow_factory),
     )
     knowledge_pipeline = KBIngestionRunner(
         uow_factory=shared.uow_factory,
@@ -157,8 +199,10 @@ def _build_activity_registry(
             client_factory=shared.resilient_llm_factory,
             quota=shared.quota_service,
             judge=JudgeRuntime(shared.uow_factory),
-            text_stream=text_stream,
+            # Phase 3: every provider streams model.call text to the progress feed.
+            text_stream=True,
             context_validation=shared.context_runtime.prepared_validation,
+            replay_runtime=replay,
         ),
         RetrievalActivityHandler(
             execution_usage=shared.execution_usage_service,
@@ -169,6 +213,8 @@ def _build_activity_registry(
             isolated=isolated,
         ),
         ToolCallActivityHandler(
+            root_run_resolver=root_run_resolver,
+            runs=shared.run_projection,
             effects=effects,
             objects=shared.activity_objects,
             tools=tools,
@@ -176,10 +222,33 @@ def _build_activity_registry(
             execution_usage=shared.execution_usage_service,
         ),
         ToolIntentRefreshActivityHandler(objects=shared.activity_objects, tools=tools),
+        # Phase 4: read-only dry run before approvals (agent definition v4).
+        ToolPreviewActivityHandler(objects=shared.activity_objects, tools=tools),
+        # P4-07: external injection classification (agent definition v5).
+        # Without a classifier port it falls back to the heuristic score;
+        # a replayed evaluation Run is served its recorded result.
+        SafetyClassifyActivityHandler(
+            objects=shared.activity_objects,
+            classifier=injection_classifier,
+            replay=replay,
+        ),
         ChildRunActivityHandler(
             objects=shared.activity_objects,
             admission=shared.run_admission_service,
             runs=shared.run_projection,
+            # agent_delegate children (P3-07): closure checks and child facts.
+            delegations=PostgresDelegationReader(
+                uow_factory=shared.uow_factory,
+                context_reads=shared.context_runtime.reader,
+                objects=shared.activity_objects,
+                storage=shared.context_runtime.storage,
+            ),
+            # tool.call's send-time gate before a child is admitted.
+            tools=tools,
+            # A replayed evaluation Run serves its recorded delegate result.
+            replay=replay,
+            # An evaluation subject's child shares the parent's evaluation binding.
+            evaluation=EvaluationDelegationBinder(),
         ),
         RemediationActivityHandler(
             effects=effects,
@@ -187,6 +256,7 @@ def _build_activity_registry(
             executor=shared.patrol_remediation_service,
             isolated=isolated,
             policy_reader=shared.runtime_policy_reader,
+            policy_evaluation=policy_evaluation,
         ),
         KnowledgeBuildActivityHandler(
             execution_usage=shared.execution_usage_service,
@@ -220,6 +290,7 @@ async def open_kernel_runtime(
     ),
     on_critical_failure: Callable[[TaskFailure], None] | None = None,
     object_storage_wrapper=None,
+    # Retained for the capacity harness signature; model.call always streams now.
     text_stream: bool = False,
     progress_sink_wrapper=None,
     broker_request_observer=None,
@@ -234,6 +305,8 @@ async def open_kernel_runtime(
             "postgres_pool_size + postgres_max_overflow for the execution kernel"
         )
     export_worker = None
+    lease_engine = None
+    grant_engine = None
     readiness = RuntimeReadiness()
     supervisor = TaskSupervisor(
         shutdown_timeout_seconds=settings.shutdown_timeout_seconds,
@@ -252,6 +325,24 @@ async def open_kernel_runtime(
                 object_storage_wrapper=object_storage_wrapper,
             )
             await shared.runtime_policy_reader.initialize()
+            # P3-10: MCP servers' input requests (elicitation) become durable
+            # requests the Run's requester answers; never answered here.
+            bind_mcp_input_requests(
+                shared.mcp_connection_pool,
+                PostgresMcpInputRequests(
+                    session_factory=resources.postgres.session_factory,
+                    authorization=AuthorizationContext.system("execution-kernel"),
+                ),
+            )
+            # P3-10: each MCP session's negotiation and tool listings are recorded.
+            bind_negotiation = getattr(shared.mcp_connection_pool, "bind_negotiation_store", None)
+            if bind_negotiation is not None:
+                bind_negotiation(
+                    PostgresMcpNegotiationStore(
+                        session_factory=resources.postgres.session_factory,
+                        authorization=AuthorizationContext.system("execution-kernel"),
+                    )
+                )
             from app.composition.physical_budget import initialize_physical_policy
 
             await initialize_physical_policy(
@@ -274,14 +365,39 @@ async def open_kernel_runtime(
 
             definitions = build_code_definitions()
             worker_id = _worker_id("activities")
+            from app.infrastructure.execution.root_run_resolver import PostgresRootRunResolver
+            from app.infrastructure.security.run_grant_authorization import (
+                PostgresRunGrantGuard,
+            )
+
+            # Own pool (one connection per concurrent claim): a guard held for
+            # a send never waits on the process pool the send itself uses.
+            grant_engine, grant_sessions = open_activity_lease_sessions(
+                settings.sqlalchemy_database_uri,
+                signing_secret=settings.database_authorization_signing_secret,
+                activity_max_concurrency=settings.execution_activity_max_concurrency,
+                pool_recycle_seconds=settings.postgres_pool_recycle_seconds,
+            )
+            run_grants = PostgresRunGrantGuard(
+                grant_sessions,
+                authorization=AuthorizationContext.system("execution-kernel"),
+                signing_secret=settings.database_authorization_signing_secret,
+            )
             activity_registry = _build_activity_registry(
                 shared,
+                run_grants=run_grants,
+                root_run_resolver=PostgresRootRunResolver(
+                    session_factory=resources.postgres.session_factory,
+                    authorization=AuthorizationContext.system("execution-kernel"),
+                ),
                 definitions=definitions,
                 effects=effect_service,
-                text_stream=text_stream,
                 replay=build_replay_runtime(settings=settings, resources=resources, shared=shared),
                 isolated=build_environment_runtime(
                     settings=settings, shared=shared, request_observer=broker_request_observer
+                ),
+                injection_classifier=SsrfSafeInjectionClassifier(
+                    outbound_policy=outbound_network_policy(settings)
                 ),
             )
             # 启动自检（D10）：决策侧声明的 activity 类型必须全部有已注册 handler。
@@ -322,7 +438,15 @@ async def open_kernel_runtime(
                 settings=settings,
                 session_factory=resources.postgres.session_factory,
             )
+            lease_engine, lease_sessions = open_activity_lease_sessions(
+                settings.sqlalchemy_database_uri,
+                signing_secret=settings.database_authorization_signing_secret,
+                activity_max_concurrency=settings.execution_activity_max_concurrency,
+                pool_recycle_seconds=settings.postgres_pool_recycle_seconds,
+            )
             execution = build_execution_kernel_runtime(
+                settings=settings,
+                lease_session_factory=lease_sessions,
                 effect_store=effect_service.store,
                 evaluation_execution=evaluation_execution,
                 progress_sink_wrapper=progress_sink_wrapper,
@@ -607,8 +731,14 @@ async def open_kernel_runtime(
                 if shutdown_observer is not None:
                     shutdown_observer(reports)
             finally:
-                if export_worker is not None:
-                    await export_worker.close()
+                try:
+                    if export_worker is not None:
+                        await export_worker.close()
+                finally:
+                    if lease_engine is not None:
+                        await lease_engine.dispose()
+                    if grant_engine is not None:
+                        await grant_engine.dispose()
 
 
 __all__ = ["open_kernel_runtime"]

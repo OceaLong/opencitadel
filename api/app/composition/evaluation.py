@@ -126,6 +126,7 @@ def build_replay_runtime(*, settings, resources, shared):
                 settings=settings, resources=resources, shared=shared, authorization=authorization
             ).source
         ),
+        policy_evaluation=shared.policy_evaluation,
     )
 
 

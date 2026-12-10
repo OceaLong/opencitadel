@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -13,6 +13,10 @@ class SkillORM(Base):
     """Skill ORM"""
 
     __tablename__ = "skills"
+    __table_args__ = (
+        # P3-11 (0069session_skill_bindings): SKILL.md metadata is a JSON object.
+        CheckConstraint("jsonb_typeof(metadata) = 'object'", name="ck_skills_metadata_object"),
+    )
 
     id: Mapped[str] = mapped_column(String(255), primary_key=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False, server_default=text("''"))
@@ -53,6 +57,12 @@ class SkillORM(Base):
     source_format: Mapped[str] = mapped_column(
         String(32), nullable=False, server_default=text("'native'")
     )
+    # SKILL.md interop (P3-11, 0069session_skill_bindings). ``metadata`` is a
+    # reserved declarative attribute name, so the attribute is skill_metadata.
+    skill_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    license: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_builtin: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
     owner_user_id: Mapped[str | None] = mapped_column(
@@ -97,6 +107,8 @@ class SkillORM(Base):
             examples=skill.examples,
             override_base_rules=skill.override_base_rules,
             source_format=skill.source_format,
+            skill_metadata=dict(skill.metadata),
+            license=skill.license,
             is_builtin=skill.is_builtin,
             enabled=skill.enabled,
             owner_user_id=skill.owner_user_id,
@@ -125,6 +137,8 @@ class SkillORM(Base):
             examples=self.examples or [],
             override_base_rules=self.override_base_rules,
             source_format=self.source_format or "native",
+            metadata=self.skill_metadata or {},
+            license=self.license,
             is_builtin=self.is_builtin,
             enabled=self.enabled,
             owner_user_id=self.owner_user_id,

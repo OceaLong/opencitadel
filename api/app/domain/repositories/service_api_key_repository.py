@@ -19,4 +19,18 @@ class ServiceApiKeyRepository(ABC):
     ) -> ServiceApiKey | None: ...
 
     @abstractmethod
+    async def record_task(self, key_id: str, session_id: str) -> None:
+        """Remember that this key started the A2A task (session)."""
+
+    @abstractmethod
+    async def started_task(self, key_id: str, session_id: str) -> bool: ...
+
+    @abstractmethod
     async def revoke(self, key_id: str, user_id: str) -> None: ...
+
+    @abstractmethod
+    async def lock_active_for_decision(self, key_id: str) -> ServiceApiKey | None:
+        """The key if still unrevoked and unexpired, share-locked until commit.
+
+        A revocation committed first is seen; one issued later waits for the
+        deciding transaction to commit."""

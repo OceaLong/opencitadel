@@ -14,6 +14,11 @@ NotificationType = Literal[
     "job_cancelled",
     "approval_waiting",
     "approval_expired",
+    # Phase 4 approval governance: the expired approval was declined with
+    # feedback / extended once (the Run was not cancelled), or escalated.
+    "approval_expired_declined",
+    "approval_expired_extended",
+    "approval_escalated",
     "clarification_waiting",
     "clarification_expired",
     "artifact_final",

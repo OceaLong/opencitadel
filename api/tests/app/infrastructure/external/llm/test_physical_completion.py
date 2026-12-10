@@ -22,7 +22,7 @@ async def test_response_without_request_cannot_finalize_native_rejection():
         async def before_send(self, *args):
             return "receipt"
 
-        async def after_completion(self, *args):
+        async def after_completion(self, *args, **_evidence):
             completed.append(args)
 
     async def send():
@@ -57,10 +57,10 @@ async def test_actual_http_adapters_do_not_finalize_uncertain_error_responses(pr
         async def before_send(self, *args):
             return "receipt"
 
-        async def after_send(self, *args):
+        async def after_send(self, *args, **_evidence):
             raise AssertionError("error response is not a complete usage statement")
 
-        async def after_completion(self, *args):
+        async def after_completion(self, *args, **_evidence):
             completed.append(args)
 
     async def post(url, **kwargs):
@@ -99,7 +99,7 @@ async def test_sdk_status_error_only_finalizes_verified_native_rejection(status,
         async def before_send(self, *args):
             return "receipt"
 
-        async def after_completion(self, *args):
+        async def after_completion(self, *args, **_evidence):
             completed.append(args)
 
     async def send():
@@ -140,10 +140,10 @@ async def test_actual_http_streams_require_terminal_and_eof_before_final_account
         async def before_send(self, *args):
             return "receipt"
 
-        async def after_send(self, identity, usage, revision):
+        async def after_send(self, identity, usage, revision, **_evidence):
             facts.append(usage)
 
-        async def after_completion(self, *args):
+        async def after_completion(self, *args, **_evidence):
             facts.append(None)
 
     class Bytes(httpx.AsyncByteStream):
@@ -238,7 +238,7 @@ async def test_multiple_requested_choices_require_all_terminal_evidence(ending, 
         async def before_send(self, *args):
             return "receipt"
 
-        async def after_completion(self, *args):
+        async def after_completion(self, *args, **_evidence):
             facts.append(args)
 
     def chunk(index):

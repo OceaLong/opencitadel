@@ -18,6 +18,7 @@ from app.application.execution.activities import (
     RetrievalActivityHandler,
     ToolCallActivityHandler,
     ToolIntentRefreshActivityHandler,
+    ToolPreviewActivityHandler,
 )
 from app.application.execution.decisions import (
     DECISION_PLANNERS,
@@ -39,6 +40,7 @@ _ALL_HANDLER_TYPES = {
         RetrievalActivityHandler,
         ToolCallActivityHandler,
         ToolIntentRefreshActivityHandler,
+        ToolPreviewActivityHandler,
     )
 }
 
@@ -67,9 +69,20 @@ def test_activity_type_literals_only_live_in_activity_types_module() -> None:
     pattern = re.compile(
         "|".join(re.escape(f'"{literal}"') for literal in sorted(activity_types.ALL_ACTIVITY_TYPES))
     )
+    # The domain tool policy declares which activity executes a tool call but
+    # cannot import the application module; its two mirrors are pinned equal
+    # to the constants by test_tool_policy_phase3 (P3-06).
+    domain_mirror = API_ROOT / "app" / "domain" / "models" / "tool_policy.py"
     offenders: list[str] = []
     for path in sorted((API_ROOT / "app").rglob("*.py")):
         if path.name == "activity_types.py":
+            continue
+        if path == domain_mirror:
+            text = path.read_text(encoding="utf-8")
+            assert {match.group(0) for match in pattern.finditer(text)} <= {
+                f'"{activity_types.TOOL_CALL}"',
+                f'"{activity_types.CHILD_RUN_START}"',
+            }
             continue
         if pattern.search(path.read_text(encoding="utf-8")):
             offenders.append(str(path.relative_to(API_ROOT)))

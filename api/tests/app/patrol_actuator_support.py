@@ -83,3 +83,68 @@ def operation_envelope(remediation, state="applied"):
             }
         ],
     }
+
+
+def plan_digest(action, target, capability_hash, before, patch):
+    """The Actuator's published plan digest contract, computed independently."""
+    payload = {
+        "action": action,
+        "target": target,
+        "capability_hash": capability_hash,
+        "baseline": {
+            key: before.get(key) for key in ("uid", "generation", "replicas", "template_sha256")
+        },
+        "planned_patch": patch,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def plan_envelope(
+    action="restart_workload",
+    *,
+    namespace="opencitadel",
+    workload="api",
+    kind="deployment",
+    uid="uid-api-1",
+    capability_hash="capability-v1",
+    generation=1,
+    template_sha256="t" * 64,
+    patch=None,
+):
+    target = {
+        "schema_version": 2,
+        "target_ref": "opencitadel-local",
+        "namespace": namespace,
+        "workload": workload,
+        "kind": kind,
+        "uid": uid,
+    }
+    before = {
+        "uid": uid,
+        "resource_version": "7",
+        "replicas": 3,
+        "ready_replicas": 1,
+        "generation": generation,
+        "template_sha256": template_sha256,
+    }
+    patch = patch or {
+        "spec": {
+            "template": {
+                "metadata": {"annotations": {"opencitadel.io/restarted-at": "<send-time>"}}
+            }
+        }
+    }
+    return {
+        "schema_version": 2,
+        "action": action,
+        "target": target,
+        "capability_hash": capability_hash,
+        "before_snapshot": before,
+        "planned_patch": patch,
+        "impact_summary": f"Restart {kind}/{workload} in {namespace}: rolling recreation.",
+        "plan_digest": plan_digest(action, target, capability_hash, before, patch),
+        "error_code": None,
+        "error_message": None,
+    }

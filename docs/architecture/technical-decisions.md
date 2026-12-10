@@ -87,9 +87,12 @@ or workspace boundary.
 
 ## 11. Versioned secret envelopes
 
-LLM and integration secrets use `v2.<key-id>...` Fernet envelopes. An active
+LLM endpoint secrets use `v2.<key-id>...` Fernet envelopes. An active
 key writes new values and an explicit previous-key ring supports planned key
-rotation. Audit signatures have a separate key ring. Plaintext credentials are
+rotation. Integration credentials (phase 4) live in `integration_secrets`,
+encrypted under a separate `SECRETS_KEK` with its own id, previous-key map and
+key check value; records hold only `secret://` references and only the kernel
+credential proxy resolves them at send time. Audit signatures have a separate key ring. Plaintext credentials are
 never a supported persistence format.
 
 ## 12. One greenfield schema lineage

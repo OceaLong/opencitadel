@@ -20,6 +20,9 @@ import type {
   ListRunsQuery,
   PublicEventPage,
   PublicExecutionEvent,
+  RunDelegations,
+  RunPlan,
+  RunTools,
   RunViewPage,
   SourceContentQuery,
   StepDetail,
@@ -72,6 +75,15 @@ export const executionViewApi = {
     run: string,
     options?: RequestOptions,
   ): Promise<DefinitionAvailability> => get(`${runPath(run)}/definition-availability`, {}, options),
+  /** Current tool exposure (core, tool_search hits, deferred catalog); not an as-of cut. */
+  getRunTools: (run: string, options?: RequestOptions): Promise<RunTools> =>
+    get(`${runPath(run)}/tools`, {}, options),
+  /** The Run's delegations and their child Runs (current projection, not an as-of cut). */
+  getRunDelegations: (run: string, options?: RequestOptions): Promise<RunDelegations> =>
+    get(`${runPath(run)}/delegations`, {}, options),
+  /** The Run's recorded plan and version timeline (current projection, not an as-of cut). */
+  getRunPlan: (run: string, options?: RequestOptions): Promise<RunPlan> =>
+    get(`${runPath(run)}/plan`, {}, options),
   listRuns: (query: ListRunsQuery = {}, options?: RequestOptions): Promise<RunViewPage> =>
     get("/execution-runs", params(query), options),
   getView: (run: string, query: ViewQuery = {}, options?: RequestOptions): Promise<ViewPage> =>

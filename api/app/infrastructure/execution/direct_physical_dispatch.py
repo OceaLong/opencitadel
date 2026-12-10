@@ -72,10 +72,11 @@ class DirectPhysicalDispatchGuard:
         self.receipts[identity] = demand
         return CommittedDispatchPermit(identity, require_fresh_permit(result))
 
-    async def after_completion(self, identity, revision):
+    async def after_completion(self, identity, revision, **_evidence):
         await self.after_send(identity, {}, revision)
 
-    async def after_send(self, identity, usage, revision):
+    async def after_send(self, identity, usage, revision, *, response=None):
+        # Direct (non-Run) calls are never evaluation subjects; no capture.
         demand = self.receipts[identity]
         # No direct-call price authority: unknown amounts remain unknown. A
         # complete provider response still conclusively ends physical occupancy.

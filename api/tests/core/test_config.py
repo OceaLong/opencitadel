@@ -99,6 +99,7 @@ def _production_settings(**updates):
         "jwt_secret": "c" * 32,
         "session_secret": "d" * 32,
         "sandbox_token_seed": "e" * 32,
+        "secrets_kek": "E7eOJ4O16HXxk0cF6W2fkuQASAXW95bZ5KW0ZiEAGPkslFB5xpyphtFBWbGG6dpQ",
         "cookie_secure": True,
         "bootstrap_admin_password": "strong-bootstrap-password",
         "postgres_password": "strong-postgres-password",
@@ -439,3 +440,71 @@ def test_production_https_site_derives_secure_cookies():
 def test_production_http_site_does_not_silently_disable_secure_cookie_requirement():
     with pytest.raises(ValueError, match="cookie_secure"):
         _production_settings(frontend_base_url="http://app.example.com", cookie_secure=None)
+
+
+def test_evidence_signing_preset_is_validated_without_echoing_the_key(monkeypatch):
+    import base64
+
+    from pydantic import ValidationError
+
+    from core.config import EvidenceSigningSettings
+
+    monkeypatch.setitem(EvidenceSigningSettings.model_config, "env_file", None)
+    key = base64.b64encode(bytes(range(32))).decode()
+    monkeypatch.setenv("EVIDENCE_SIGNING_PRIVATE_KEY_B64", key)
+    monkeypatch.setenv("EVIDENCE_SIGNING_KEY_ID", "offline-2026")
+    settings = EvidenceSigningSettings()
+    assert deployment_config.evidence_signing_private_key(
+        settings.evidence_signing_private_key_b64.get_secret_value()
+    ) == bytearray(range(32))
+    assert key not in repr(settings)
+    assert key not in str(settings.model_dump())
+    # Deployment settings (loaded by every process) never carry the preset.
+    assert not {"evidence_signing_private_key_b64", "evidence_signing_key_id"} & set(
+        DeploymentSettings.model_fields
+    )
+
+    short = base64.b64encode(bytes(range(31))).decode()
+    for updates in (
+        {"evidence_signing_private_key_b64": key},  # id missing
+        {"evidence_signing_key_id": "offline-2026"},  # key missing
+        {"evidence_signing_private_key_b64": short, "evidence_signing_key_id": "k"},
+        {"evidence_signing_private_key_b64": "not base64!", "evidence_signing_key_id": "k"},
+        {"evidence_signing_private_key_b64": key, "evidence_signing_key_id": "Bad Id"},
+    ):
+        monkeypatch.delenv("EVIDENCE_SIGNING_PRIVATE_KEY_B64")
+        monkeypatch.delenv("EVIDENCE_SIGNING_KEY_ID")
+        with pytest.raises(ValidationError) as error:
+            EvidenceSigningSettings(**updates)
+        assert key not in str(error.value)
+        assert short not in str(error.value)
+        monkeypatch.setenv("EVIDENCE_SIGNING_PRIVATE_KEY_B64", key)
+        monkeypatch.setenv("EVIDENCE_SIGNING_KEY_ID", "offline-2026")
+    assert EvidenceSigningSettings().evidence_signing_key_id == "offline-2026"
+
+
+def test_evidence_anchor_settings_default_to_none_and_require_a_url():
+    from pydantic import ValidationError
+
+    settings = DeploymentSettings()
+    assert (settings.evidence_anchor, settings.evidence_anchor_url) == ("none", "")
+    assert settings.evidence_anchor_timeout_seconds == 10
+
+    configured = DeploymentSettings(
+        evidence_anchor="rfc3161",
+        evidence_anchor_url="https://tsa.example.com/tsr",
+        evidence_anchor_timeout_seconds=3.5,
+    )
+    assert configured.evidence_anchor == "rfc3161"
+    for updates, message in (
+        ({"evidence_anchor": "rfc3161"}, "EVIDENCE_ANCHOR_URL"),
+        (
+            {"evidence_anchor": "transparency_log", "evidence_anchor_url": "ftp://log.example/x"},
+            "EVIDENCE_ANCHOR_URL",
+        ),
+        ({"evidence_anchor": "notary"}, "evidence_anchor"),
+        ({"evidence_anchor_timeout_seconds": 0}, "evidence_anchor_timeout_seconds"),
+        ({"evidence_anchor_timeout_seconds": 121}, "evidence_anchor_timeout_seconds"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            DeploymentSettings(**updates)

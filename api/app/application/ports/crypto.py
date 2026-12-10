@@ -125,23 +125,17 @@ class VersionedSecretCipher(Protocol):
     def decrypt_versioned(self, encrypted: str) -> str: ...
 
 
-@dataclass(frozen=True)
-class EncryptedMapping:
-    value: dict[str, Any] | None
-    scheme: str
-
-
-@dataclass(frozen=True)
-class EncryptedValue:
-    value: str | None
-    scheme: str
-
-
 @runtime_checkable
-class SecretEnvelopePort(Protocol):
-    def encrypt_mapping(self, value: dict[str, Any] | None) -> EncryptedMapping: ...
+class CredentialClassifier(Protocol):
+    """Which integration values are credentials.
 
-    def encrypt_url(self, value: str | None) -> EncryptedValue: ...
+    Credentials are never persisted on the integration record: they are stored
+    through ``IntegrationSecretService`` and replaced by a ``secret://`` reference.
+    """
+
+    def is_credential(self, key: str, value: Any) -> bool: ...
+
+    def url_has_credentials(self, url: str) -> bool: ...
 
 
 @dataclass(frozen=True)

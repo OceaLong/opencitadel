@@ -11,6 +11,7 @@ from kubernetes.client.exceptions import ApiException
 from pydantic import ValidationError
 from urllib3.exceptions import HTTPError
 
+from .capabilities import capability_manifest
 from .config import ActuatorSettings
 from .contracts import (
     ActuatorEnvelope,
@@ -18,11 +19,14 @@ from .contracts import (
     EvidenceItem,
     GetOperationRequest,
     GetTargetRequest,
+    PlanEnvelope,
+    PlanOperationRequest,
     RestartRequest,
     RollbackRequest,
     ScaleRequest,
     TargetIdentity,
     operation_payload_digest,
+    plan_digest,
 )
 from .k8s_writer import (
     OPERATION_ANNOTATION,
@@ -518,6 +522,126 @@ class Actuator:
             target_uid,
             {},
         )
+
+    def _plan(
+        self,
+        action: str,
+        namespace: str,
+        workload: str,
+        kind: str,
+        parameters: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        capability_hash = capability_manifest(self.settings.target_ref)["overall_capability_hash"]
+
+        def failure(code: ActuatorErrorCode) -> dict[str, Any]:
+            return PlanEnvelope(
+                action=str(action)[:200],
+                capability_hash=capability_hash,
+                error_code=code,
+                error_message=code.value,
+            ).model_dump(mode="json")
+
+        try:
+            request = PlanOperationRequest(
+                action=action,
+                namespace=namespace,
+                workload=workload,
+                kind=kind,
+                parameters=parameters or {},
+            )
+            expected = {"scale_workload": {"replicas"}}.get(request.action, set())
+            if set(request.parameters) != expected:
+                raise JournalFailure(ActuatorErrorCode.OPERATION_CONFLICT, "parameters")
+            if request.action == "scale_workload":
+                ScaleRequest(
+                    namespace=namespace,
+                    workload=workload,
+                    kind=kind,
+                    replicas=request.parameters["replicas"],
+                    idempotency_key="plan",
+                    operation_id="plan",
+                    payload_digest="0" * 64,
+                    target_uid="plan",
+                )
+            registered = require_workload(self.settings, namespace, workload)
+            if registered.kind != kind or (
+                request.action == "rollback_workload" and kind != "deployment"
+            ):
+                raise JournalFailure(ActuatorErrorCode.KIND_MISMATCH, "kind mismatch")
+            if request.action == "scale_workload":
+                require_replicas_in_bounds(registered, request.parameters["replicas"])
+            planned = self._k8s_factory().plan(
+                request.action,
+                {"namespace": namespace, "workload": workload, "kind": kind},
+                request.parameters,
+            )
+            # The same literal policy as the journal: a plan never shows what
+            # the send would refuse to persist (env values, commands, secrets).
+            require_safe_patch(planned["patch"])
+            before = planned["before"]
+            target = TargetIdentity(
+                target_ref=self.settings.target_ref,
+                namespace=namespace,
+                workload=workload,
+                kind=kind,
+                uid=before["uid"],
+            )
+            result = PlanEnvelope(
+                action=request.action,
+                target=target,
+                capability_hash=capability_hash,
+                before_snapshot=before,
+                planned_patch=planned["patch"],
+                impact_summary=self._plan_summary(request.action, target, before, planned),
+                plan_digest=plan_digest(
+                    request.action,
+                    target.model_dump(mode="json"),
+                    capability_hash,
+                    before,
+                    planned["patch"],
+                ),
+            ).model_dump(mode="json")
+        except TargetDenied as exc:
+            return failure(ActuatorErrorCode(str(exc)))
+        except JournalFailure as exc:
+            return failure(exc.code)
+        except NoRollbackRevision:
+            return failure(ActuatorErrorCode.NO_ROLLBACK_REVISION)
+        except WorkloadNotFound:
+            return failure(ActuatorErrorCode.TARGET_NOT_FOUND)
+        except ValidationError:
+            return failure(ActuatorErrorCode.OPERATION_CONFLICT)
+        except (ApiException, OSError, RuntimeError, HTTPError, ValueError):
+            return failure(ActuatorErrorCode.K8S_ERROR)
+        if len(canonical(result).encode()) > self.settings.max_output_bytes:
+            return failure(ActuatorErrorCode.OUTPUT_TOO_LARGE)
+        return result
+
+    @staticmethod
+    def _plan_summary(
+        action: str, target: TargetIdentity, before: dict[str, Any], planned: dict[str, Any]
+    ) -> str:
+        name = f"{target.kind}/{target.workload} in {target.namespace}"
+        if action == "scale_workload":
+            return (
+                f"Scale {name}: replicas {before['replicas']} -> "
+                f"{planned['patch']['spec']['replicas']}."
+            )
+        if action == "rollback_workload":
+            revision = planned["after_hint"].get("rolled_back_to_revision")
+            return f"Roll back {name} to ReplicaSet revision {revision} (pod template replaced)."
+        return f"Restart {name}: rolling recreation of {before['replicas']} replica(s)."
+
+    async def plan_operation(
+        self,
+        action: str,
+        namespace: str,
+        workload: str,
+        kind: str,
+        parameters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Read-only plan of a registered action; never patches or journals."""
+        return await self._offload(self._plan, action, namespace, workload, kind, parameters)
 
     def _query(self, operation_id: str) -> dict[str, Any]:
         try:

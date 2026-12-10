@@ -4,6 +4,11 @@ Usage::
 
     python -m app.rebuild_execution_projection --scope user:<user_id>
     python -m app.rebuild_execution_projection --scope team:<team_id>
+    python -m app.rebuild_execution_projection --scope user:<user_id> --reexport-spans
+
+``--reexport-spans`` / ``--no-reexport-spans`` (default ``OTEL_REEXPORT_ON_REBUILD``)
+re-sends the replayed GenAI spans to the OTLP endpoint; by default a rebuild
+exports none, since they reached the collector when first projected.
 
 The scope is marked ``rebuilding`` in ``execution_poisoned_scopes`` before the
 projection is torn down, which (a) removes it from the kernel's pending-scope
@@ -32,6 +37,8 @@ from app.domain.models.scope import OwnerScope
 from app.infrastructure.execution.models import ExecutionPoisonedScopeORM
 from app.infrastructure.execution.postgres_formal_projector import PostgresFormalProjector
 from app.infrastructure.execution.postgres_run_decision_source import PostgresRunDecisionSource
+from app.infrastructure.observability.genai_exporter import GenAISpanExporter
+from app.infrastructure.observability.genai_spans import GenAISpanDeriver
 from app.infrastructure.repositories.db_audit_repository import DBAuditRepository
 from app.infrastructure.storage.postgres import Postgres
 from core.config import load_deployment_settings
@@ -91,10 +98,22 @@ async def _clear_marker(session_factory, authorization, key) -> None:
 
 
 async def rebuild(
-    raw_scope: str, *, view_only: bool = False, target_algorithm_version: int = 1
+    raw_scope: str,
+    *,
+    view_only: bool = False,
+    target_algorithm_version: int = 1,
+    reexport_spans: bool | None = None,
 ) -> int:
     owner_scope, key = _parse_scope(raw_scope)
     settings = load_deployment_settings()
+    if reexport_spans is None:
+        reexport_spans = settings.otel_reexport_on_rebuild
+    # A one-shot operator process: the exporter's own OTLP channel is the only one.
+    span_exporter = (
+        GenAISpanExporter(settings=settings)
+        if reexport_spans and settings.otel_enabled and not view_only
+        else None
+    )
     authorization = AuthorizationContext.system(_ACTOR)
     postgres = Postgres(settings)
     await postgres.init()
@@ -159,8 +178,10 @@ async def rebuild(
             projector = PostgresFormalProjector(
                 session_factory=session_factory,
                 authorization=authorization,
+                span_exporter=span_exporter,
+                span_deriver=GenAISpanDeriver(capture_content=settings.otel_capture_content),
             )
-            result = await projector.rebuild(owner_scope)
+            result = await projector.rebuild(owner_scope, reexport_spans=span_exporter is not None)
             recovered = await PostgresRunDecisionSource(
                 session_factory=session_factory,
                 authorization=authorization,
@@ -176,6 +197,14 @@ async def rebuild(
                 "Runs with invalid decision inputs remain quarantined"
             )
     finally:
+        if span_exporter is not None:
+            # Drains the batch queue before the process exits.
+            span_exporter.shutdown()
+            status = span_exporter.status()
+            print(
+                f"scope {key}: GenAI spans re-exported={status.exported_total} "
+                f"errors={status.errors_total}"
+            )
         await postgres.shutdown()
     return 0
 
@@ -201,6 +230,12 @@ def main(argv: list[str] | None = None) -> int:
         default=1,
         help="Installed read algorithm version for --view-only",
     )
+    parser.add_argument(
+        "--reexport-spans",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Re-export replayed GenAI spans (default: OTEL_REEXPORT_ON_REBUILD)",
+    )
     args = parser.parse_args(argv)
     try:
         _parse_scope(args.scope)
@@ -208,7 +243,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(error))
     return asyncio.run(
         rebuild(
-            args.scope, view_only=args.view_only, target_algorithm_version=args.algorithm_version
+            args.scope,
+            view_only=args.view_only,
+            target_algorithm_version=args.algorithm_version,
+            reexport_spans=args.reexport_spans,
         )
     )
 

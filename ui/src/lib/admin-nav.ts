@@ -1,4 +1,11 @@
-import { IconAdmin, IconAudit, IconInvitation, IconSecurity, IconUsers } from "@/lib/icons";
+import {
+  IconActivity,
+  IconAdmin,
+  IconAudit,
+  IconInvitation,
+  IconSecurity,
+  IconUsers,
+} from "@/lib/icons";
 
 export type AdminNavItem = {
   href: string;
@@ -19,6 +26,7 @@ export const ADMIN_NAV_ITEMS: AdminNavItem[] = [
     icon: IconAdmin,
     adminOnly: true,
   },
+  { href: "/admin/observability", labelKey: "observability", icon: IconActivity, adminOnly: true },
   { href: "/admin/audit", labelKey: "audit", icon: IconAudit },
   { href: "/admin/governance", labelKey: "governance", icon: IconSecurity },
   { href: "/admin/compliance", labelKey: "evidence", icon: IconAudit, exact: true },

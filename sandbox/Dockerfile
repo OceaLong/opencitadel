@@ -7,7 +7,7 @@ ARG PIP_TRUSTED_HOST=mirrors.aliyun.com
 ARG PIP_DEFAULT_TIMEOUT=300
 ARG PIP_RETRIES=5
 ARG UV_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
-ARG UV_VERSION=0.11.33
+ARG UV_VERSION=0.13.6
 ARG UV_HTTP_TIMEOUT=300
 ARG PYPI_FILES_MIRROR=https://mirrors.aliyun.com/pypi/packages/
 ARG NPM_CONFIG_REGISTRY=https://registry.npmmirror.com
@@ -30,7 +30,8 @@ RUN sed -i 's|http://archive.ubuntu.com/ubuntu/|http://mirrors.aliyun.com/ubuntu
 # 4.更新和安装基础软件后并移除依赖
 RUN apt-get update && apt-get install -y --no-install-recommends \
     sudo bc curl wget gnupg software-properties-common supervisor \
-    socat xvfb x11vnc websockify git unzip \
+    xvfb x11vnc git unzip \
+    && apt-get install -y --only-upgrade libc-bin libc6 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -65,11 +66,12 @@ RUN mkdir -p /etc/apt/keyrings && \
 # 9.将npm镜像源设置为可覆盖的 registry
 RUN npm config set registry "${NPM_CONFIG_REGISTRY}"
 
-# npm 12.0.2 still bundles vulnerable versions of these dependencies.
+# npm 12.2.3 still bundles vulnerable versions of these dependencies (tar 8 fixes are
+# incompatible with npm; see .trivyignore).
 # Apply compatible upstream fixes until npm incorporates them.
-RUN npm install -g npm@12.0.2 && \
+RUN npm install -g npm@12.2.3 && \
     cd /tmp && \
-    for package in brace-expansion@5.0.11 undici@6.28.1 ip-address@10.3.1 tar@7.5.21; do \
+    for package in brace-expansion@5.0.11 undici@6.29.1 ip-address@10.3.1 tar@7.5.24; do \
       name="${package%@*}"; \
       archive="$(npm pack "$package" --silent)"; \
       destination="$(npm root -g)/npm/node_modules/$name"; \
@@ -117,13 +119,21 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # 15.拷贝当前整个项目文件
 COPY . .
+
+# 15.1 code.execute 脚本客户端库（仅标准库）装入 /venv 的 site-packages，脚本可直接
+#      `import opencitadel_tools`；回调 spool 根目录仅 ubuntu 可访问
+COPY --chmod=0644 tools_client/opencitadel_tools.py /venv/lib/python3.12/site-packages/opencitadel_tools.py
+RUN install -d -m 0700 /home/ubuntu/.opencitadel /home/ubuntu/.opencitadel/callbacks && \
+    /venv/bin/python -c "import opencitadel_tools"
+
 RUN chown -R ubuntu:ubuntu /sandbox /home/ubuntu
 
 # 16.将supervisord.conf拷贝至supervisor服务配置目录中
 COPY supervisord.conf /etc/supervisor/conf.d/sandbox.conf
 
-# 17.暴露端口: 8080(FastAPI) 9222(CDP) 5900(vnc)
-EXPOSE 8080 9222 5900 5901
+# 17.暴露端口: 仅 8080(FastAPI，含受 token 保护的 /vnc 与 /cdp 反代)；
+#    Chromium 远程调试(8222)与 x11vnc(5900) 只监听容器回环地址
+EXPOSE 8080
 
 # 18.额外的环境变量配置
 ENV CHROME_ARGS=""

@@ -60,8 +60,14 @@ def test_record_rate_limit_rejected_increments_by_bucket():
     assert after - before == 1.0
 
 
-def test_record_service_key_auth_failure_increments():
-    before = _value("service_key_auth_failures_total", {})
+def test_record_service_key_auth_failure_increments_by_reason():
+    # Invalid keys and valid-but-refused keys (team mismatch, auditor owner)
+    # are separate series.
+    for reason in ("invalid", "refused"):
+        before = _value("service_key_auth_failures_total", {"reason": reason})
+        record_service_key_auth_failure(reason)
+        after = _value("service_key_auth_failures_total", {"reason": reason})
+        assert after - before == 1.0
+    before = _value("service_key_auth_failures_total", {"reason": "invalid"})
     record_service_key_auth_failure()
-    after = _value("service_key_auth_failures_total", {})
-    assert after - before == 1.0
+    assert _value("service_key_auth_failures_total", {"reason": "invalid"}) - before == 1.0

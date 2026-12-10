@@ -97,7 +97,7 @@ class _KnowledgeRepo:
         self.get_kb = AsyncMock(return_value=SimpleNamespace(settings={}))
         self.vector_search_chunks_for_version = AsyncMock(return_value=[])
         self.bm25_search_chunks_for_version = AsyncMock(return_value=[])
-        self.get_related_chunk_ids_for_version = AsyncMock(return_value=[])
+        self.get_related_chunk_seeds_for_version = AsyncMock(return_value=[])
         self.get_chunks_by_ids_for_version = AsyncMock(return_value=[])
         self.get_parents_by_ids_for_version = AsyncMock(return_value=[])
 
@@ -312,7 +312,7 @@ async def test_initial_keyword_policy_retrieves_without_any_enhancement_model():
     assert response.degraded_reasons == ()
     repo.bm25_search_chunks_for_version.assert_awaited_once()
     repo.vector_search_chunks_for_version.assert_not_awaited()
-    repo.get_related_chunk_ids_for_version.assert_not_awaited()
+    repo.get_related_chunk_seeds_for_version.assert_not_awaited()
     repo.get_chunks_by_ids_for_version.assert_not_awaited()
     vector.embed.assert_not_awaited()
     llm.invoke.assert_not_awaited()
@@ -461,7 +461,7 @@ async def test_vector_transaction_rolls_back_before_bm25_fallback_returns():
 async def test_graph_failure_keeps_core_results_and_degrades_graph_only():
     repo = _KnowledgeRepo()
     repo.bm25_search_chunks_for_version.return_value = [_record()]
-    repo.get_related_chunk_ids_for_version.side_effect = RuntimeError("graph unavailable")
+    repo.get_related_chunk_seeds_for_version.side_effect = RuntimeError("graph unavailable")
     vector = MagicMock()
     vector.embed = AsyncMock()
 

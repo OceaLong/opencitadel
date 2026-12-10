@@ -30,10 +30,18 @@ export type SessionsData = {
  */
 export type SessionMode = "ask" | "agent";
 
+/** A bound skill; at most one per session is primary (its full text is inlined). */
+export type SkillBinding = {
+  skill_id: string;
+  primary?: boolean;
+};
+
 export type CreateSessionParams = {
   title?: string;
   model_id?: string;
   skill_id?: string;
+  /** The whole binding set; omit to keep it unchanged. */
+  skill_bindings?: SkillBinding[];
   thinking_enabled?: boolean;
   knowledge_base_id?: string;
   knowledge_base_version_id?: string;
@@ -135,6 +143,8 @@ export type SessionDetail = Session & {
   events_next_cursor?: string | null;
   model_id?: string | null;
   skill_id?: string | null;
+  /** Primary first-class binding plus the skills the model may load (P3-11). */
+  skill_bindings?: SkillBinding[];
   thinking_enabled?: boolean;
   model?: InferenceModel | null;
   skill?: SkillSummary | null;
@@ -148,6 +158,7 @@ export type SessionDetail = Session & {
 export type UpdateSessionConfigParams = {
   model_id?: string;
   skill_id?: string;
+  skill_bindings?: SkillBinding[];
   thinking_enabled?: boolean;
   operator_domains?: string[];
 };
@@ -206,6 +217,34 @@ export type SSEEventType =
  */
 type AskEventBase = { ask_id: string } & EventMeta;
 
+/** MCP 输入请求（elicitation）字段：仅平面原始类型（服务端文本已脱敏、截断）。 */
+export type InputRequestField = {
+  type: "string" | "number" | "integer" | "boolean" | "array";
+  title?: string;
+  description?: string;
+  format?: "email" | "date" | "date-time";
+  enum?: string[];
+  items?: { type: "string"; enum: string[] };
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
+  default?: string | number | boolean | string[];
+};
+
+export type InputRequestSchema = {
+  type: "object";
+  properties: Record<string, InputRequestField>;
+  required?: string[];
+};
+
+export type InputRequestAnswer = {
+  action: "accept" | "decline" | "cancel";
+  content?: Record<string, string | number | boolean | string[]> | null;
+};
+
 export type AskEventData =
   | (AskEventBase & {
       status: "pending";
@@ -213,8 +252,13 @@ export type AskEventData =
       choices: string[];
       tool_name?: string;
       subject_activity_id?: string;
+      /** "mcp_input"：MCP 服务端发起的输入请求，经输入请求接口应答（非审批）。 */
+      source?: "mcp_input";
+      server?: string;
+      requested_schema?: InputRequestSchema;
+      expires_at?: string;
     })
-  | (AskEventBase & { status: "resolved" | "declined"; choice: string })
+  | (AskEventBase & { status: "resolved" | "declined"; choice: string; action?: string })
   | (AskEventBase & { status: "expired" });
 
 export type PendingAskEventData = Extract<AskEventData, { status: "pending" }>;
@@ -270,6 +314,9 @@ export type SSEEventData =
         status?: string | null;
         progress: number;
         message: string;
+        /** Streamed model text (`kind: "text_delta"`): per-attempt order and one bounded slice. */
+        seq?: number;
+        text?: string;
       } & EventMeta;
     };
 

@@ -470,6 +470,7 @@ async def test_context_prepare_real_worker_commits_one_durable_manifest(definiti
     from app.application.ports.context_preparation import ContextCompilerInput
     from app.domain.execution.context_models import (
         ContextBoundary,
+        ContextHandle,
         ContextMessage,
         ContextPolicy,
         ContextSource,
@@ -525,6 +526,7 @@ async def test_context_prepare_real_worker_commits_one_durable_manifest(definiti
                 protected=True,
             ),
         ),
+        handles=(ContextHandle(source_id=f"current:{digest}", handle="task"),),
     )
 
     async def materialize(*args, **kwargs):
@@ -1088,7 +1090,7 @@ async def test_v01_approval_resumes_original_planner_and_handler_after_head_swit
             old,
             "DecideApproval",
             {
-                "approval_id": str(waiting.pending_approval_id),
+                "approval_id": str(waiting.pending_approvals[0].approval_id),
                 "decision": "approved",
                 "actor_user_id": str(principal.user_id),
             },
@@ -1101,7 +1103,7 @@ async def test_v01_approval_resumes_original_planner_and_handler_after_head_swit
             new,
             "DecideApproval",
             {
-                "approval_id": str(waiting.pending_approval_id),
+                "approval_id": str(waiting.pending_approvals[0].approval_id),
                 "decision": "approved",
                 "actor_user_id": str(principal.user_id),
             },
@@ -1142,6 +1144,79 @@ async def test_production_publisher_registers_exact_boot_without_moving_heads(de
     async with sessions() as db:
         await configure_session_authorization(db, AuthorizationContext.system("execution-kernel"))
         assert await db.scalar(select(func.count()).select_from(workers)) == 2
+
+
+async def test_p3_v2_agent_run_keeps_pin_and_legacy_planner_after_v3_head(definition_runtime):
+    from app.application.execution.decisions.agent_v3 import plan_agent_v3
+    from app.composition.execution_definitions import build_code_definitions, worker_capabilities
+
+    service, scope, principal, sessions = definition_runtime
+    registry = build_code_definitions()
+    two, three = (
+        next(
+            value
+            for value in registry.manifests
+            if value.family == RunFamily.AGENT and value.definition_version == version
+        )
+        for version in (2, 3)
+    )
+    async with sessions() as db:
+        await configure_session_authorization(db, AuthorizationContext.system("execution-kernel"))
+        store = PostgresDefinitionStore(db)
+        for value in registry.manifests:
+            await store.register(value)
+        await store.seed_head(two)
+        await store.heartbeat(
+            worker_capabilities(registry, worker_id="p3-v3-worker", boot_id="boot-1"),
+            ttl=timedelta(seconds=30),
+        )
+        await db.commit()
+    auth = AuthorizationContext.for_principal(principal, scope=scope)
+    old_command, old_run = uuid4(), uuid4()
+    async with service.uow_factory(auth) as work:
+        assert (
+            await PostgresDefinitionStore(work.db_session).pin_admission(
+                family=RunFamily.AGENT,
+                scope_key=f"user:{scope.user_id}",
+                command_id=old_command,
+                run_id=old_run,
+            )
+            == two.pin
+        )
+        await work.commit()
+    async with sessions() as db:
+        await configure_session_authorization(db, AuthorizationContext.system("execution-kernel"))
+        assert (
+            await PostgresDefinitionStore(db).publish_head(
+                three.pin,
+                expected_digest=two.digest,
+                actor_user_id=principal.user_id,
+                request_id=str(uuid4()),
+                reason="Publish round-batch Agent planner",
+            )
+            == three.pin
+        )
+        await db.commit()
+    async with service.uow_factory(auth) as work:
+        store = PostgresDefinitionStore(work.db_session)
+        repeated = await store.pin_admission(
+            family=RunFamily.AGENT,
+            scope_key=f"user:{scope.user_id}",
+            command_id=old_command,
+            run_id=old_run,
+        )
+        fresh = await store.pin_admission(
+            family=RunFamily.AGENT,
+            scope_key=f"user:{scope.user_id}",
+            command_id=uuid4(),
+            run_id=uuid4(),
+        )
+        await work.commit()
+    assert repeated == two.pin
+    assert fresh == three.pin
+    # The v2 pin still resolves to the per-call legacy planner, v3 to round batches.
+    assert registry.resolve(repeated).planner.__name__ == "_plan_agent"
+    assert registry.resolve(fresh).planner is plan_agent_v3
 
 
 async def test_non_context_definition_does_not_require_chat_candidates(definition_runtime):
@@ -1196,7 +1271,11 @@ async def test_migration_seed_is_atomic_repeatable_and_preserves_changed_head(
     assert await seed_execution_definition_heads(settings) == count
     assert await seed_execution_definition_heads(settings) == count
     original = registry.manifests[0]
-    replacement = original.model_copy(update={"definition_version": 3})
+    # A version above every released one (agent now ships v1..v3).
+    changed_version = 1 + max(
+        value.definition_version for value in registry.manifests if value.family == original.family
+    )
+    replacement = original.model_copy(update={"definition_version": changed_version})
     # A kernel fixture establishes a previously changed head. Runtime head
     # changes are separately exercised through current admin authorization.
     async with sessions() as db:
@@ -1204,7 +1283,7 @@ async def test_migration_seed_is_atomic_repeatable_and_preserves_changed_head(
         await db.execute(
             definitions.insert().values(
                 family=replacement.family.value,
-                definition_version=3,
+                definition_version=changed_version,
                 manifest_digest=replacement.digest,
                 body=replacement.model_dump(mode="json"),
             )

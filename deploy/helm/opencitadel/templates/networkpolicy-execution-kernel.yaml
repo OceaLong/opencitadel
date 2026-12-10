@@ -55,6 +55,15 @@ spec:
       ports:
         - {protocol: TCP, port: 8090}
     {{- end }}
+    {{- if (.Values.mcpRunner | default dict).enabled }}
+    # stdio MCP 服务所在的 mcp-runner Pod（Bearer 鉴权的 streamable HTTP）。
+    - to:
+        - podSelector:
+            matchLabels:
+              opencitadel.io/mcp-runner: "true"
+      ports:
+        - {protocol: TCP, port: 8090}
+    {{- end }}
     # 外部出站（LLM 推理 / webhook 等）。仅公网，排除集群与私有网段，
     # 防止经 80/443 横向访问集群内私有服务（纵深防御）。生产建议改为经
     # 出站代理（如 squid）并把此处收敛到该代理的 podSelector。

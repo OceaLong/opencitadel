@@ -77,3 +77,92 @@ async def test_get_by_hash_filters_expired_and_revoked_keys() -> None:
             assert (await repo.get_by_hash(revoked.key_hash)) is None
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("postgres_integration")
+async def test_scopes_round_trip_under_the_owner_and_stay_owner_private() -> None:
+    """P4-06: a key's scopes persist with it and follow the key's owner-only RLS."""
+    from sqlalchemy import func, select
+    from sqlalchemy import text as sa_text
+
+    from app.domain.models.scope import Principal
+    from app.infrastructure.models.service_api_key import ServiceApiKeyScopeORM
+
+    settings = load_deployment_settings()
+    engine = create_async_engine(settings.sqlalchemy_database_uri)
+    session_factory = authenticated_session_factory(engine, signing_secret=settings.session_secret)
+    owner_id = f"apikey-scope-user-{uuid.uuid4()}"
+    other_id = f"apikey-scope-other-{uuid.uuid4()}"
+    key = ServiceApiKey(
+        id=f"{owner_id}-k",
+        owner_user_id=owner_id,
+        name="scoped",
+        key_hash=f"hash-{owner_id}",
+        prefix="oc_test",
+        scopes=("a2a:invoke", "runs:read"),
+    )
+
+    def _as(user_id: str) -> AuthorizationContext:
+        return AuthorizationContext.for_principal(Principal(user_id=user_id))
+
+    try:
+        async with session_factory() as setup:
+            await configure_session_authorization(setup, AuthorizationContext.system("setup"))
+            for user_id in (owner_id, other_id):
+                await setup.execute(
+                    insert(UserORM).values(
+                        id=user_id, email=f"{user_id}@test.local", username=user_id
+                    )
+                )
+            await setup.commit()
+        async with session_factory() as write:
+            await configure_session_authorization(write, _as(owner_id))
+            await DBServiceApiKeyRepository(write).save(key)
+            await write.commit()
+
+        async with session_factory() as read:
+            await configure_session_authorization(read, _as(owner_id))
+            (listed,) = await DBServiceApiKeyRepository(read).list_for_user(owner_id)
+            assert listed.scopes == ("a2a:invoke", "runs:read")
+            assert listed.legacy_full is False
+            assert listed.team_id is None
+        async with session_factory() as read:
+            await configure_session_authorization(read, AuthorizationContext.system("auth"))
+            found = await DBServiceApiKeyRepository(read).get_by_hash(key.key_hash)
+            assert found is not None
+            assert found.allows("a2a:invoke")
+            assert not found.allows("approvals:decide")
+        # The A2A tasks the key started (an a2a:invoke-only key reads only these).
+        session_id = f"{owner_id}-session"
+        async with session_factory() as setup:
+            await configure_session_authorization(setup, AuthorizationContext.system("setup"))
+            await setup.execute(
+                sa_text("INSERT INTO sessions (id, owner_user_id) VALUES (:id, :owner)"),
+                {"id": session_id, "owner": owner_id},
+            )
+            await setup.commit()
+        async with session_factory() as write:
+            await configure_session_authorization(write, _as(owner_id))
+            repo = DBServiceApiKeyRepository(write)
+            await repo.record_task(key.id, session_id)
+            await repo.record_task(key.id, session_id)  # idempotent
+            await write.commit()
+        async with session_factory() as read:
+            await configure_session_authorization(read, _as(owner_id))
+            repo = DBServiceApiKeyRepository(read)
+            assert await repo.started_task(key.id, session_id)
+            assert not await repo.started_task(key.id, f"{owner_id}-other")
+        async with session_factory() as read:
+            await configure_session_authorization(read, _as(other_id))
+            assert not await DBServiceApiKeyRepository(read).started_task(key.id, session_id)
+        async with session_factory() as read:
+            await configure_session_authorization(read, _as(other_id))
+            count = await read.scalar(
+                select(func.count())
+                .select_from(ServiceApiKeyScopeORM)
+                .where(ServiceApiKeyScopeORM.key_id == key.id)
+            )
+            assert count == 0
+    finally:
+        await engine.dispose()

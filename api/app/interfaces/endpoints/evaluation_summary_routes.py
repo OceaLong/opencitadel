@@ -1,4 +1,4 @@
-"""Safe paged score metadata and persistent evaluation revision invalidations."""
+"""Safe paged score metadata, pairwise win rates and persistent revision invalidations."""
 
 import asyncio
 import json
@@ -10,7 +10,14 @@ from sse_starlette import EventSourceResponse, ServerSentEvent
 
 from app.application.evaluation.summary_service import SummaryService
 from app.domain.evaluation.errors import DatasetNotFound
+from app.domain.evaluation.pairwise import (
+    PairwisePage,
+    PairwisePairSummary,
+    PairwiseResultView,
+    pairwise_win_rate,
+)
 from app.domain.evaluation.summary import BatchListPage, SummaryPage
+from app.domain.models.authorization import AuthorizationContext
 from app.domain.models.scope import WorkspaceContext
 from app.interfaces.auth_dependencies import get_workspace_context
 from app.interfaces.endpoints.evaluation_dataset_routes import DatasetRoute, authorize
@@ -63,6 +70,40 @@ async def summary(
             evaluation_revision=evaluation_revision,
             cursor=cursor,
             limit=limit,
+        )
+    )
+
+
+@router.get("/{batch_id}/pairwise", response_model=Response[PairwisePage])
+async def pairwise(
+    batch_id: UUID,
+    ctx: WorkspaceContext = Depends(get_workspace_context),
+    batch_service=Depends(get_batch_service),
+):
+    authorize(ctx)
+    async with batch_service.suites.uow_factory(
+        AuthorizationContext.for_principal(ctx.principal, scope=ctx.scope)
+    ) as work:
+        await work.evaluation_dataset.authorize(ctx.scope, ctx.principal, write=False)
+        await work.evaluation_batch.get(ctx.scope, batch_id)
+        results = await work.evaluation_score.pairwise(ctx.scope, batch_id)
+    groups = {}
+    for result in results:
+        groups.setdefault((result.config_a, result.config_b), []).append(result)
+    return Response(
+        data=PairwisePage(
+            pairs=tuple(
+                PairwisePairSummary(
+                    config_a=config_a,
+                    config_b=config_b,
+                    **pairwise_win_rate(group).model_dump(),
+                )
+                for (config_a, config_b), group in groups.items()
+            ),
+            results=tuple(
+                PairwiseResultView.model_validate(result.model_dump(exclude={"reason", "batch_id"}))
+                for result in results
+            ),
         )
     )
 

@@ -33,6 +33,19 @@ class EvidenceSessionListResponse(BaseModel):
     sessions: list[EvidenceSessionItem] = Field(default_factory=list)
 
 
+class SigningKeyItem(BaseModel):
+    key_id: str
+    algorithm: str
+    public_key_b64: str
+    valid_from: str
+    valid_until: str | None = None
+    retired_at: str | None = None
+
+
+class SigningKeysResponse(BaseModel):
+    keys: list[SigningKeyItem] = Field(default_factory=list)
+
+
 class ComplianceReportResponse(BaseModel):
     report: dict[str, Any]
 
@@ -40,6 +53,8 @@ class ComplianceReportResponse(BaseModel):
 class ApprovalOutcomes(BaseModel):
     approved: int = 0
     rejected: int = 0
+    # declined_with_feedback: one call refused, the Run continued.
+    declined: int = 0
     cancelled: int = 0
 
 

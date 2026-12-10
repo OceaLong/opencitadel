@@ -368,6 +368,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/observability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Observability Status */
+        get: operations["get_observability_status_api_admin_observability_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/overview": {
         parameters: {
             query?: never;
@@ -379,6 +396,108 @@ export interface paths {
         get: operations["overview_api_admin_overview_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/runtime-policy/cedar": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Current Cedar Policy */
+        get: operations["get_current_cedar_policy_api_admin_runtime_policy_cedar_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/runtime-policy/cedar/revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Publish Cedar Policy */
+        post: operations["publish_cedar_policy_api_admin_runtime_policy_cedar_revisions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/runtime-policy/cedar/simulate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Simulate Cedar Policy */
+        post: operations["simulate_cedar_policy_api_admin_runtime_policy_cedar_simulate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/runtime-policy/cedar/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate Cedar Policy */
+        post: operations["validate_cedar_policy_api_admin_runtime_policy_cedar_validate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/secrets/kek": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Kek Status */
+        get: operations["kek_status_api_admin_secrets_kek_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/secrets/kek/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rotate Kek */
+        post: operations["rotate_kek_api_admin_secrets_kek_rotate_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -603,6 +722,23 @@ export interface paths {
         put?: never;
         /** Decide Approval */
         post: operations["decide_approval_api_approval_batches__approval_id__commands_decide_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/approval-batches/{batch_id}/commands/decide-batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Decide Approval Batch */
+        post: operations["decide_approval_batch_api_approval_batches__batch_id__commands_decide_batch_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -865,6 +1001,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/compliance/signing-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Signing Keys
+         * @description Evidence manifest signing public keys (active and retired), never private keys.
+         */
+        get: operations["list_signing_keys_api_compliance_signing_keys_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/evaluation/archives": {
         parameters: {
             query?: never;
@@ -1011,6 +1167,23 @@ export interface paths {
         };
         /** Stream */
         get: operations["stream_api_evaluation_batches__batch_id__events_stream_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evaluation/batches/{batch_id}/pairwise": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Pairwise */
+        get: operations["pairwise_api_evaluation_batches__batch_id__pairwise_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1412,6 +1585,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/evaluation/recordings/{job_id}/rerecord": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rerecord Recording
+         * @description Re-run the recording's source case in recorded mode: real model calls, billed.
+         */
+        post: operations["rerecord_recording_api_evaluation_recordings__job_id__rerecord_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/evaluation/recordings/{job_id}/result": {
         parameters: {
             query?: never;
@@ -1524,6 +1717,40 @@ export interface paths {
         };
         /** Command */
         get: operations["command_api_evaluation_reviews_commands__command_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evaluation/suite/bundles/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Import Bundle */
+        post: operations["import_bundle_api_evaluation_suite_bundles_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evaluation/suite/versions/{version_id}/bundle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export Bundle */
+        get: operations["export_bundle_api_evaluation_suite_versions__version_id__bundle_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1930,6 +2157,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/execution-runs/{run_id}/delegations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Run Delegations
+         * @description The Run's delegations, in start order, with each child Run's status (P3-07).
+         */
+        get: operations["get_run_delegations_api_execution_runs__run_id__delegations_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/execution-runs/{run_id}/effects": {
         parameters: {
             query?: never;
@@ -2066,6 +2313,84 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/execution-runs/{run_id}/grant/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke Run Grant
+         * @description Withdraw the Run's delegated grant (P4-05): no approved call sends after it.
+         *
+         *     Only the Run's requester or an owner/admin of its team (403); a Run not
+         *     visible in the workspace is 404; ``revoked`` is false when the grant was
+         *     already revoked; 409 while a send still holds the grant past the timeout.
+         */
+        post: operations["revoke_run_grant_api_execution_runs__run_id__grant_revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/execution-runs/{run_id}/input-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Input Requests */
+        get: operations["list_input_requests_api_execution_runs__run_id__input_requests_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/execution-runs/{run_id}/input-requests/{request_id}/commands/answer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Answer Input Request */
+        post: operations["answer_input_request_api_execution_runs__run_id__input_requests__request_id__commands_answer_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/execution-runs/{run_id}/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Run Plan
+         * @description The Run's recorded plan and its version timeline (P3-08).
+         */
+        get: operations["get_run_plan_api_execution_runs__run_id__plan_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/execution-runs/{run_id}/steps": {
         parameters: {
             query?: never;
@@ -2160,6 +2485,26 @@ export interface paths {
         };
         /** Tool Intent Refresh Status */
         get: operations["tool_intent_refresh_status_api_execution_runs__run_id__tool_intents__activity_id__refresh__command_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/execution-runs/{run_id}/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Run Tools
+         * @description Core tools, tool_search hits and the unexposed deferred catalog of one Run.
+         */
+        get: operations["get_run_tools_api_execution_runs__run_id__tools_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3675,6 +4020,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/service/approval-batches/{approval_id}/commands/decide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Service Key Decide Approval */
+        post: operations["service_key_decide_approval_api_service_approval_batches__approval_id__commands_decide_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sessions": {
         parameters: {
             query?: never;
@@ -4116,6 +4478,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/skills/{skill_id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 导出 SKILL.md（agentskills.io）
+         * @description The skill as an agentskills.io ``SKILL.md`` (visible skills only, P3-11).
+         */
+        get: operations["export_skill_api_skills__skill_id__export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/status": {
         parameters: {
             query?: never;
@@ -4167,6 +4549,60 @@ export interface paths {
         post?: never;
         /** Delete Team */
         delete: operations["delete_team_api_teams__team_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/teams/{team_id}/approver-groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Approver Groups */
+        get: operations["list_approver_groups_api_teams__team_id__approver_groups_get"];
+        put?: never;
+        /** Create Approver Group */
+        post: operations["create_approver_group_api_teams__team_id__approver_groups_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/teams/{team_id}/approver-groups/{group_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete Approver Group */
+        delete: operations["delete_approver_group_api_teams__team_id__approver_groups__group_id__delete"];
+        options?: never;
+        head?: never;
+        /** Rename Approver Group */
+        patch: operations["rename_approver_group_api_teams__team_id__approver_groups__group_id__patch"];
+        trace?: never;
+    };
+    "/api/teams/{team_id}/approver-groups/{group_id}/members/{user_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Add Approver Group Member */
+        put: operations["add_approver_group_member_api_teams__team_id__approver_groups__group_id__members__user_id__put"];
+        post?: never;
+        /** Remove Approver Group Member */
+        delete: operations["remove_approver_group_member_api_teams__team_id__approver_groups__group_id__members__user_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -4405,8 +4841,37 @@ export interface components {
             /** Username */
             username: string;
         };
+        /** AgentDelegationPolicy */
+        AgentDelegationPolicy: {
+            /**
+             * Default Budget Fraction
+             * @default 0.25
+             */
+            default_budget_fraction: number;
+            /**
+             * Max Depth
+             * @default 1
+             */
+            max_depth: number;
+            /**
+             * Max Fanout
+             * @default 4
+             */
+            max_fanout: number;
+        };
         /** AgentExecutionPolicy */
         AgentExecutionPolicy: {
+            /**
+             * Code Tool Callbacks Max
+             * @default 50
+             */
+            code_tool_callbacks_max: number;
+            delegation?: components["schemas"]["AgentDelegationPolicy"];
+            /**
+             * Max Attempts
+             * @default 3
+             */
+            max_attempts: number;
             /**
              * Max Iterations
              * @default 12
@@ -4417,6 +4882,52 @@ export interface components {
              * @default 2
              */
             max_retries: number;
+            /**
+             * Max Tool Calls Per Round
+             * @default 16
+             */
+            max_tool_calls_per_round: number;
+            /**
+             * Parallel Tool Calls
+             * @default 4
+             */
+            parallel_tool_calls: number;
+            /**
+             * Plan Required
+             * @default false
+             */
+            plan_required: boolean;
+            /**
+             * Plan Threshold Rounds
+             * @default 6
+             */
+            plan_threshold_rounds: number;
+            /**
+             * Retrieval Mode
+             * @default on_demand
+             * @enum {string}
+             */
+            retrieval_mode: "always" | "on_demand" | "off";
+            /**
+             * Run Token Cap
+             * @default 2000000
+             */
+            run_token_cap: number;
+            /**
+             * Stream Reasoning Summary
+             * @default false
+             */
+            stream_reasoning_summary: boolean;
+            /**
+             * Tool Schema Budget Tokens
+             * @default 8192
+             */
+            tool_schema_budget_tokens: number;
+            /**
+             * Tool Search Threshold
+             * @default 12
+             */
+            tool_search_threshold: number;
         };
         /** AlignmentEdit */
         AlignmentEdit: {
@@ -4723,6 +5234,24 @@ export interface components {
             /** Request Id */
             request_id: string;
         };
+        /**
+         * ApprovalBrief
+         * @description The parent's delegation brief of a delegated child Run's approval (P3-07).
+         */
+        ApprovalBrief: {
+            /** Summary */
+            summary: string;
+        };
+        /**
+         * ApprovalCredentialScopeView
+         * @description An integration credential the approved call would use: names only, never a value.
+         */
+        ApprovalCredentialScopeView: {
+            /** Integration Name */
+            integration_name: string;
+            /** Scope */
+            scope: string;
+        };
         /** ApprovalInboxItem */
         ApprovalInboxItem: {
             /**
@@ -4732,12 +5261,42 @@ export interface components {
             approval_id: string;
             /** Approval Kind */
             approval_kind: string;
+            /** Batch Id */
+            batch_id?: string | null;
+            brief?: components["schemas"]["ApprovalBrief"] | null;
+            /**
+             * Credential Scopes
+             * @default []
+             */
+            credential_scopes: components["schemas"]["ApprovalCredentialScopeView"][];
             /** Decided At */
             decided_at: string | null;
             /** Decided By User Id */
             decided_by_user_id: string | null;
             /** Decision */
             decision: string | null;
+            /** Invocation Id */
+            invocation_id?: string | null;
+            lineage?: components["schemas"]["ApprovalLineage"] | null;
+            /**
+             * Matched Policy Ids
+             * @default []
+             */
+            matched_policy_ids: string[];
+            /**
+             * Preview Changed
+             * @default false
+             */
+            preview_changed: boolean;
+            /**
+             * Preview Status
+             * @default none
+             * @enum {string}
+             */
+            preview_status: "ready" | "preview_unavailable" | "none";
+            /** Preview Summary */
+            preview_summary?: string | null;
+            quorum_progress?: components["schemas"]["ApprovalQuorumProgressView"] | null;
             /**
              * Requested At
              * Format: date-time
@@ -4761,8 +5320,12 @@ export interface components {
              * Format: uuid
              */
             subject_activity_id: string;
+            /** Subject Digest */
+            subject_digest?: string | null;
             /** Subject Label */
             subject_label: string;
+            /** Tier */
+            tier?: ("T0" | "T1" | "T2" | "T3") | null;
         };
         /** ApprovalInboxResponse */
         ApprovalInboxResponse: {
@@ -4779,6 +5342,18 @@ export interface components {
             arguments_json: string;
             /** Redacted */
             redacted: boolean;
+        };
+        /** ApprovalLineage */
+        ApprovalLineage: {
+            /** Delegation Id */
+            delegation_id?: string | null;
+            /** Parent Run Id */
+            parent_run_id?: string | null;
+            /**
+             * Root Run Id
+             * Format: uuid
+             */
+            root_run_id: string;
         };
         /**
          * ApprovalMode
@@ -4806,10 +5381,32 @@ export interface components {
              */
             cancelled: number;
             /**
+             * Declined
+             * @default 0
+             */
+            declined: number;
+            /**
              * Rejected
              * @default 0
              */
             rejected: number;
+        };
+        /**
+         * ApprovalQuorumProgressView
+         * @description A T2 approval's counted approvals against its quorum (``approvals`` of ``required``).
+         */
+        ApprovalQuorumProgressView: {
+            /** Approvals */
+            approvals: number;
+            /** Required */
+            required: number;
+        };
+        /** ApprovalQuorumView */
+        ApprovalQuorumView: {
+            /** Approvals */
+            approvals: number;
+            /** Required */
+            required: number;
         };
         /** ApprovalStats */
         ApprovalStats: {
@@ -4828,15 +5425,60 @@ export interface components {
             approval_id: string;
             /** Approval Kind */
             approval_kind?: string | null;
+            /** Batch Id */
+            batch_id?: string | null;
             /** Decision */
             decision?: string | null;
             public_preview?: components["schemas"]["ApprovalIntentPreview"] | null;
+            quorum_progress?: components["schemas"]["ApprovalQuorumView"] | null;
             /** Status */
             status?: string | null;
             /** Subject Activity Id */
             subject_activity_id?: string | null;
             /** Subject Digest */
             subject_digest?: string | null;
+            /** Tier */
+            tier?: ("T0" | "T1" | "T2" | "T3") | null;
+        };
+        /** ApproverGroupItem */
+        ApproverGroupItem: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Id */
+            id: string;
+            /** Members */
+            members: components["schemas"]["ApproverGroupMemberItem"][];
+            /** Name */
+            name: string;
+            /** Team Id */
+            team_id: string;
+        };
+        /** ApproverGroupListResponse */
+        ApproverGroupListResponse: {
+            /** Items */
+            items: components["schemas"]["ApproverGroupItem"][];
+        };
+        /** ApproverGroupMemberItem */
+        ApproverGroupMemberItem: {
+            /**
+             * Added At
+             * Format: date-time
+             */
+            added_at: string;
+            /** Added By */
+            added_by: string;
+            /** User Id */
+            user_id: string;
+        };
+        /** ApproverGroupNameRequest */
+        ApproverGroupNameRequest: {
+            /** Name */
+            name: string;
         };
         /** ArchiveReceipt */
         ArchiveReceipt: {
@@ -5117,6 +5759,41 @@ export interface components {
         BatchCommandRequest: {
             /** Request Id */
             request_id: string;
+        };
+        /** BatchDecisionRequest */
+        BatchDecisionRequest: {
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "approved" | "rejected" | "declined_with_feedback";
+            /** Expected Subject Digest */
+            expected_subject_digest: string | null;
+            /**
+             * Feedback
+             * @default
+             */
+            feedback: string;
+            /**
+             * Invocation Id
+             * Format: uuid
+             */
+            invocation_id: string;
+        };
+        /** BatchDecisionResult */
+        BatchDecisionResult: {
+            /** Approval Id */
+            approval_id: string | null;
+            /**
+             * Invocation Id
+             * Format: uuid
+             */
+            invocation_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "applied" | "subject_changed" | "not_pending";
         };
         /**
          * BatchEnvironment
@@ -5513,6 +6190,18 @@ export interface components {
             /** Repetition */
             repetition: number;
         };
+        /** CedarPolicyTextRequest */
+        CedarPolicyTextRequest: {
+            /** Text */
+            text: string;
+        };
+        /** CedarValidationResponse */
+        CedarValidationResponse: {
+            /** Errors */
+            errors: string[];
+            /** Valid */
+            valid: boolean;
+        };
         /** ChainStatus */
         ChainStatus: {
             /** Checked At */
@@ -5585,6 +6274,10 @@ export interface components {
              * @default 0.7
              */
             temperature: number;
+            /** Thinking Budget Tokens */
+            thinking_budget_tokens?: number | null;
+            /** Thinking Mode */
+            thinking_mode?: ("adaptive" | "budget") | null;
         };
         /**
          * ChatRequest
@@ -5602,6 +6295,11 @@ export interface components {
             model_id?: string | null;
             /** Request Id */
             request_id?: string | null;
+            /**
+             * Skill Bindings
+             * @description 会话技能绑定全集（最多一个 primary）；省略则不变
+             */
+            skill_bindings?: components["schemas"]["SkillBindingRequest"][] | null;
             /** Skill Id */
             skill_id?: string | null;
             /** Thinking Enabled */
@@ -6280,6 +6978,10 @@ export interface components {
         CreateServiceApiKeyRequest: {
             /** Name */
             name: string;
+            /** Scopes */
+            scopes: string[];
+            /** Team Id */
+            team_id?: string | null;
         };
         /**
          * CreateSessionRequest
@@ -6303,6 +7005,11 @@ export interface components {
              * @description Web Operator 目标系统归属: owned | third_party_saas
              */
             operator_scope?: string | null;
+            /**
+             * Skill Bindings
+             * @description 会话技能绑定全集（最多一个 primary）；省略则不变
+             */
+            skill_bindings?: components["schemas"]["SkillBindingRequest"][] | null;
             /** Skill Id */
             skill_id?: string | null;
             /** Thinking Enabled */
@@ -6346,6 +7053,11 @@ export interface components {
             id: string;
             /** Last Used At */
             last_used_at?: string | null;
+            /**
+             * Legacy Full
+             * @default false
+             */
+            legacy_full: boolean;
             /** Name */
             name: string;
             /** Plaintext */
@@ -6354,6 +7066,40 @@ export interface components {
             prefix: string;
             /** Revoked At */
             revoked_at?: string | null;
+            /**
+             * Scopes
+             * @default []
+             */
+            scopes: string[];
+            /** Team Id */
+            team_id?: string | null;
+        };
+        /** CurrentCedarPolicyResponse */
+        CurrentCedarPolicyResponse: {
+            /** Created At */
+            created_at: string | null;
+            /** Created By */
+            created_by: string | null;
+            /** Digest */
+            digest: string;
+            /** Effective Text */
+            effective_text: string;
+            /** Note */
+            note: string | null;
+            /** Schema Digest */
+            schema_digest: string;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "builtin" | "published";
+            /**
+             * Tiers
+             * @enum {string}
+             */
+            tiers: "baseline" | "template";
+            /** Workspace Text */
+            workspace_text: string | null;
         };
         /** CurrentHumanHead */
         CurrentHumanHead: {
@@ -6518,13 +7264,33 @@ export interface components {
             /** Revision */
             revision: number;
         };
+        /** DecideApprovalBatchRequest */
+        DecideApprovalBatchRequest: {
+            /** Decisions */
+            decisions: components["schemas"]["BatchDecisionRequest"][];
+        };
+        /** DecideApprovalBatchResponse */
+        DecideApprovalBatchResponse: {
+            /**
+             * Batch Id
+             * Format: uuid
+             */
+            batch_id: string;
+            /** Results */
+            results: components["schemas"]["BatchDecisionResult"][];
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+        };
         /** DecideApprovalRequest */
         DecideApprovalRequest: {
             /**
              * Decision
              * @enum {string}
              */
-            decision: "approved" | "rejected";
+            decision: "approved" | "rejected" | "declined_with_feedback";
             /**
              * Feedback
              * @default
@@ -6542,7 +7308,7 @@ export interface components {
              * Decision
              * @enum {string}
              */
-            decision: "approved" | "rejected";
+            decision: "approved" | "rejected" | "declined_with_feedback";
             /**
              * Run Id
              * Format: uuid
@@ -6637,6 +7403,14 @@ export interface components {
              */
             status: "pending" | "completed";
         };
+        /** DelegationOperationsPolicy */
+        DelegationOperationsPolicy: {
+            /**
+             * Auto Approve Read Only
+             * @default false
+             */
+            auto_approve_read_only: boolean;
+        };
         /**
          * DocStatus
          * @enum {string}
@@ -6699,6 +7473,12 @@ export interface components {
              * @default false
              */
             not_found_means_not_applied: boolean;
+            /**
+             * Preview Capability
+             * @default none
+             * @enum {string}
+             */
+            preview_capability: "none" | "dry_run" | "diff" | "plan";
             /**
              * Resolve
              * @default false
@@ -6837,6 +7617,23 @@ export interface components {
             /** Reason */
             reason: string;
             result_evidence_ref?: components["schemas"]["EvidenceReference"] | null;
+        };
+        /**
+         * EgressProxyOperationsPolicy
+         * @description Deployment-global sandbox egress proxy mode.
+         *
+         *     ``denylist`` (default): private, link-local and metadata destinations are
+         *     denied, everything else is allowed. ``allowlist``: those denies still apply
+         *     first; then only ``source_access.url_allowlist`` hosts (and subdomains) are
+         *     allowed and everything else is denied. An empty allowlist denies all egress.
+         */
+        EgressProxyOperationsPolicy: {
+            /**
+             * Mode
+             * @default denylist
+             * @enum {string}
+             */
+            mode: "denylist" | "allowlist";
         };
         /** EmbeddingModelSettings */
         EmbeddingModelSettings: {
@@ -7053,9 +7850,11 @@ export interface components {
         ExecutionPolicy: {
             activity?: components["schemas"]["ActivityExecutionPolicy"];
             agent?: components["schemas"]["AgentExecutionPolicy"];
+            governance?: components["schemas"]["GovernanceExecutionPolicy"];
             knowledge_base?: components["schemas"]["KnowledgeBaseExecutionPolicy"];
             memory?: components["schemas"]["MemoryExecutionPolicy"];
             model_resilience?: components["schemas"]["ModelResiliencePolicy"];
+            safety?: components["schemas"]["SafetyExecutionPolicy"];
         };
         /** ExecutionPolicyRevisionListResponse */
         ExecutionPolicyRevisionListResponse: {
@@ -7169,6 +7968,37 @@ export interface components {
              */
             timezone: string;
         };
+        /**
+         * ExporterStatusResponse
+         * @description Span exporter counters.
+         *
+         *     The GenAI span exporter is constructed by the execution kernel (and the
+         *     projection rebuild CLI), not by the API process. ``in_process`` is False
+         *     when the API process holds no exporter; the counters are then zero and mean
+         *     "unknown here", not "healthy" -- read the kernel's metrics for live counts.
+         */
+        ExporterStatusResponse: {
+            /** Deduped Total */
+            deduped_total: number;
+            /** Enabled */
+            enabled: boolean;
+            /** Errors Total */
+            errors_total: number;
+            /** Exported Total */
+            exported_total: number;
+            /** In Process */
+            in_process: boolean;
+            /** Last Error */
+            last_error: string | null;
+            /** Last Error At */
+            last_error_at: string | null;
+        };
+        /**
+         * ExposureTier
+         * @description Per-tool exposure: ``core`` every round, ``deferred`` after a tool.search hit.
+         * @enum {string}
+         */
+        ExposureTier: "core" | "deferred";
         /** ExternalContractReference */
         ExternalContractReference: {
             /**
@@ -7366,6 +8196,8 @@ export interface components {
             /** Session Id */
             session_id: string;
             skill?: components["schemas"]["SkillSummaryResponse"] | null;
+            /** Skill Bindings */
+            skill_bindings?: components["schemas"]["SkillBindingResponse"][];
             /** Skill Id */
             skill_id?: string | null;
             status: components["schemas"]["SessionStatus"];
@@ -7392,6 +8224,59 @@ export interface components {
          * @enum {string}
          */
         GlobalRole: "admin" | "user" | "auditor";
+        /** GovernanceEscalationPolicy */
+        GovernanceEscalationPolicy: {
+            /**
+             * At Fraction
+             * @default 0.75
+             */
+            at_fraction: number;
+            /**
+             * Chain
+             * @default [
+             *       "approver_group",
+             *       "team_owner",
+             *       "webhook"
+             *     ]
+             */
+            chain: ("approver_group" | "team_owner" | "webhook")[];
+            /** Webhook Url */
+            webhook_url?: string | null;
+        };
+        /** GovernanceExecutionPolicy */
+        GovernanceExecutionPolicy: {
+            /** Cedar Revision Digest */
+            cedar_revision_digest?: string | null;
+            escalation?: components["schemas"]["GovernanceEscalationPolicy"];
+            /**
+             * On Expire
+             * @default cancel_run
+             * @enum {string}
+             */
+            on_expire: "cancel_run" | "decline_with_feedback" | "extend_once";
+            /**
+             * Quorum
+             * @default 2
+             */
+            quorum: number;
+            /**
+             * Require Preview
+             * @default false
+             */
+            require_preview: boolean;
+            /**
+             * Self Approval
+             * @default policy
+             * @enum {string}
+             */
+            self_approval: "policy" | "deny";
+            /**
+             * Tiers
+             * @default baseline
+             * @enum {string}
+             */
+            tiers: "baseline" | "template";
+        };
         /** GovernanceOverviewResponse */
         GovernanceOverviewResponse: {
             approvals: components["schemas"]["ApprovalStats"];
@@ -7536,6 +8421,18 @@ export interface components {
             /** Revision */
             revision: number;
         };
+        /** ImportedSuite */
+        ImportedSuite: {
+            /** Fingerprint */
+            fingerprint: string;
+            /** Membership Digest */
+            membership_digest: string;
+            /**
+             * Suite Version Id
+             * Format: uuid
+             */
+            suite_version_id: string;
+        };
         /** InferenceBindingListResponse */
         InferenceBindingListResponse: {
             /** Items */
@@ -7608,6 +8505,11 @@ export interface components {
              * @default 8
              */
             max_video_frames: number;
+            /**
+             * Reasoning Passthrough
+             * @default false
+             */
+            reasoning_passthrough: boolean;
             /**
              * Structured Output
              * @default auto
@@ -7718,6 +8620,7 @@ export interface components {
             settings: components["schemas"]["ChatModelSettings"] | components["schemas"]["EmbeddingModelSettings"];
             /** Team Id */
             team_id?: string | null;
+            thinking_compatibility?: components["schemas"]["ThinkingCompatibilityResponse"] | null;
             /**
              * Updated At
              * Format: date-time
@@ -7791,6 +8694,81 @@ export interface components {
             metrics?: {
                 [key: string]: unknown;
             };
+        };
+        /** InputRequestAnswerRequest */
+        InputRequestAnswerRequest: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "accept" | "decline" | "cancel";
+            /** Content */
+            content?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+        };
+        /** InputRequestListResponse */
+        InputRequestListResponse: {
+            /** Items */
+            items: components["schemas"]["InputRequestView"][];
+        };
+        /**
+         * InputRequestView
+         * @description One request as shown to the requester (sanitized server text, no answer content).
+         */
+        InputRequestView: {
+            /**
+             * Activity Id
+             * Format: uuid
+             */
+            activity_id: string;
+            /** Answered At */
+            answered_at?: string | null;
+            /** Choices */
+            choices: string[];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /**
+             * Invocation Id
+             * Format: uuid
+             */
+            invocation_id: string;
+            /**
+             * Kind
+             * @constant
+             */
+            kind: "elicitation";
+            /** Message */
+            message: string;
+            /**
+             * Request Id
+             * Format: uuid
+             */
+            request_id: string;
+            /** Requested Schema */
+            requested_schema: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Server */
+            server: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "answered" | "expired";
         };
         /** InventoryAdapter */
         InventoryAdapter: {
@@ -7873,6 +8851,98 @@ export interface components {
          * @enum {string}
          */
         KBStatus: "pending" | "parsing" | "chunking" | "indexing" | "graph_building" | "ready" | "failed";
+        /** KekRotationRequest */
+        KekRotationRequest: {
+            /**
+             * Batch Size
+             * @default 200
+             */
+            batch_size: number;
+            /**
+             * Confirm Kek Id
+             * @description 必须等于当前 SECRETS_KEK_ID，防止误操作或副本配置未切换
+             */
+            confirm_kek_id: string;
+            /**
+             * Max Rows
+             * @description 本次最多处理的密文行数；未完成时再次调用继续
+             * @default 10000
+             */
+            max_rows: number | null;
+        };
+        /** KekRotationResponse */
+        KekRotationResponse: {
+            /** Complete */
+            complete: boolean;
+            /** Integration Secrets Rotated */
+            integration_secrets_rotated: number;
+            /** Integration Secrets Unreadable */
+            integration_secrets_unreadable: number;
+            /** Signing Keys Reencrypted */
+            signing_keys_reencrypted: number;
+            status: components["schemas"]["KekUsageResponse"];
+        };
+        /** KekUsageResponse */
+        KekUsageResponse: {
+            /** Complete */
+            complete: boolean;
+            /** Current Kek Id */
+            current_kek_id: string;
+            /** Integration Secrets By Kek Id */
+            integration_secrets_by_kek_id: {
+                [key: string]: number;
+            };
+            /** Readable Kek Ids */
+            readable_kek_ids: string[];
+            /** Remaining By Kek Id */
+            remaining_by_kek_id: {
+                [key: string]: number;
+            };
+            /** Running */
+            running: boolean;
+            /** Signing Keys By Kek Id */
+            signing_keys_by_kek_id: {
+                [key: string]: number;
+            };
+            /** Unconfigured Kek Ids */
+            unconfigured_kek_ids: string[];
+        };
+        /**
+         * KillSwitchPolicy
+         * @description Emergency deny list read live at tool freeze and send time.
+         *
+         *     It can only deny: a hit turns a call into ``deny``/``T3``/``KILL_SWITCH``;
+         *     an entry never permits or lowers the tier of anything. Matching is exact
+         *     (after trimming): ``tool_names`` against the model-visible tool name,
+         *     ``integration_ids`` against the MCP/A2A integration the call is bound to,
+         *     ``run_ids`` against the evaluating Run and every Run it was delegated from
+         *     (so an entry stops that Run and all its descendants); for a remediation,
+         *     its own execution Run or the patrol execution Run that proposed it, never
+         *     the patrol run row. Remediation actions are matched by ``run_ids`` only
+         *     (they are not tool calls and use no MCP/A2A integration, so ``tool_names``
+         *     and ``integration_ids`` never stop them); to stop all remediation use
+         *     ``patrol.remediation=disabled``.
+         */
+        KillSwitchPolicy: {
+            /**
+             * Integration Ids
+             * @description MCP server ids or A2A agent identities; every tool they serve is denied.
+             * @default []
+             */
+            integration_ids: string[];
+            /**
+             * Run Ids
+             * @description Execution Run ids; that Run and every Run it delegated to (its descendants) are denied.
+             * @default []
+             */
+            run_ids: string[];
+            /**
+             * Tool Names
+             * @description Model-visible qualified tool names, matched exactly. Stop MCP/A2A tools through integration_ids: their model-visible names are qualified per integration. Kernel auto-retrieval is not a tool call and is not stopped by this list.
+             * @default []
+             */
+            tool_names: string[];
+        };
         /** KnowledgeBaseExecutionPolicy */
         KnowledgeBaseExecutionPolicy: {
             chunk?: components["schemas"]["KnowledgeChunkPolicy"];
@@ -8600,6 +9670,12 @@ export interface components {
              */
             recall_limit: number;
             /**
+             * Recall Mode
+             * @default always
+             * @enum {string}
+             */
+            recall_mode: "always" | "on_demand" | "off";
+            /**
              * Vector Enabled
              * @default false
              */
@@ -8882,9 +9958,27 @@ export interface components {
              */
             url: string;
         };
+        /** ObservabilityStatus */
+        ObservabilityStatus: {
+            /**
+             * Capture Content
+             * @enum {string}
+             */
+            capture_content: "none" | "redacted_preview";
+            exporter: components["schemas"]["ExporterStatusResponse"];
+            /** Exporter Endpoint Host */
+            exporter_endpoint_host: string;
+            /** Metrics Endpoint Enabled */
+            metrics_endpoint_enabled: boolean;
+            /** Otel Enabled */
+            otel_enabled: boolean;
+        };
         /** OperationsPolicy */
         OperationsPolicy: {
             approval?: components["schemas"]["ApprovalOperationsPolicy"];
+            delegation?: components["schemas"]["DelegationOperationsPolicy"];
+            egress_proxy?: components["schemas"]["EgressProxyOperationsPolicy"];
+            kill_switch?: components["schemas"]["KillSwitchPolicy"];
             patrol?: components["schemas"]["PatrolOperationsPolicy"];
             patrol_retention?: components["schemas"]["PatrolRetentionPolicy"];
             resource_gc?: components["schemas"]["ResourceGcPolicy"];
@@ -8927,6 +10021,80 @@ export interface components {
             schema_version: number;
             /** Sequence */
             sequence: number;
+        };
+        /** PairwisePage */
+        PairwisePage: {
+            /** Pairs */
+            pairs: components["schemas"]["PairwisePairSummary"][];
+            /** Results */
+            results: components["schemas"]["PairwiseResultView"][];
+        };
+        /** PairwisePairSummary */
+        PairwisePairSummary: {
+            /** Ci High */
+            ci_high: number | null;
+            /** Ci Low */
+            ci_low: number | null;
+            /**
+             * Config A
+             * Format: uuid
+             */
+            config_a: string;
+            /**
+             * Config B
+             * Format: uuid
+             */
+            config_b: string;
+            /** Losses */
+            losses: number;
+            /** Rate */
+            rate: number | null;
+            /** Ties */
+            ties: number;
+            /** Wins */
+            wins: number;
+        };
+        /**
+         * PairwiseResultView
+         * @description Read metadata only: the Judge's private reason is never listed.
+         */
+        PairwiseResultView: {
+            /**
+             * Case Revision Id
+             * Format: uuid
+             */
+            case_revision_id: string;
+            /**
+             * Config A
+             * Format: uuid
+             */
+            config_a: string;
+            /**
+             * Config B
+             * Format: uuid
+             */
+            config_b: string;
+            /** Evaluation Revision */
+            evaluation_revision: number;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Judge Run Id
+             * Format: uuid
+             */
+            judge_run_id: string;
+            /**
+             * Preference
+             * @enum {string}
+             */
+            preference: "a" | "b" | "tie";
+            /** Repetition */
+            repetition: number;
+            /** Swapped */
+            swapped: boolean;
         };
         /** PatchUserRequest */
         PatchUserRequest: {
@@ -9233,6 +10401,40 @@ export interface components {
          * @enum {string}
          */
         PatrolRemediationMode: "disabled" | "propose_only" | "enabled";
+        /**
+         * PatrolRemediationPlanPreview
+         * @description Ops Actuator ``plan_operation`` preview bound into the approval subject.
+         *
+         *     ``ready``: the plan whose ``plan_digest`` the approval covers;
+         *     ``preview_unavailable``: no usable plan (``reason``).
+         */
+        PatrolRemediationPlanPreview: {
+            /** Before Snapshot */
+            before_snapshot?: {
+                [key: string]: unknown;
+            } | null;
+            /** Capability Hash */
+            capability_hash?: string | null;
+            /** Impact Summary */
+            impact_summary?: string | null;
+            /** Plan Digest */
+            plan_digest?: string | null;
+            /** Planned Patch */
+            planned_patch?: {
+                [key: string]: unknown;
+            } | null;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ready" | "preview_unavailable";
+            /** Target */
+            target?: {
+                [key: string]: unknown;
+            } | null;
+        };
         /** PatrolRemediationResponse */
         PatrolRemediationResponse: {
             action: components["schemas"]["PatrolRemediationAction"];
@@ -9285,6 +10487,9 @@ export interface components {
             };
             /** Params Hash */
             params_hash: string;
+            plan_preview?: components["schemas"]["PatrolRemediationPlanPreview"] | null;
+            /** Policy Tier */
+            policy_tier?: ("T0" | "T1" | "T2" | "T3") | null;
             /**
              * Recheck Dispatch Attempts
              * @default 0
@@ -9489,6 +10694,58 @@ export interface components {
             invited_by: string | null;
             status: components["schemas"]["InvitationStatus"];
         };
+        /** PolicyAction */
+        PolicyAction: {
+            /** Approval */
+            approval: string;
+            /** Approval Kind */
+            approval_kind: string;
+            /** Capability */
+            capability: string;
+            /** Effect */
+            effect: string;
+            /** Exposure Tier */
+            exposure_tier: string;
+            /**
+             * Family
+             * @enum {string}
+             */
+            family: "tool" | "remediation";
+            /** Idempotency */
+            idempotency: string;
+            /**
+             * Integration Kind
+             * @enum {string}
+             */
+            integration_kind: "native" | "mcp" | "a2a" | "actuator";
+            /** Name */
+            name: string;
+        };
+        /** PolicyDecisionResponse */
+        PolicyDecisionResponse: {
+            /** Matched Policy Ids */
+            matched_policy_ids: string[];
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "allow" | "require_approval" | "deny";
+            /** Policy Input Digest */
+            policy_input_digest: string;
+            /** Policy Revision Digest */
+            policy_revision_digest: string;
+            /** Reason */
+            reason: string | null;
+            /** Self Approval Permitted */
+            self_approval_permitted: boolean;
+            /**
+             * Tier
+             * @enum {string}
+             */
+            tier: "T0" | "T1" | "T2" | "T3";
+            /** Tier Bumped By Safety */
+            tier_bumped_by_safety: boolean;
+        };
         /** PreflightRequest */
         PreflightRequest: {
             /**
@@ -9669,7 +10926,7 @@ export interface components {
              * Mode
              * @enum {string}
              */
-            mode: "recorded" | "isolated";
+            mode: "recorded" | "isolated" | "replay_full";
             /** Name */
             name: string;
             /** Quantity */
@@ -9687,6 +10944,20 @@ export interface components {
              */
             rubric_version: string;
             settings: components["schemas"]["SuiteSettings"];
+        };
+        /** PublishCedarPolicyRequest */
+        PublishCedarPolicyRequest: {
+            /**
+             * Expected Active Revision Id
+             * Format: uuid
+             */
+            expected_active_revision_id: string;
+            /** Expected Head Version */
+            expected_head_version: number;
+            /** Note */
+            note: string;
+            /** Text */
+            text: string;
         };
         /** PublishConfigurationRequest */
         PublishConfigurationRequest: {
@@ -9739,7 +11010,7 @@ export interface components {
              * @default 1
              * @enum {integer}
              */
-            contract_schema_version: 1 | 2;
+            contract_schema_version: 1 | 2 | 3;
             effect_contract?: components["schemas"]["EffectContract"] | null;
             /** Implementation Revision */
             implementation_revision?: string | null;
@@ -9792,6 +11063,20 @@ export interface components {
              * Format: uuid
              */
             run_id: string;
+        };
+        /** RecordingCassetteSummary */
+        RecordingCassetteSummary: {
+            /** Digest */
+            digest?: string | null;
+            /** Entry Count */
+            entry_count: number;
+            /** Id */
+            id?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ready" | "missing";
         };
         /**
          * RecordingEvidence
@@ -9876,12 +11161,14 @@ export interface components {
         };
         /** RecordingResult */
         RecordingResult: {
+            cassette: components["schemas"]["RecordingCassetteSummary"];
             /** Revision */
             revision: number;
             /** Slot Count */
             slot_count: number;
             /** Tool Names */
             tool_names: string[];
+            trajectory?: components["schemas"]["RecordingTrajectorySummary"] | null;
             /**
              * Version Id
              * Format: uuid
@@ -9903,6 +11190,18 @@ export interface components {
             rule?: components["schemas"]["MatchRule"];
             /** Tool */
             tool: string;
+        };
+        /** RecordingTrajectorySummary */
+        RecordingTrajectorySummary: {
+            /** Digest */
+            digest: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Step Count */
+            step_count: number;
         };
         /** RefreshToolIntentRequest */
         RefreshToolIntentRequest: {
@@ -10037,6 +11336,11 @@ export interface components {
              * @enum {string}
              */
             source: "model" | "human";
+        };
+        /** RerecordRequest */
+        RerecordRequest: {
+            /** Request Id */
+            request_id: string;
         };
         /** RescoreCommand */
         RescoreCommand: {
@@ -10429,6 +11733,58 @@ export interface components {
              */
             msg: string;
         };
+        /** Response[ApproverGroupItem] */
+        Response_ApproverGroupItem_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["ApproverGroupItem"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
+        /** Response[ApproverGroupListResponse] */
+        Response_ApproverGroupListResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["ApproverGroupListResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
         /** Response[ArchiveReceipt] */
         Response_ArchiveReceipt_: {
             /**
@@ -10741,6 +12097,32 @@ export interface components {
              */
             msg: string;
         };
+        /** Response[CedarValidationResponse] */
+        Response_CedarValidationResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["CedarValidationResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
         /** Response[ChainVerifyResponse] */
         Response_ChainVerifyResponse_: {
             /**
@@ -11001,6 +12383,32 @@ export interface components {
              */
             msg: string;
         };
+        /** Response[CurrentCedarPolicyResponse] */
+        Response_CurrentCedarPolicyResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["CurrentCedarPolicyResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
         /** Response[CurrentReviewContext] */
         Response_CurrentReviewContext_: {
             /**
@@ -11087,6 +12495,32 @@ export interface components {
              */
             code: number;
             data?: components["schemas"]["DatasetVersion"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
+        /** Response[DecideApprovalBatchResponse] */
+        Response_DecideApprovalBatchResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["DecideApprovalBatchResponse"] | null;
             /** Error Key */
             error_key?: string | null;
             /** Error Params */
@@ -11677,6 +13111,32 @@ export interface components {
              */
             msg: string;
         };
+        /** Response[ImportedSuite] */
+        Response_ImportedSuite_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["ImportedSuite"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
         /** Response[InferenceBindingListResponse] */
         Response_InferenceBindingListResponse_: {
             /**
@@ -11885,6 +13345,58 @@ export interface components {
              */
             msg: string;
         };
+        /** Response[InputRequestListResponse] */
+        Response_InputRequestListResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["InputRequestListResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
+        /** Response[InputRequestView] */
+        Response_InputRequestView_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["InputRequestView"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
         /** Response[InvitationLinkResponse] */
         Response_InvitationLinkResponse_: {
             /**
@@ -11893,6 +13405,58 @@ export interface components {
              */
             code: number;
             data?: components["schemas"]["InvitationLinkResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
+        /** Response[KekRotationResponse] */
+        Response_KekRotationResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["KekRotationResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
+        /** Response[KekUsageResponse] */
+        Response_KekUsageResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["KekUsageResponse"] | null;
             /** Error Key */
             error_key?: string | null;
             /** Error Params */
@@ -12510,6 +14074,32 @@ export interface components {
              */
             msg: string;
         };
+        /** Response[ObservabilityStatus] */
+        Response_ObservabilityStatus_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["ObservabilityStatus"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
         /** Response[OperationsPolicyRevisionListResponse] */
         Response_OperationsPolicyRevisionListResponse_: {
             /**
@@ -12518,6 +14108,32 @@ export interface components {
              */
             code: number;
             data?: components["schemas"]["OperationsPolicyRevisionListResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
+        /** Response[PairwisePage] */
+        Response_PairwisePage_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["PairwisePage"] | null;
             /** Error Key */
             error_key?: string | null;
             /** Error Params */
@@ -12752,6 +14368,32 @@ export interface components {
              */
             code: number;
             data?: components["schemas"]["PatrolRunResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
+        /** Response[PolicyDecisionResponse] */
+        Response_PolicyDecisionResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["PolicyDecisionResponse"] | null;
             /** Error Key */
             error_key?: string | null;
             /** Error Params */
@@ -13160,6 +14802,58 @@ export interface components {
              */
             msg: string;
         };
+        /** Response[RevokeRunGrantResponse] */
+        Response_RevokeRunGrantResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["RevokeRunGrantResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
+        /** Response[RunDelegationsResponse] */
+        Response_RunDelegationsResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["RunDelegationsResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
         /** Response[RunHistoryListResponse] */
         Response_RunHistoryListResponse_: {
             /**
@@ -13168,6 +14862,58 @@ export interface components {
              */
             code: number;
             data?: components["schemas"]["RunHistoryListResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
+        /** Response[RunPlanResponse] */
+        Response_RunPlanResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["RunPlanResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
+        /** Response[RunToolsResponse] */
+        Response_RunToolsResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["RunToolsResponse"] | null;
             /** Error Key */
             error_key?: string | null;
             /** Error Params */
@@ -13298,6 +15044,32 @@ export interface components {
              */
             code: number;
             data?: components["schemas"]["ShellReadResponse"] | null;
+            /** Error Key */
+            error_key?: string | null;
+            /** Error Params */
+            error_params?: {
+                [key: string]: string;
+            } | null;
+            /** I18N Key */
+            i18n_key?: string | null;
+            /** I18N Params */
+            i18n_params?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Msg
+             * @default success
+             */
+            msg: string;
+        };
+        /** Response[SigningKeysResponse] */
+        Response_SigningKeysResponse_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["SigningKeysResponse"] | null;
             /** Error Key */
             error_key?: string | null;
             /** Error Params */
@@ -14178,6 +15950,11 @@ export interface components {
              */
             status: "accepted" | "queued" | "processing" | "submitted" | "cancelling" | "failed" | "completed" | "cancelled";
         };
+        /** RevokeRunGrantResponse */
+        RevokeRunGrantResponse: {
+            /** Revoked */
+            revoked: boolean;
+        };
         /** RubricDefinition */
         RubricDefinition: {
             /** Dimensions */
@@ -14187,6 +15964,12 @@ export interface components {
              * Format: uuid
              */
             judge_config_version: string;
+            /**
+             * Judge Mode
+             * @default pointwise
+             * @enum {string}
+             */
+            judge_mode: "pointwise" | "pairwise";
             /**
              * Reference Dimensions
              * @default []
@@ -14214,6 +15997,12 @@ export interface components {
                 string,
                 string
             ];
+            /**
+             * Evidence
+             * @default output
+             * @enum {string}
+             */
+            evidence: "output" | "trajectory";
             /**
              * Evidence Required
              * @default false
@@ -14245,6 +16034,12 @@ export interface components {
              * Format: uuid
              */
             judge_config_version: string;
+            /**
+             * Judge Mode
+             * @default pointwise
+             * @enum {string}
+             */
+            judge_mode: "pointwise" | "pairwise";
             /** Name */
             name: string;
             /**
@@ -14265,6 +16060,77 @@ export interface components {
             required_conditions: components["schemas"]["RequiredCondition"][];
             /** Revision */
             revision: number;
+        };
+        /**
+         * RunDelegation
+         * @description One delegation of a parent Run and its child Run (P3-07). No token counts.
+         */
+        RunDelegation: {
+            /**
+             * Brief
+             * @description The delegate call's brief, sanitized
+             */
+            brief: string;
+            /**
+             * Budget Fraction
+             * @description Share of the parent's remaining token budget
+             */
+            budget_fraction: number;
+            /**
+             * Child Run Id
+             * Format: uuid
+             */
+            child_run_id: string;
+            /**
+             * Child Status
+             * @description The child Run's projected status; null before it is projected or when the delegation was refused before admission
+             */
+            child_status: string | null;
+            /**
+             * Delegation Id
+             * Format: uuid
+             */
+            delegation_id: string;
+            /** Failure Code */
+            failure_code: string | null;
+            /** Finished At */
+            finished_at: string | null;
+            /**
+             * Invocation Id
+             * Format: uuid
+             */
+            invocation_id: string;
+            /**
+             * Parent Run Id
+             * Format: uuid
+             */
+            parent_run_id: string;
+            /**
+             * Replayed
+             * @description Served from an evaluation recording; no child Run exists to open
+             * @default false
+             */
+            replayed: boolean;
+            /**
+             * Root Run Id
+             * Format: uuid
+             */
+            root_run_id: string;
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "started" | "completed" | "failed" | "unknown";
+        };
+        /** RunDelegationsResponse */
+        RunDelegationsResponse: {
+            /** Items */
+            items: components["schemas"]["RunDelegation"][];
         };
         /**
          * RunFamily
@@ -14297,11 +16163,139 @@ export interface components {
             /** Runs */
             runs: components["schemas"]["RunHistoryItem"][];
         };
+        /** RunPlanChange */
+        RunPlanChange: {
+            /** Item Id */
+            item_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "in_progress" | "done" | "blocked" | "skipped";
+            /** Title */
+            title: string;
+        };
+        /**
+         * RunPlanItem
+         * @description One item of the recorded plan; model-authored text, sanitized.
+         */
+        RunPlanItem: {
+            /** Depends On */
+            depends_on: string[];
+            /** Item Id */
+            item_id: string;
+            /** Note */
+            note: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "in_progress" | "done" | "blocked" | "skipped";
+            /** Title */
+            title: string;
+        };
+        /**
+         * RunPlanResponse
+         * @description The Run's recorded plan head and version timeline (P3-08), current projection.
+         */
+        RunPlanResponse: {
+            /**
+             * History
+             * @description Recorded versions, oldest first
+             */
+            history: components["schemas"]["RunPlanVersion"][];
+            /** Items */
+            items: components["schemas"]["RunPlanItem"][];
+            /**
+             * Plan Id
+             * @description Null before the Run recorded a plan
+             */
+            plan_id: string | null;
+            /**
+             * Truncated
+             * @description Older versions omitted from history
+             */
+            truncated: number;
+            /**
+             * Version
+             * @description The recorded head version; 0 without a plan
+             */
+            version: number;
+        };
+        /**
+         * RunPlanVersion
+         * @description One recorded plan version (``PlanVersionProduced``).
+         */
+        RunPlanVersion: {
+            /**
+             * Changes
+             * @description Items added, or whose status or note changed, in this version
+             */
+            changes: components["schemas"]["RunPlanChange"][];
+            /** Digest */
+            digest: string;
+            /**
+             * Kind
+             * @description write: first version or replan; update: one item's status/note
+             * @enum {string}
+             */
+            kind: "write" | "update";
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /**
+             * Round Index
+             * @description The round whose plan call produced this version
+             */
+            round_index: number;
+            /** Version */
+            version: number;
+        };
         /**
          * RunStatus
          * @enum {string}
          */
         RunStatus: "new" | "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled";
+        /**
+         * RunToolsResponse
+         * @description The tools a Run exposed to its model (P3-06), current projection, not an as-of cut.
+         */
+        RunToolsResponse: {
+            /** Core */
+            core: string[];
+            /**
+             * Deferred By Pack
+             * @description Deferred tools not exposed at the newest plan, counted by tool pack
+             */
+            deferred_by_pack: components["schemas"]["ToolPackCount"][];
+            /**
+             * Deferred Catalog
+             * @description Deferred tools not exposed yet (newest plan minus later hits)
+             */
+            deferred_catalog: components["schemas"]["ToolCatalogEntry"][];
+            /**
+             * Deferred Hit
+             * @description tool_search hits, in exposure order
+             */
+            deferred_hit: string[];
+            /**
+             * Deferred Total
+             * @description Deferred tools not exposed at the newest plan
+             */
+            deferred_total: number;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "full" | "budget" | "threshold" | "plan_required" | "unrecorded";
+            /**
+             * Truncated
+             * @description Names cut from the lists to bound the published plan
+             */
+            truncated: number;
+        };
         /** RunView */
         RunView: {
             /** Admitted At */
@@ -14315,7 +16309,7 @@ export interface components {
             /** Duration Ms */
             duration_ms?: number | null;
             /** Execution Mode */
-            execution_mode?: ("production" | "recorded" | "isolated" | "unknown") | null;
+            execution_mode?: ("production" | "recorded" | "isolated" | "replay_full" | "unknown") | null;
             family: components["schemas"]["RunFamily"];
             /** First Replayable Cursor */
             first_replayable_cursor?: string | null;
@@ -14345,6 +16339,10 @@ export interface components {
             status: components["schemas"]["RunStatus"];
             /** Terminal At */
             terminal_at?: string | null;
+            /** Trace Id */
+            trace_id?: string | null;
+            /** Trace Url */
+            trace_url?: string | null;
             /** Usage */
             usage?: {
                 [key: string]: components["schemas"]["UsagePurposeSummary"];
@@ -14386,6 +16384,37 @@ export interface components {
             /** Version */
             version: number;
         };
+        /**
+         * SafetyExecutionPolicy
+         * @description Untrusted-content safety for model-visible tool output (P4-07).
+         *
+         *     ``secret_scan`` redacts secret spans from tool results before they enter
+         *     a model context (the formal result is unchanged). ``injection_detector``:
+         *     ``heuristic`` records a deterministic suspicion score in the context
+         *     manifest and the policy request; ``external`` also sends the (redacted)
+         *     untrusted text to ``external_endpoint`` from the read-only
+         *     ``safety.classify`` Activity (Agent definition v5), whose score at or
+         *     above 0.75 raises the round's tool tiers by at most one and never denies
+         *     (under ``governance.tiers == "baseline"`` never to T2), falling back to
+         *     the heuristic score on any failure. Runs on definitions without
+         *     ``safety.classify`` (Agent v1-v4, Ask) use the heuristic score only;
+         *     admission logs a warning for them. ``off`` records nothing.
+         */
+        SafetyExecutionPolicy: {
+            /** External Endpoint */
+            external_endpoint?: string | null;
+            /**
+             * Injection Detector
+             * @default heuristic
+             * @enum {string}
+             */
+            injection_detector: "off" | "heuristic" | "external";
+            /**
+             * Secret Scan
+             * @default true
+             */
+            secret_scan: boolean;
+        };
         /** SandboxOperationsPolicy */
         SandboxOperationsPolicy: {
             /**
@@ -14413,6 +16442,12 @@ export interface components {
              * @default 8
              */
             admission_settle_seconds: number;
+            /**
+             * Chromium Sandbox
+             * @default auto
+             * @enum {string}
+             */
+            chromium_sandbox: "auto" | "enabled" | "disabled";
             /**
              * Cleanup Interval Seconds
              * @default 300
@@ -14463,6 +16498,16 @@ export interface components {
              * @default 15
              */
             reclaim_leader_lease_seconds: number;
+            /**
+             * Runtime Class Name
+             * @default
+             */
+            runtime_class_name: string;
+            /**
+             * Runtime Class User Namespaces
+             * @default false
+             */
+            runtime_class_user_namespaces: boolean;
             /**
              * Ttl Minutes
              * @default 60
@@ -14767,12 +16812,24 @@ export interface components {
             id: string;
             /** Last Used At */
             last_used_at?: string | null;
+            /**
+             * Legacy Full
+             * @default false
+             */
+            legacy_full: boolean;
             /** Name */
             name: string;
             /** Prefix */
             prefix: string;
             /** Revoked At */
             revoked_at?: string | null;
+            /**
+             * Scopes
+             * @default []
+             */
+            scopes: string[];
+            /** Team Id */
+            team_id?: string | null;
         };
         /**
          * SessionMode
@@ -14810,6 +16867,93 @@ export interface components {
             /** Session Id */
             session_id: string;
         };
+        /** SigningKeyItem */
+        SigningKeyItem: {
+            /** Algorithm */
+            algorithm: string;
+            /** Key Id */
+            key_id: string;
+            /** Public Key B64 */
+            public_key_b64: string;
+            /** Retired At */
+            retired_at?: string | null;
+            /** Valid From */
+            valid_from: string;
+            /** Valid Until */
+            valid_until?: string | null;
+        };
+        /** SigningKeysResponse */
+        SigningKeysResponse: {
+            /** Keys */
+            keys?: components["schemas"]["SigningKeyItem"][];
+        };
+        /**
+         * SimulateSubject
+         * @description A hypothetical call; the requester is always the simulating administrator.
+         */
+        SimulateSubject: {
+            action: components["schemas"]["PolicyAction"];
+            /** Args */
+            args?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /**
+             * Batch Size
+             * @default 1
+             */
+            batch_size: number;
+            /**
+             * Depth
+             * @default 0
+             */
+            depth: number;
+            /**
+             * Is Child Run
+             * @default false
+             */
+            is_child_run: boolean;
+            /**
+             * Purpose
+             * @default simulate
+             */
+            purpose: string;
+            /** Remaining Budget */
+            remaining_budget?: number | null;
+            /**
+             * Scope Type
+             * @default personal
+             * @enum {string}
+             */
+            scope_type: "personal" | "team";
+            /** Suspicion Score */
+            suspicion_score?: number | null;
+            target?: components["schemas"]["SimulatedTarget"];
+            /** Team Id */
+            team_id?: string | null;
+            /** Text */
+            text?: string | null;
+        };
+        /** SimulatedTarget */
+        SimulatedTarget: {
+            /** Host */
+            host?: string | null;
+            /** Integration Id */
+            integration_id?: string | null;
+            /** Kb Version Id */
+            kb_version_id?: string | null;
+            /**
+             * Kind
+             * @default tool
+             */
+            kind: string;
+            /** Path Prefix */
+            path_prefix?: string | null;
+            /**
+             * Target Digest
+             * @default sha256:0000000000000000000000000000000000000000000000000000000000000000
+             */
+            target_digest: string;
+        };
         /**
          * SkillAgentParams
          * @description Execution settings applied when admitting an Agent Run.
@@ -14821,6 +16965,29 @@ export interface components {
             max_retries?: number | null;
             /** Temperature Override */
             temperature_override?: number | null;
+        };
+        /**
+         * SkillBindingRequest
+         * @description One bound skill (P3-11); at most one per session is ``primary``.
+         */
+        SkillBindingRequest: {
+            /**
+             * Primary
+             * @default false
+             */
+            primary: boolean;
+            /** Skill Id */
+            skill_id: string;
+        };
+        /** SkillBindingResponse */
+        SkillBindingResponse: {
+            /**
+             * Primary
+             * @default false
+             */
+            primary: boolean;
+            /** Skill Id */
+            skill_id: string;
         };
         /** SkillCreateRequest */
         SkillCreateRequest: {
@@ -14856,8 +17023,14 @@ export interface components {
              * @default 🤖
              */
             icon: string;
+            /** License */
+            license?: string | null;
             /** Mcp Server Refs */
             mcp_server_refs?: string[];
+            /** Metadata */
+            metadata?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
             /** Name */
             name: string;
             /**
@@ -14949,8 +17122,14 @@ export interface components {
             id: string;
             /** Is Builtin */
             is_builtin: boolean;
+            /** License */
+            license?: string | null;
             /** Mcp Server Refs */
             mcp_server_refs?: string[];
+            /** Metadata */
+            metadata?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
             /** Name */
             name: string;
             /**
@@ -15016,8 +17195,14 @@ export interface components {
             examples?: string[] | null;
             /** Icon */
             icon?: string | null;
+            /** License */
+            license?: string | null;
             /** Mcp Server Refs */
             mcp_server_refs?: string[] | null;
+            /** Metadata */
+            metadata?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
             /** Name */
             name?: string | null;
             /** Override Base Rules */
@@ -15054,6 +17239,20 @@ export interface components {
             entity_type: string;
             /** Session Id */
             session_id?: string | null;
+        };
+        /**
+         * StageLatency
+         * @description Stage durations in milliseconds; None means not observed.
+         */
+        StageLatency: {
+            /** Queue Wait Ms */
+            queue_wait_ms?: number | null;
+            /** Stream Ms */
+            stream_ms?: number | null;
+            /** Total Ms */
+            total_ms?: number | null;
+            /** Ttft Ms */
+            ttft_ms?: number | null;
         };
         /** StartBatchRequest */
         StartBatchRequest: {
@@ -15101,6 +17300,7 @@ export interface components {
              * @enum {string}
              */
             kind: "model" | "tool" | "activity" | "phase" | "approval" | "clarification" | "unknown";
+            latency?: components["schemas"]["StageLatency"] | null;
             /** Logical Step Id */
             logical_step_id?: string | null;
             output_ref?: components["schemas"]["ContentReference"] | null;
@@ -15143,6 +17343,7 @@ export interface components {
             status: "new" | "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled" | "deferred" | "unknown";
             /** Step Id */
             step_id: string;
+            tokens?: components["schemas"]["UsageTokens"] | null;
             /** Tool Contract Revision */
             tool_contract_revision?: string | null;
             /** Tool Name */
@@ -15182,6 +17383,7 @@ export interface components {
              * @enum {string}
              */
             kind: "model" | "tool" | "activity" | "phase" | "approval" | "clarification" | "unknown";
+            latency?: components["schemas"]["StageLatency"] | null;
             /** Logical Step Id */
             logical_step_id?: string | null;
             output_ref?: components["schemas"]["ContentReference"] | null;
@@ -15224,6 +17426,7 @@ export interface components {
             status: "new" | "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled" | "deferred" | "unknown";
             /** Step Id */
             step_id: string;
+            tokens?: components["schemas"]["UsageTokens"] | null;
             /** Tool Contract Revision */
             tool_contract_revision?: string | null;
             /** Tool Name */
@@ -15260,7 +17463,7 @@ export interface components {
              * Mode
              * @enum {string}
              */
-            mode: "recorded" | "isolated";
+            mode: "recorded" | "isolated" | "replay_full";
             /**
              * Recording Versions
              * @default []
@@ -15643,6 +17846,20 @@ export interface components {
              */
             shared: boolean;
         };
+        /**
+         * ThinkingCompatibilityResponse
+         * @description What an Anthropic call sends instead of the configured thinking mode.
+         */
+        ThinkingCompatibilityResponse: {
+            /** Configured Mode */
+            configured_mode: string;
+            /** Effective Budget Tokens */
+            effective_budget_tokens?: number | null;
+            /** Effective Mode */
+            effective_mode: string | null;
+            /** Reason */
+            reason: string;
+        };
         /** TimelineBucket */
         TimelineBucket: {
             /** Count */
@@ -15781,6 +17998,16 @@ export interface components {
          * @enum {string}
          */
         ToolCapability: "knowledge_read" | "code_read" | "integration_read" | "web_read" | "generation" | "execution" | "unknown";
+        /** ToolCatalogEntry */
+        ToolCatalogEntry: {
+            /**
+             * Description
+             * @description One line, sanitized; empty when the catalog had more than 40 tools
+             */
+            description: string;
+            /** Name */
+            name: string;
+        };
         /** ToolChart */
         ToolChart: {
             /**
@@ -15819,7 +18046,7 @@ export interface components {
              * Reason
              * @enum {string}
              */
-            reason: "contract_changed" | "authorization_changed";
+            reason: "contract_changed" | "authorization_changed" | "preview_changed" | "policy_drift";
             /** Subject Digest */
             subject_digest: string;
             /** Tool Name */
@@ -15829,9 +18056,14 @@ export interface components {
          * ToolEffect
          * @enum {string}
          */
-        ToolEffect: "read_only" | "workspace_write" | "external_write" | "interactive";
+        ToolEffect: "read_only" | "workspace_write" | "external_write" | "interactive" | "irreversible" | "kernel_state";
         /** ToolExecutionPolicy */
         ToolExecutionPolicy: {
+            /**
+             * Activity Type
+             * @description Omitted from responses when tool.call.
+             */
+            activity_type?: string;
             approval: components["schemas"]["ApprovalMode"];
             /** Approval Choices Param */
             approval_choices_param?: string | null;
@@ -15851,13 +18083,28 @@ export interface components {
              */
             concurrency_group: string;
             effect: components["schemas"]["ToolEffect"];
+            /** @description Omitted from responses when core. */
+            exposure_tier?: components["schemas"]["ExposureTier"];
             idempotency: components["schemas"]["ToolIdempotency"];
+            /**
+             * Preview Capability
+             * @description Omitted from responses when none.
+             * @enum {string}
+             */
+            preview_capability?: "none" | "dry_run" | "diff" | "plan";
         };
         /**
          * ToolIdempotency
          * @enum {string}
          */
         ToolIdempotency: "safe" | "idempotent_with_key" | "non_idempotent" | "unknown";
+        /** ToolPackCount */
+        ToolPackCount: {
+            /** Count */
+            count: number;
+            /** Pack */
+            pack: string;
+        };
         /** TrafficPolicy */
         TrafficPolicy: {
             /**
@@ -16003,6 +18250,11 @@ export interface components {
              * @description Web Operator 域名白名单
              */
             operator_domains?: string[] | null;
+            /**
+             * Skill Bindings
+             * @description 会话技能绑定全集（最多一个 primary）；省略则不变
+             */
+            skill_bindings?: components["schemas"]["SkillBindingRequest"][] | null;
             /** Skill Id */
             skill_id?: string | null;
             /** Thinking Enabled */
@@ -16052,6 +18304,10 @@ export interface components {
             known_input_count: number;
             /** Known Output Count */
             known_output_count: number;
+            latency?: components["schemas"]["StageLatency"] | null;
+            /** Replayed Calls */
+            replayed_calls?: number;
+            tokens?: components["schemas"]["UsageTokens"];
             /** Unknown Cost Calls */
             unknown_cost_calls: number;
             /** Unknown Usage Calls */
@@ -16059,6 +18315,10 @@ export interface components {
         };
         /** UsagePurposeSummary */
         UsagePurposeSummary: {
+            /** By Model */
+            by_model?: {
+                [key: string]: components["schemas"]["UsageCostGroup"];
+            } | null;
             /** Calls */
             calls: number;
             /** Groups */
@@ -16071,6 +18331,10 @@ export interface components {
             known_input_count: number;
             /** Known Output Count */
             known_output_count: number;
+            latency?: components["schemas"]["StageLatency"] | null;
+            /** Replayed Calls */
+            replayed_calls?: number;
+            tokens?: components["schemas"]["UsageTokens"];
             /** Unknown Cost Calls */
             unknown_cost_calls: number;
             /** Unknown Usage Calls */
@@ -16123,6 +18387,20 @@ export interface components {
         UsageTimeseriesResponse: {
             /** Points */
             points: components["schemas"]["UsageTimeseriesPoint"][];
+        };
+        /**
+         * UsageTokens
+         * @description Provider-reported token categories; None means not reported, never zero.
+         */
+        UsageTokens: {
+            /** Cache Read */
+            cache_read?: number | null;
+            /** Cache Write */
+            cache_write?: number | null;
+            /** Input */
+            input?: number | null;
+            /** Output */
+            output?: number | null;
         };
         /** UserResponse */
         UserResponse: {
@@ -16306,6 +18584,7 @@ export interface operations {
             query?: never;
             header?: {
                 "X-Api-Key"?: string | null;
+                "X-Workspace-Id"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -16596,7 +18875,12 @@ export interface operations {
     };
     download_evidence_package_api_admin_evidence_sessions__session_id__package_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 附带脱敏后的 prompt/响应/工具 IO 原文（受 EVIDENCE_MAX_CONTENT_BYTES 限制） */
+                include_content?: boolean;
+                /** @description 请求对 manifest 做时间戳锚定 */
+                anchor?: boolean;
+            };
             header?: never;
             path: {
                 session_id: string;
@@ -16986,6 +19270,26 @@ export interface operations {
             };
         };
     };
+    get_observability_status_api_admin_observability_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ObservabilityStatus_"];
+                };
+            };
+        };
+    };
     overview_api_admin_overview_get: {
         parameters: {
             query?: never;
@@ -17002,6 +19306,178 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Response_AdminOverviewResponse_"];
+                };
+            };
+        };
+    };
+    get_current_cedar_policy_api_admin_runtime_policy_cedar_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_CurrentCedarPolicyResponse_"];
+                };
+            };
+        };
+    };
+    publish_cedar_policy_api_admin_runtime_policy_cedar_revisions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PublishCedarPolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ActiveExecutionPolicyResponse_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    simulate_cedar_policy_api_admin_runtime_policy_cedar_simulate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SimulateSubject"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_PolicyDecisionResponse_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    validate_cedar_policy_api_admin_runtime_policy_cedar_validate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CedarPolicyTextRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_CedarValidationResponse_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    kek_status_api_admin_secrets_kek_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_KekUsageResponse_"];
+                };
+            };
+        };
+    };
+    rotate_kek_api_admin_secrets_kek_rotate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KekRotationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_KekRotationResponse_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -17547,13 +20023,52 @@ export interface operations {
             };
         };
     };
+    decide_approval_batch_api_approval_batches__batch_id__commands_decide_batch_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Workspace-Id"?: string | null;
+            };
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecideApprovalBatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_DecideApprovalBatchResponse_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_approvals_api_approvals_get: {
         parameters: {
             query?: {
                 /** @description 按审批状态过滤；缺省返回全部状态 */
-                status?: ("pending" | "approved" | "rejected" | "cancelled" | "expired") | null;
+                status?: ("pending" | "approved" | "rejected" | "declined_with_feedback" | "cancelled" | "expired") | null;
                 limit?: number;
                 offset?: number;
+                /** @description root_run：同一根 Run（含其委派子 Run）的审批相邻，按各组最新请求排序 */
+                group_by?: "root_run" | null;
             };
             header?: {
                 "X-Workspace-Id"?: string | null;
@@ -18075,6 +20590,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_signing_keys_api_compliance_signing_keys_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_SigningKeysResponse_"];
                 };
             };
         };
@@ -18688,6 +21223,39 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    pairwise_api_evaluation_batches__batch_id__pairwise_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Workspace-Id"?: string | null;
+            };
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_PairwisePage_"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -20212,6 +22780,43 @@ export interface operations {
             };
         };
     };
+    rerecord_recording_api_evaluation_recordings__job_id__rerecord_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Workspace-Id"?: string | null;
+            };
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RerecordRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_RecordingJob_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     recording_result_api_evaluation_recordings__job_id__result_get: {
         parameters: {
             query?: never;
@@ -20752,6 +23357,166 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Response_ReviewReceipt_"];
+                };
+            };
+            /** @description invalid_argument */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description permission_denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description revision_conflict or resource_unavailable */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description projection_rebuilding */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description Execution read client error (validation uses 400) */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+        };
+    };
+    import_bundle_api_evaluation_suite_bundles_import_post: {
+        parameters: {
+            query: {
+                request_id: string;
+            };
+            header?: {
+                "X-Workspace-Id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/zip": string;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ImportedSuite_"];
+                };
+            };
+            /** @description invalid_argument */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description permission_denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description revision_conflict or resource_unavailable */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description projection_rebuilding */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description Execution read client error (validation uses 400) */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+        };
+    };
+    export_bundle_api_evaluation_suite_versions__version_id__bundle_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Workspace-Id"?: string | null;
+            };
+            path: {
+                version_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Suite bundle zip */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zip": unknown;
                 };
             };
             /** @description invalid_argument */
@@ -23089,6 +25854,84 @@ export interface operations {
             };
         };
     };
+    get_run_delegations_api_execution_runs__run_id__delegations_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Workspace-Id"?: string | null;
+            };
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_RunDelegationsResponse_"];
+                };
+            };
+            /** @description invalid_argument */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description permission_denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description revision_conflict or resource_unavailable */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description projection_rebuilding */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description Execution read client error (validation uses 400) */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+        };
+    };
     list_effects_api_execution_runs__run_id__effects_get: {
         parameters: {
             query?: never;
@@ -23432,6 +26275,235 @@ export interface operations {
                 };
                 content: {
                     "text/event-stream": string;
+                };
+            };
+            /** @description invalid_argument */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description permission_denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description revision_conflict or resource_unavailable */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description projection_rebuilding */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description Execution read client error (validation uses 400) */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+        };
+    };
+    revoke_run_grant_api_execution_runs__run_id__grant_revoke_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Workspace-Id"?: string | null;
+            };
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_RevokeRunGrantResponse_"];
+                };
+            };
+            /** @description invalid_argument */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description permission_denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description revision_conflict or resource_unavailable */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description projection_rebuilding */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description Execution read client error (validation uses 400) */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+        };
+    };
+    list_input_requests_api_execution_runs__run_id__input_requests_get: {
+        parameters: {
+            query?: {
+                status?: ("pending" | "answered" | "expired") | null;
+            };
+            header?: {
+                "X-Workspace-Id"?: string | null;
+            };
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_InputRequestListResponse_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    answer_input_request_api_execution_runs__run_id__input_requests__request_id__commands_answer_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Workspace-Id"?: string | null;
+            };
+            path: {
+                run_id: string;
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InputRequestAnswerRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_InputRequestView_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_run_plan_api_execution_runs__run_id__plan_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Workspace-Id"?: string | null;
+            };
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_RunPlanResponse_"];
                 };
             };
             /** @description invalid_argument */
@@ -23936,6 +27008,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Response_RefreshToolIntentResponse_"];
+                };
+            };
+            /** @description invalid_argument */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description permission_denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description revision_conflict or resource_unavailable */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description projection_rebuilding */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+            /** @description Execution read client error (validation uses 400) */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ExecutionReadError_"];
+                };
+            };
+        };
+    };
+    get_run_tools_api_execution_runs__run_id__tools_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Workspace-Id"?: string | null;
+            };
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_RunToolsResponse_"];
                 };
             };
             /** @description invalid_argument */
@@ -27854,6 +31004,44 @@ export interface operations {
             };
         };
     };
+    service_key_decide_approval_api_service_approval_batches__approval_id__commands_decide_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Api-Key"?: string | null;
+                "X-Workspace-Id"?: string | null;
+            };
+            path: {
+                approval_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecideApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_DecideApprovalResponse_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_all_sessions_api_sessions_get: {
         parameters: {
             query?: {
@@ -28826,6 +32014,39 @@ export interface operations {
             };
         };
     };
+    export_skill_api_skills__skill_id__export_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Workspace-Id"?: string | null;
+            };
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/markdown": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_status_api_status_get: {
         parameters: {
             query?: never;
@@ -28950,6 +32171,206 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Response_NoneType_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_approver_groups_api_teams__team_id__approver_groups_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ApproverGroupListResponse_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_approver_group_api_teams__team_id__approver_groups_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApproverGroupNameRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ApproverGroupItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_approver_group_api_teams__team_id__approver_groups__group_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_NoneType_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rename_approver_group_api_teams__team_id__approver_groups__group_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApproverGroupNameRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ApproverGroupItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_approver_group_member_api_teams__team_id__approver_groups__group_id__members__user_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+                group_id: string;
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ApproverGroupItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_approver_group_member_api_teams__team_id__approver_groups__group_id__members__user_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+                group_id: string;
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Response_ApproverGroupItem_"];
                 };
             };
             /** @description Validation Error */

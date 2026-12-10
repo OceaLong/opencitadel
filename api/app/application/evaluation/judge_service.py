@@ -1,8 +1,10 @@
 """Executable durable model-scoring consumer; provider work stays in restricted ASK."""
 
+import json
 import logging
 from contextlib import asynccontextmanager
-from uuid import NAMESPACE_URL, uuid5
+from dataclasses import replace
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from app.application.evaluation.budget_admission import (
     prepare_budget_binding,
@@ -11,9 +13,18 @@ from app.application.evaluation.budget_admission import (
 from app.application.evaluation.configuration_bridge import f07_configuration_evidence
 from app.domain.evaluation.budget_binding import BudgetBindingSelection
 from app.domain.evaluation.execution_slots import ExecutionCapacityUnavailable
-from app.domain.evaluation.judge_protocol import JudgeAdmission
+from app.domain.evaluation.judge_protocol import TRAJECTORY_NOTE, JudgeAdmission
+from app.domain.evaluation.pairwise import (
+    PAIRWISE_NOTE,
+    PREFERENCE_ANCHORS,
+    PREFERENCE_DIMENSION,
+    canonical_preference,
+    pairwise_subject_digest,
+    presentation_swapped,
+)
 from app.domain.evaluation.rule_engine import MISSING
 from app.domain.evaluation.scoring import ScoringProjectionAdvanced
+from app.domain.evaluation.trajectory import redacted_summary
 from app.domain.execution.family import RunFamily
 from app.domain.models.authorization import AuthorizationContext
 from app.domain.models.scope import Principal
@@ -51,6 +62,26 @@ class JudgeService:
         )
         self.execution_policy = execution_policy
 
+    async def _with_trajectory(self, scope, candidate, rubric, case, evidence):
+        """Load the optional trajectory only when a dimension judges it."""
+        if not any(d.evidence == "trajectory" for d in applicable_dimensions(case, rubric)):
+            return evidence
+        async with self.uow_factory(KERNEL) as work:
+            trajectory = await work.evaluation_recording.trajectory_for_run(scope, candidate.run_id)
+        return replace(evidence, evidence=replace(evidence.evidence, trajectory=trajectory))
+
+    async def materials(self, scope, principal, candidate, case, rubric):
+        """The Judge's fixed materials for one scored subject result, as ``schedule`` builds them.
+
+        The eval gate builds the same materials to serve a recorded judgement
+        (decision 5): their subject digest selects the recording.
+        """
+        evidence = await self.evidence.read(
+            scope, principal, candidate, resources=tuple(case.resources)
+        )
+        evidence = await self._with_trajectory(scope, candidate, rubric, case, evidence)
+        return judge_materials(case, rubric, evidence)
+
     async def schedule(self, scope, result_revision, rubric_version, request_id):
         candidate = result_revision
         async with self.uow_factory(KERNEL) as work:
@@ -74,6 +105,9 @@ class JudgeService:
         if rubric_version != suite.rubric_version:
             raise ValueError("judge_rescore_request_required")
         rubric = await self.suites.get_version(scope, principal, "rubric", rubric_version)
+        if rubric.judge_mode == "pairwise":
+            # A pairwise rubric is judged only in pairs, never per result.
+            raise ValueError("judge_pairwise_rubric")
         config = await self.suites.get_version(
             scope, principal, "config", rubric.judge_config_version
         )
@@ -85,6 +119,7 @@ class JudgeService:
             evidence = await self.evidence.read(
                 scope, principal, candidate, resources=tuple(case.resources)
             )
+            evidence = await self._with_trajectory(scope, candidate, rubric, case, evidence)
             materials = judge_materials(case, rubric, evidence)
             async with self.uow_factory(KERNEL) as work:
                 intent = await work.evaluation_judge.create(
@@ -124,6 +159,14 @@ class JudgeService:
                 return prior["run_id"]
         suite = await self.suites.get_version(scope, principal, "suite", candidate.suite_version_id)
         rubric = await self.suites.get_version(scope, principal, "rubric", request.rubric_version)
+        batch_rubric = (
+            rubric
+            if suite.rubric_version == request.rubric_version
+            else await self.suites.get_version(scope, principal, "rubric", suite.rubric_version)
+        )
+        if "pairwise" in {rubric.judge_mode, batch_rubric.judge_mode}:
+            # Rescore writes per-result pointwise scores; a pairwise batch has none.
+            raise ValueError("judge_rescore_pairwise_unsupported")
         if rubric.judge_config_version != request.judge_config_version:
             raise ValueError("judge_configuration_mismatch")
         config = await self.suites.get_version(
@@ -137,6 +180,7 @@ class JudgeService:
             evidence = await self.evidence.read(
                 scope, principal, candidate, resources=tuple(case.resources)
             )
+            evidence = await self._with_trajectory(scope, candidate, rubric, case, evidence)
             materials = judge_materials(case, rubric, evidence)
             async with self.uow_factory(KERNEL) as work:
                 prior = await work.evaluation_judge.create(
@@ -298,6 +342,17 @@ class JudgeService:
             raise ValueError("invalid_judge_limit")
         async with self.uow_factory(KERNEL) as work:
             candidates = await work.evaluation_batch.scoring_candidates(scope, batch_id, limit=5000)
+        if candidates:
+            async with self.uow_factory(KERNEL) as work:
+                batch = await work.evaluation_batch.get(scope, batch_id)
+            principal = Principal.model_validate(batch["principal"])
+            suite = await self.suites.get_version(
+                scope, principal, "suite", candidates[0].suite_version_id
+            )
+            rubric = await self.suites.get_version(scope, principal, "rubric", suite.rubric_version)
+            if rubric.judge_mode == "pairwise":
+                return await self._score_pairs(scope, batch_id, suite, candidates, limit=limit)
+        async with self.uow_factory(KERNEL) as work:
             pending = []
             for candidate in candidates:
                 if await work.evaluation_score.settled(scope, candidate.result_id, "model") is None:
@@ -337,6 +392,128 @@ class JudgeService:
                     raise
         return count
 
+    async def _score_pairs(self, scope, batch_id, suite, candidates, *, limit):
+        """Pair each configuration with the suite's first (baseline) one, per case and repeat.
+
+        The pair's Judge is keyed by the challenger's result, so every result carries at
+        most one ordinary Judge intent, as in pointwise scoring.
+        """
+        baseline = suite.config_versions[0]
+        async with self.uow_factory(KERNEL) as work:
+            rows = {
+                row["id"]: row
+                for row in await work.evaluation_batch.results(scope, batch_id, limit=5000)
+            }
+        slots = {
+            (c.case_revision_id, rows[c.result_id]["repetition"], c.config_version_id): c
+            for c in candidates
+            if c.result_id in rows
+        }
+        count = 0
+        for (case_id, repetition, config_id), challenger in slots.items():
+            base = slots.get((case_id, repetition, baseline))
+            if config_id == baseline or base is None:
+                continue
+            if count >= limit:
+                break
+            request_id = f"pairwise:{base.result_id}:{challenger.result_id}"
+            async with self.uow_factory(KERNEL) as work:
+                if await work.evaluation_judge.get(
+                    scope, judge_run_identity(scope, challenger.result_id, request_id)
+                ):
+                    continue  # pending intents are admitted again by reconciliation
+            try:
+                await self.schedule_pair(
+                    scope,
+                    base,
+                    challenger,
+                    request_id,
+                    seed=suite.settings.seed,
+                    repetition=repetition,
+                )
+                count += 1
+            except ExecutionCapacityUnavailable:
+                break
+            except ScoringProjectionAdvanced:
+                continue
+            except ValueError as error:
+                if str(error) not in {
+                    "scoring_candidate_stale",
+                    "judge_request_conflict",
+                    "judge_already_scheduled",
+                    "scoring_effect_unresolved",
+                }:
+                    raise
+        async with self.uow_factory(KERNEL) as work:
+            await work.evaluation_batch.lock(scope, batch_id)
+            await work.evaluation_score.settle_pairwise_rows(scope, batch_id, baseline)
+            await work.commit()
+        return count
+
+    async def schedule_pair(self, scope, base, challenger, request_id, *, seed, repetition):
+        """Durably intend one pairwise Judge over two results of the same case."""
+        async with self.uow_factory(KERNEL) as work:
+            batch = await work.evaluation_batch.get(scope, challenger.batch_id)
+            principal = Principal.model_validate(batch["principal"])
+            await work.evaluation_dataset.authorize(scope, principal, write=True)
+            intent = await work.evaluation_judge.get(
+                scope, judge_run_identity(scope, challenger.result_id, request_id)
+            )
+            if intent and intent["status"] != "pending":
+                return intent["run_id"]
+            if intent is None:
+                await work.evaluation_score.eligible(scope, principal, challenger)
+                await work.evaluation_score.eligible(scope, principal, base)
+        suite = await self.suites.get_version(
+            scope, principal, "suite", challenger.suite_version_id
+        )
+        rubric = await self.suites.get_version(scope, principal, "rubric", suite.rubric_version)
+        config = await self.suites.get_version(
+            scope, principal, "config", rubric.judge_config_version
+        )
+        if intent is None:
+            dataset = await self.suites.datasets.get_version(
+                scope, principal, suite.dataset_version
+            )
+            case = next(c for c in dataset.cases if c.id == challenger.case_revision_id)
+            evidence_a, evidence_b = [
+                await self.evidence.read(scope, principal, c, resources=tuple(case.resources))
+                for c in (base, challenger)
+            ]
+            # Intent metadata, never Judge-visible: which side is the baseline and
+            # whether it is presented second must not reach the model.
+            pairing = {
+                "case_revision_id": str(case.id),
+                "repetition": repetition,
+                "config_a": str(base.config_version_id),
+                "config_b": str(challenger.config_version_id),
+                "result_a": str(base.result_id),
+                "result_b": str(challenger.result_id),
+                "swapped": presentation_swapped(
+                    seed, case.id, base.config_version_id, challenger.config_version_id, repetition
+                ),
+                "seed": seed,
+                "baseline": base.model_dump(mode="json"),
+            }
+            materials = pairwise_materials(
+                case, rubric, evidence_a, evidence_b, swapped=pairing["swapped"]
+            )
+            async with self.uow_factory(KERNEL) as work:
+                intent = await work.evaluation_judge.create(
+                    scope,
+                    principal,
+                    challenger,
+                    rubric_id=rubric.id,
+                    config_id=config.id,
+                    request_id=request_id,
+                    materials=materials,
+                    namespace_id=challenger.batch_id,
+                    pairing=pairing,
+                )
+                await work.commit()
+        await self._admit(scope, intent, suite, config)
+        return intent["run_id"]
+
     async def cancel(self, scope, principal, run_id, *, review_command_id=None):
         """Cancel one scoring authorization, including a rescore of a terminal batch."""
         from datetime import UTC, datetime
@@ -368,7 +545,7 @@ class JudgeService:
     async def reconcile_batch(self, scope, batch_id, *, limit=100):
         from datetime import UTC, datetime
 
-        from app.domain.evaluation.judge_protocol import validate_output
+        from app.domain.evaluation.judge_protocol import validate_output, validate_pairwise_output
         from app.domain.evaluation.scoring import RecordingEvidence, ScoreValue
         from app.domain.execution.commands import CommandEnvelope
         from app.domain.models.resource_pin import ResourceIdentity
@@ -537,6 +714,8 @@ class JudgeService:
                         continue
                 error = "judge_execution_failed"
                 output = None
+                pairwise = intent.get("pairing") is not None
+                judgement = None
                 if (
                     receipt["status"] == "accepted"
                     and projection["status"] == "failed"
@@ -556,8 +735,27 @@ class JudgeService:
                     try:
                         text = await work.evaluation_judge.output(scope, intent, projection)
                         output = validate_output(text, intent["materials"])
+                        if pairwise and output.status == "complete":
+                            judgement = validate_pairwise_output(text)
+                        elif pairwise:
+                            error = "judge_not_evaluable"
                     except ValueError:
                         error = "judge_output_invalid"
+                        output = None
+                    await guarded_judge_cassette(work, scope, intent)
+                if pairwise:
+                    await settle_pair(
+                        work,
+                        scope,
+                        principal,
+                        intent,
+                        judgement,
+                        error=error,
+                        stopped=unknown_failure,
+                    )
+                    await work.commit()
+                    count += 1
+                    continue
                 resources = tuple(
                     ResourceIdentity.model_validate(r)
                     for r in intent["materials"].get("resources", [])
@@ -633,12 +831,163 @@ class JudgeService:
         return count
 
 
-def judge_materials(case, rubric, evidence):
-    dimensions = [
-        d.model_dump(mode="json")
+async def guarded_judge_cassette(work, scope, intent):
+    """A derived observation never decides the score: any failure stays in a savepoint."""
+    from app.domain.evaluation.errors import ReplayMismatch
+
+    session = getattr(work, "db_session", None)
+    try:
+        if session is None:
+            await record_judge_cassette(work, scope, intent)
+        else:
+            async with session.begin_nested():
+                await record_judge_cassette(work, scope, intent)
+    except Exception as error:  # noqa: BLE001 - only disables later Judge replay
+        # Fixed reason codes only, never exception text or private materials.
+        reason = (
+            error.reason if isinstance(error, ReplayMismatch) else "judge_cassette_publish_failed"
+        )
+        logger.warning("Judge cassette unavailable run=%s reason=%s", intent["run_id"], reason)
+
+
+async def record_judge_cassette(work, scope, intent):
+    """Publish the completed Judge Run's cassette, built exactly like a subject cassette.
+
+    Entries are keyed by each Judge send's native payload digest; the subject output
+    digest is stored with it so replay refuses a cassette whose Judge input changed.
+    """
+    from app.application.evaluation.trajectory_builder import (
+        APPROVAL_EVENT_TYPES,
+        FORMAL_EVENT_TYPES,
+        build_cassette,
+    )
+    from app.domain.evaluation.cassette import JudgeCassette, judge_subject_digest
+
+    repo, run_id = work.evaluation_recording, intent["run_id"]
+    dispatches = await repo.dispatches_for_run(scope, run_id)
+    if not dispatches:
+        return None  # no physical send: nothing a replay could serve
+    events = await repo.formal_events(scope, run_id, FORMAL_EVENT_TYPES)
+    responses = await repo.responses_for_run(scope, run_id)
+    cassette = build_cassette(
+        run_id,
+        dispatches,
+        responses,
+        steps=[e for e in events if e["event_type"] not in APPROVAL_EVENT_TYPES],
+        approvals=[e for e in events if e["event_type"] in APPROVAL_EVENT_TYPES],
+    )
+    if not cassette.entries:
+        return None
+    materials = intent["materials"]
+    subject = (
+        pairwise_subject_digest(materials, intent["pairing"])
+        if intent.get("pairing") is not None
+        else judge_subject_digest(materials.get("subject"))
+    )
+    binding = {}
+    if intent.get("pairing") is None and all(
+        intent.get(key) is not None for key in ("rubric_id", "config_id", "candidate")
+    ):
+        # Decision 5: bind the recording to its judge context and dataset case so the
+        # eval gate serves it only for exactly this judgement.
+        binding = await _judge_recording_binding(work, scope, intent)
+    judge = JudgeCassette.model_validate(
+        cassette.model_dump() | {"subject_output_digest": subject, **binding}
+    )
+    return await repo.publish_cassette(scope, judge, intent["id"])
+
+
+async def _judge_recording_binding(work, scope, intent):
+    from app.domain.evaluation.batch import ScoringCandidate
+    from app.domain.evaluation.configuration import ConfigVersion
+    from app.domain.evaluation.judge_replay import judge_context_digest
+    from app.domain.evaluation.rubric import RubricDefinition, RubricVersion
+
+    repo = work.evaluation_configuration
+    rubric = RubricVersion.model_validate(
+        await repo.get_version(scope, "rubric", UUID(str(intent["rubric_id"])))
+    )
+    config = ConfigVersion.model_validate(
+        await repo.get_version(scope, "config", UUID(str(intent["config_id"])))
+    )
+    candidate = ScoringCandidate.model_validate(intent["candidate"])
+    case = await work.evaluation_recording.replay_case(scope, candidate.result_id)
+    if case is None:
+        return {}
+    definition = RubricDefinition.model_validate(
+        rubric.model_dump(include=set(RubricDefinition.model_fields))
+    ).model_dump(mode="json")
+    return {
+        "judge_context_digest": judge_context_digest(
+            intent["materials"], definition, config.selection.model_dump(mode="json")
+        ),
+        "case_key": case[0],
+    }
+
+
+def judge_run_identity(scope, result_id, request_id):
+    """The Judge Run identity the durable intent derives from its request."""
+    return uuid5(uuid5(NAMESPACE_URL, f"judge:{scope}:{result_id}:{request_id}"), "run")
+
+
+async def settle_pair(work, scope, principal, intent, judgement, *, error, stopped):
+    """Store a pairwise preference in canonical orientation; never a pointwise score."""
+    from uuid import UUID
+
+    pairing = intent["pairing"]
+    revision = None
+    if judgement is not None:
+        try:
+            # The lead (challenger) result was revalidated by current(); the
+            # baseline subject must still be the exact one the Judge compared.
+            await work.evaluation_judge.current(
+                scope,
+                {**intent, "candidate": pairing["baseline"], "materials": {}, "rescore": None},
+                lock=True,
+            )
+        except (ValueError, PermissionError):
+            judgement, error = None, "pairwise_partner_unavailable"
+    if judgement is not None:
+        result = await work.evaluation_score.append_pairwise(
+            scope,
+            principal,
+            batch_id=intent["batch_id"],
+            case_revision_id=UUID(pairing["case_revision_id"]),
+            repetition=pairing["repetition"],
+            config_a=UUID(pairing["config_a"]),
+            config_b=UUID(pairing["config_b"]),
+            result_a=UUID(pairing["result_a"]),
+            result_b=UUID(pairing["result_b"]),
+            preference=canonical_preference(judgement.preference, pairing["swapped"]),
+            reason=judgement.reason,
+            swapped=pairing["swapped"],
+            judge_run_id=intent["run_id"],
+        )
+        revision = result.evaluation_revision
+    await work.evaluation_judge.update(
+        scope,
+        intent,
+        status="stopped" if stopped else "settled",
+        revision=revision,
+        error=None if revision is not None else error,
+    )
+    await work.evaluation_score.settle_pairwise_rows(
+        scope, intent["batch_id"], UUID(pairing["config_a"])
+    )
+
+
+def applicable_dimensions(case, rubric):
+    return [
+        d
         for d in rubric.dimensions
         if not case.applicable_dimensions or d.id in case.applicable_dimensions
     ]
+
+
+def judge_materials(case, rubric, evidence):
+    dimensions = [d.model_dump(mode="json") for d in applicable_dimensions(case, rubric)]
+    trajectory_ids = {d["id"] for d in dimensions if d.get("evidence") == "trajectory"}
+    trajectory = evidence.evidence.trajectory
     # Citation presence alone does not substantiate prose. Only actual authorized
     # source bodies are evidence supplied for claim-support judging.
     supplied = {
@@ -656,6 +1005,8 @@ def judge_materials(case, rubric, evidence):
     for dimension in dimensions:
         if evidence.subject is MISSING:
             unavailable[dimension["id"]] = evidence.unavailable_reason or "subject_unavailable"
+        elif dimension["id"] in trajectory_ids and trajectory is None:
+            unavailable[dimension["id"]] = "trajectory_unavailable"
         elif dimension["evidence_required"] and not supplied:
             unavailable[dimension["id"]] = "evidence_unavailable"
         elif reference is None and (
@@ -671,7 +1022,7 @@ def judge_materials(case, rubric, evidence):
         if isinstance(case.input, str)
         else [m.model_dump(mode="json") for m in case.input]
     )
-    return {
+    materials = {
         "task": task,
         "subject": None if evidence.subject is MISSING else evidence.subject,
         "reference": reference,
@@ -682,6 +1033,63 @@ def judge_materials(case, rubric, evidence):
         "recording": evidence.evidence.recording.model_dump(mode="json")
         if evidence.evidence.recording
         else None,
+    }
+    if trajectory_ids:
+        # Own keys: the subject digest still covers exactly the subject. Only the
+        # redacted summary is ever shown; argument digests stay out of the dict.
+        materials["trajectory_note"] = TRAJECTORY_NOTE
+        materials["trajectory"] = redacted_summary(trajectory) if trajectory is not None else None
+    return materials
+
+
+def pairwise_materials(case, rubric, evidence_a, evidence_b, *, swapped):
+    """Both subjects of one case in seeded presentation order.
+
+    Nothing here says which side is config_a or whether the order was swapped: the
+    pairing lives on the intent. Resources are sorted so their order reveals neither.
+    """
+    subjects = [None if e.subject is MISSING else e.subject for e in (evidence_a, evidence_b)]
+    if swapped:
+        subjects.reverse()
+    unavailable = {}
+    for evidence in (evidence_a, evidence_b):
+        if evidence.subject is MISSING:
+            unavailable[PREFERENCE_DIMENSION] = evidence.unavailable_reason or "subject_unavailable"
+    resources = {}
+    for evidence in (evidence_a, evidence_b):
+        for resource in evidence.resources:
+            value = resource.model_dump(mode="json")
+            resources[json.dumps(value, sort_keys=True)] = value
+    task = (
+        case.input
+        if isinstance(case.input, str)
+        else [m.model_dump(mode="json") for m in case.input]
+    )
+    return {
+        "mode": "pairwise",
+        "task": task,
+        "subject_a": subjects[0],
+        "subject_b": subjects[1],
+        "reference": case.reference_answer if case.reference_confirmed else None,
+        "criteria": [
+            {"id": d.id, "name": d.name, "anchors": list(d.anchors)}
+            for d in applicable_dimensions(case, rubric)
+            if d.evidence == "output"
+        ],
+        "pairwise_note": PAIRWISE_NOTE,
+        # The fixed v1 protocol scores exactly the listed dimensions.
+        "rubric": [
+            {
+                "id": PREFERENCE_DIMENSION,
+                "name": "Pairwise preference",
+                "anchors": list(PREFERENCE_ANCHORS),
+                "evidence_required": False,
+            }
+        ],
+        "evidence": {},
+        "unavailable": unavailable,
+        "resources": [resources[key] for key in sorted(resources)],
+        "recording": None,
     }
 
 

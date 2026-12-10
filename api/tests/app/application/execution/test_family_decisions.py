@@ -394,3 +394,89 @@ def test_ask_model_result_with_decision_digest_completes_via_outcomes() -> None:
     assert complete is not None
     assert complete.command_type == "CompleteRun"
     assert complete.payload == {"result_ref": "result://answer"}
+
+
+def _p4_after_model(decision: dict):
+    from uuid import NAMESPACE_URL, uuid5
+
+    running = _after_retrieval(_state(RunFamily.AGENT))
+    model_request = _next(running)
+    assert model_request is not None
+    model_id = UUID(str(model_request.payload["activity_id"]))
+    for call in decision["tool_calls"]:
+        call["subject"] = {
+            "schema_version": 1,
+            "invocation_id": str(uuid5(NAMESPACE_URL, call["call_id"])),
+            "originating_activity_id": str(model_id),
+            "tool_call_id": call["call_id"],
+            "tool_name": call["name"],
+            "contract_ref": f"execution/inputs/{RUN_ID}/c",
+            "contract_object_digest": "c" * 64,
+            "contract_digest": "d" * 64,
+            "arguments_digest": "a" * 64,
+            "target_digest": "e" * 64,
+            "scope_digest": "f" * 64,
+            "authorization_epoch": "b" * 64,
+        }
+    after = running.model_copy(
+        update={
+            "stream_version": 5,
+            "settled_activities": (*running.settled_activities, (model_id, "succeeded", 0)),
+            "activity_results": (
+                *running.activity_results,
+                (model_id, 0, "result://model-0", "", decision_data_digest(decision)),
+            ),
+        }
+    )
+    return after, {model_id: decision}
+
+
+def _p4_decision(outcome: str, tier: str) -> dict:
+    return {
+        "outcome": outcome,
+        "tier": tier,
+        "reason": "POLICY_DENIED" if outcome == "deny" else None,
+        "matched_policy_ids": ["p"],
+        "policy_revision_digest": "sha256:" + "1" * 64,
+        "policy_input_digest": "sha256:" + "2" * 64,
+        "self_approval_permitted": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("outcome", "tier", "expected"),
+    [
+        ("allow", "T0", "RequestActivity"),
+        ("require_approval", "T1", "RequestApproval"),
+        ("require_approval", "T2", "RequestApproval"),
+        ("deny", "T3", "RequestActivity"),
+    ],
+)
+def test_p4_agent_routes_tool_call_by_frozen_policy_tier(outcome, tier, expected) -> None:
+    # The descriptor says "requires approval"; the frozen policy verdict decides.
+    decision = {
+        "tool_calls": [
+            {
+                "call_id": "call-1",
+                "name": "write_file",
+                "arguments": {"filepath": "/work/a"},
+                "requires_approval": True,
+                "risk_summary": "Write workspace file",
+                "policy_decision": _p4_decision(outcome, tier),
+            }
+        ]
+    }
+    after, outcomes = _p4_after_model(decision)
+
+    planned = _next(after, outcomes)
+
+    assert planned is not None
+    assert planned.command_type == expected
+    if expected == "RequestApproval":
+        assert planned.command_schema_version == 3
+        assert planned.payload["tier"] == tier
+        assert planned.payload["policy_revision_digest"] == "sha256:" + "1" * 64
+        assert planned.payload["matched_policy_ids"] == ["p"]
+    else:
+        policy = planned.payload["input_payload"]["policy_decision"]
+        assert (policy["outcome"], policy["tier"]) == (outcome, tier)

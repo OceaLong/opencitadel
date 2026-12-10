@@ -1,6 +1,7 @@
 """Immutable policy values frozen into newly admitted Runs."""
 
 from enum import StrEnum
+from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -9,9 +10,45 @@ class _ExecutionPolicyModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class AgentDelegationPolicy(_ExecutionPolicyModel):
+    max_depth: int = Field(default=1, ge=1, le=2)
+    max_fanout: int = Field(default=4, ge=1, le=16)
+    default_budget_fraction: float = Field(default=0.25, gt=0, le=1)
+
+
 class AgentExecutionPolicy(_ExecutionPolicyModel):
+    # Added after the b1e268a1 baseline; see ``canonical_policy_payload``.
+    POST_BASELINE_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "parallel_tool_calls",
+            "max_tool_calls_per_round",
+            "retrieval_mode",
+            "plan_required",
+            "plan_threshold_rounds",
+            "tool_schema_budget_tokens",
+            "tool_search_threshold",
+            "code_tool_callbacks_max",
+            "run_token_cap",
+            "max_attempts",
+            "stream_reasoning_summary",
+            "delegation",
+        }
+    )
+
     max_iterations: int = Field(default=12, ge=1, le=1000)
     max_retries: int = Field(default=2, ge=0, le=10)
+    parallel_tool_calls: int = Field(default=4, ge=1, le=8)
+    max_tool_calls_per_round: int = Field(default=16, ge=1, le=16)
+    retrieval_mode: Literal["always", "on_demand", "off"] = "on_demand"
+    plan_required: bool = False
+    plan_threshold_rounds: int = Field(default=6, ge=1, le=1000)
+    tool_schema_budget_tokens: int = Field(default=8192, ge=1024, le=131072)
+    tool_search_threshold: int = Field(default=12, ge=1, le=512)
+    code_tool_callbacks_max: int = Field(default=50, ge=1, le=500)
+    run_token_cap: int = Field(default=2_000_000, ge=1000)
+    max_attempts: int = Field(default=3, ge=1, le=10)
+    stream_reasoning_summary: bool = False
+    delegation: AgentDelegationPolicy = Field(default_factory=AgentDelegationPolicy)
 
 
 class ModelResiliencePolicy(_ExecutionPolicyModel):
@@ -35,7 +72,10 @@ class ActivityExecutionPolicy(_ExecutionPolicyModel):
 
 
 class MemoryExecutionPolicy(_ExecutionPolicyModel):
+    POST_BASELINE_FIELDS: ClassVar[frozenset[str]] = frozenset({"recall_mode"})
+
     recall_limit: int = Field(default=20, ge=1, le=100)
+    recall_mode: Literal["always", "on_demand", "off"] = "always"
     vector_enabled: bool = False
 
 
@@ -101,7 +141,66 @@ class KnowledgeBaseExecutionPolicy(_ExecutionPolicyModel):
     document: KnowledgeDocumentPolicy = Field(default_factory=KnowledgeDocumentPolicy)
 
 
+class GovernanceEscalationPolicy(_ExecutionPolicyModel):
+    at_fraction: float = Field(default=0.75, gt=0, lt=1)
+    chain: tuple[Literal["approver_group", "team_owner", "webhook"], ...] = (
+        "approver_group",
+        "team_owner",
+        "webhook",
+    )
+    # Escalation chain's external hop; validated against the outbound SSRF
+    # policy again at send time, never written to events or logs.
+    webhook_url: str | None = Field(default=None, max_length=2048, pattern=r"^https?://\S+$")
+
+
+class GovernanceExecutionPolicy(_ExecutionPolicyModel):
+    tiers: Literal["baseline", "template"] = "baseline"
+    self_approval: Literal["policy", "deny"] = "policy"
+    quorum: int = Field(default=2, ge=2, le=5)
+    # ``cancel_run`` keeps the pre-governance behaviour (an expired approval
+    # cancels the Run); ``decline_with_feedback`` / ``extend_once`` are opt-in.
+    on_expire: Literal["cancel_run", "decline_with_feedback", "extend_once"] = "cancel_run"
+    escalation: GovernanceEscalationPolicy = Field(default_factory=GovernanceEscalationPolicy)
+    require_preview: bool = False
+    # Published workspace Cedar revision; ``None`` selects the built-in ``tiers`` text.
+    cedar_revision_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
+
+
+class SafetyExecutionPolicy(_ExecutionPolicyModel):
+    """Untrusted-content safety for model-visible tool output (P4-07).
+
+    ``secret_scan`` redacts secret spans from tool results before they enter
+    a model context (the formal result is unchanged). ``injection_detector``:
+    ``heuristic`` records a deterministic suspicion score in the context
+    manifest and the policy request; ``external`` also sends the (redacted)
+    untrusted text to ``external_endpoint`` from the read-only
+    ``safety.classify`` Activity (Agent definition v5), whose score at or
+    above 0.75 raises the round's tool tiers by at most one and never denies
+    (under ``governance.tiers == "baseline"`` never to T2), falling back to
+    the heuristic score on any failure. Runs on definitions without
+    ``safety.classify`` (Agent v1-v4, Ask) use the heuristic score only;
+    admission logs a warning for them. ``off`` records nothing.
+    """
+
+    injection_detector: Literal["off", "heuristic", "external"] = "heuristic"
+    # Validated against the outbound SSRF policy again at send time; never
+    # written to logs or public data (it may carry a credential). The admin
+    # Execution Policy API returns it unmasked to policy administrators, like
+    # ``governance.escalation.webhook_url``: a masked read would break the
+    # read-edit-publish round trip. Prefer endpoints without URL credentials.
+    external_endpoint: str | None = Field(default=None, max_length=2048, pattern=r"^https?://\S+$")
+    secret_scan: bool = True
+
+    @model_validator(mode="after")
+    def validate_external_endpoint(self) -> "SafetyExecutionPolicy":
+        if self.injection_detector == "external" and self.external_endpoint is None:
+            raise ValueError("injection_detector=external requires external_endpoint")
+        return self
+
+
 class ExecutionPolicy(_ExecutionPolicyModel):
+    POST_BASELINE_FIELDS: ClassVar[frozenset[str]] = frozenset({"governance", "safety"})
+
     agent: AgentExecutionPolicy = Field(default_factory=AgentExecutionPolicy)
     model_resilience: ModelResiliencePolicy = Field(default_factory=ModelResiliencePolicy)
     activity: ActivityExecutionPolicy = Field(default_factory=ActivityExecutionPolicy)
@@ -109,6 +208,8 @@ class ExecutionPolicy(_ExecutionPolicyModel):
     knowledge_base: KnowledgeBaseExecutionPolicy = Field(
         default_factory=KnowledgeBaseExecutionPolicy
     )
+    governance: GovernanceExecutionPolicy = Field(default_factory=GovernanceExecutionPolicy)
+    safety: SafetyExecutionPolicy = Field(default_factory=SafetyExecutionPolicy)
 
 
 def initial_execution_policy() -> ExecutionPolicy:
@@ -130,8 +231,11 @@ def initial_execution_policy() -> ExecutionPolicy:
 
 __all__ = [
     "ActivityExecutionPolicy",
+    "AgentDelegationPolicy",
     "AgentExecutionPolicy",
     "ExecutionPolicy",
+    "GovernanceEscalationPolicy",
+    "GovernanceExecutionPolicy",
     "KnowledgeBaseExecutionPolicy",
     "KnowledgeChunkPolicy",
     "KnowledgeDocumentPolicy",
@@ -142,5 +246,6 @@ __all__ = [
     "KnowledgeRetrievalPolicy",
     "MemoryExecutionPolicy",
     "ModelResiliencePolicy",
+    "SafetyExecutionPolicy",
     "initial_execution_policy",
 ]

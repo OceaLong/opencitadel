@@ -165,6 +165,40 @@ class MCPActuatorClient:
             timeout_seconds,
         )
 
+    async def plan_operation(
+        self,
+        server: MCPServerRecord,
+        *,
+        action: str,
+        namespace: str,
+        workload: str,
+        kind: str,
+        parameters: dict[str, Any],
+        policy: ActivityExecutionPolicy,
+        timeout_seconds: int = 15,
+    ) -> dict[str, Any]:
+        """Read-only plan of one registered action; never invokes an action tool.
+
+        An Actuator that does not advertise ``plan_operation`` raises
+        ``ValueError`` (the caller marks the preview unavailable).
+        """
+        if action not in ACTUATOR_ACTION_TOOLS:
+            raise ValueError(f"unsupported actuator action {action!r}")
+        manager, names = await self._connect(server, policy=policy)
+        return await self._invoke(
+            manager,
+            names,
+            "plan_operation",
+            {
+                "action": action,
+                "namespace": namespace,
+                "workload": workload,
+                "kind": kind,
+                "parameters": parameters,
+            },
+            timeout_seconds,
+        )
+
     async def get_operation(
         self,
         server: MCPServerRecord,

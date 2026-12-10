@@ -8,10 +8,16 @@ import asyncio
 import json
 import sys
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
-from app.domain.evaluation.rule_engine import MISSING, ArtifactEvidence, RuleEvidence
+from app.domain.evaluation.rule_engine import (
+    MAX_TRAJECTORY_STEPS,
+    MISSING,
+    ArtifactEvidence,
+    RuleEvidence,
+)
 from app.domain.evaluation.scoring import RecordingEvidence, ScoreValue
+from app.domain.evaluation.trajectory import Trajectory
 from app.domain.models.resource_pin import ResourceIdentity
 
 MAX_INPUT_BYTES = 40 * 1024 * 1024
@@ -60,18 +66,35 @@ class IsolatedRuleEvaluator:
         self.timeout = timeout_seconds
 
     async def evaluate(self, rule, subject, reference, evidence):
+        trajectory = evidence.trajectory
+        is_trajectory_rule = str(rule.get("kind", "")).startswith("trajectory_")
+        # Reject before spawning: a huge history must not eat the subprocess timeout.
+        if (
+            is_trajectory_rule
+            and trajectory is not None
+            and len(trajectory.steps) > MAX_TRAJECTORY_STEPS
+        ):
+            return ScoreValue(status="not_evaluable", value=None, reason="trajectory_too_large")
         try:
+            wire = asdict(replace(evidence, trajectory=None))
+            wire["trajectory"] = (
+                trajectory.model_dump(mode="json")
+                if is_trajectory_rule and trajectory is not None
+                else None
+            )
             payload = _encode(
                 {
                     "rule": rule,
                     "subject": None if subject is MISSING else subject,
                     "subject_available": subject is not MISSING,
                     "reference": reference,
-                    "evidence": asdict(evidence),
+                    "evidence": wire,
                 },
                 MAX_INPUT_BYTES,
             )
         except (ValueError, TypeError, RecursionError):
+            if is_trajectory_rule:
+                return ScoreValue(status="not_evaluable", value=None, reason="trajectory_too_large")
             return ScoreValue(status="error", value=None, reason="rule_payload_limit")
         creation = asyncio.create_task(
             asyncio.create_subprocess_exec(
@@ -130,6 +153,8 @@ def _worker():
     )
     if evidence["recording"] is not None:
         evidence["recording"] = RecordingEvidence.model_validate(evidence["recording"])
+    if evidence.get("trajectory") is not None:
+        evidence["trajectory"] = Trajectory.model_validate(evidence["trajectory"])
     score = evaluate_rule(
         value["rule"],
         value["subject"] if value["subject_available"] else MISSING,

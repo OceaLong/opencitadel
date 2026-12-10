@@ -62,6 +62,8 @@ class Postgres:
                 pool_size=self._settings.postgres_pool_size,
                 max_overflow=self._settings.postgres_max_overflow,
                 pool_recycle=self._settings.postgres_pool_recycle_seconds,
+                # DB errors and echo never render bound values (credentials, ciphertext).
+                hide_parameters=True,
             )
 
             if self._engine_observer is not None:
@@ -87,6 +89,7 @@ class Postgres:
                 pool_timeout=10,
                 pool_pre_ping=True,
                 connect_args={"command_timeout": 10},
+                hide_parameters=True,
             )
             if self._engine_observer is not None:
                 self._observation_handles.append(

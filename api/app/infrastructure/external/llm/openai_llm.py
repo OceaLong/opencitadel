@@ -60,11 +60,54 @@ def _physical_request_payload(kwargs: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in kwargs.items() if key != "timeout"}
 
 
-def _sanitize_messages_for_api(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Last-mile guard: OpenAI-compatible APIs reject assistant messages with null content."""
+def _native_reasoning(items: list[Any]) -> list[dict[str, Any]]:
+    # Opaque encrypted reasoning items, copied verbatim; other providers' never sent.
+    return [
+        {
+            "type": "reasoning",
+            "id": item.get("id"),
+            "encrypted_content": item.get("encrypted_content"),
+        }
+        for item in items
+        if isinstance(item, dict) and item.get("provider") == "openai"
+    ]
+
+
+def _captured_reasoning(items: Any) -> list[dict[str, Any]]:
+    """Encrypted reasoning items a response returned, tagged for later replay."""
+    if not isinstance(items, list):
+        return []
+    return [
+        {
+            "provider": "openai",
+            "type": "reasoning",
+            "id": item.get("id"),
+            "encrypted_content": item.get("encrypted_content"),
+        }
+        for item in items
+        if isinstance(item, dict)
+        and item.get("type") == "reasoning"
+        and isinstance(item.get("encrypted_content"), str)
+    ]
+
+
+def openai_wire_messages(
+    messages: list[dict[str, Any]], *, reasoning_passthrough: bool = False
+) -> list[dict[str, Any]]:
+    """Exact native message list; shared with the frozen-context payload check.
+
+    Last-mile guard: OpenAI-compatible APIs reject assistant messages with null
+    content. Without reasoning items the output is the input, byte for byte.
+    Reasoning items are sent only to a model that declares passthrough: the
+    ``reasoning`` key is not a Chat Completions standard field.
+    """
     sanitized: list[dict[str, Any]] = []
     for message in messages:
         normalized = dict(message)
+        if isinstance(normalized.get("reasoning"), list):
+            items = _native_reasoning(normalized.pop("reasoning"))
+            if reasoning_passthrough and items and normalized.get("role") == "assistant":
+                normalized["reasoning"] = items
         role = normalized.get("role")
         content = normalized.get("content")
         reasoning = normalized.get("reasoning_content")
@@ -167,6 +210,22 @@ def _log_multimodal_request_summary(messages: list[dict[str, Any]]) -> None:
             image_count,
             image_bytes,
         )
+
+
+def _accumulate_tool_call(pending: dict[int, dict[str, Any]], delta: Any) -> None:
+    index = delta.index if isinstance(delta.index, int) else len(pending)
+    call = pending.setdefault(
+        index, {"id": None, "type": "function", "function": {"name": None, "arguments": ""}}
+    )
+    if delta.id and not call["id"]:
+        call["id"] = delta.id
+    function = delta.function
+    if function is None:
+        return
+    if function.name and not call["function"]["name"]:
+        call["function"]["name"] = function.name
+    if function.arguments:
+        call["function"]["arguments"] += function.arguments
 
 
 class OpenAILLM(MultimodalFallbackMixin, LLM):
@@ -302,7 +361,9 @@ class OpenAILLM(MultimodalFallbackMixin, LLM):
         )
         request_kwargs: dict[str, Any] = {
             "model": request_model,
-            "messages": _sanitize_messages_for_api(messages),
+            "messages": openai_wire_messages(
+                messages, reasoning_passthrough=self._capabilities.reasoning_passthrough
+            ),
             "timeout": self._timeout,
         }
         if self._temperature is not None:
@@ -363,6 +424,9 @@ class OpenAILLM(MultimodalFallbackMixin, LLM):
             raise ServerRequestsError("调用LLM失败: 响应 message 为空")
         _log_response_summary(response, request_model)
         result = message.model_dump()
+        reasoning = _captured_reasoning(result.get("reasoning"))
+        if reasoning:
+            result["reasoning_blocks"] = reasoning
         usage = getattr(response, "usage", None)
         if usage is not None:
             raw = usage.model_dump() if hasattr(usage, "model_dump") else dict(usage)
@@ -386,7 +450,9 @@ class OpenAILLM(MultimodalFallbackMixin, LLM):
         )
         request_kwargs: dict[str, Any] = {
             "model": request_model,
-            "messages": _sanitize_messages_for_api(messages),
+            "messages": openai_wire_messages(
+                messages, reasoning_passthrough=self._capabilities.reasoning_passthrough
+            ),
             "timeout": self._timeout,
             "stream": True,
             "stream_options": {"include_usage": True},
@@ -458,6 +524,10 @@ class OpenAILLM(MultimodalFallbackMixin, LLM):
         stream_usage: dict[str, int] | None = None
         final_usage_seen = False
         finish_reason: str | None = None
+        # Tool-call deltas are partial JSON: accumulate and emit them once, complete.
+        pending_calls: dict[int, dict[str, Any]] = {}
+        # Encrypted reasoning items are opaque: kept whole, delivered on the terminal.
+        reasoning_items: list[dict[str, Any]] = []
         try:
             async for chunk in stream:
                 usage = getattr(chunk, "usage", None)
@@ -484,21 +554,12 @@ class OpenAILLM(MultimodalFallbackMixin, LLM):
                 reasoning = getattr(delta, "reasoning_content", None)
                 if reasoning:
                     payload["reasoning_content"] = reasoning
+                reasoning_items.extend(_captured_reasoning(getattr(delta, "reasoning", None)))
                 if delta.tool_calls:
-                    payload["tool_calls"] = []
+                    if previous_finish is not None:
+                        raise ValueError("stream content follows terminal")
                     for tool_call in delta.tool_calls:
-                        payload["tool_calls"].append(
-                            {
-                                "index": tool_call.index,
-                                "id": tool_call.id,
-                                "function": {
-                                    "name": tool_call.function.name if tool_call.function else None,
-                                    "arguments": tool_call.function.arguments
-                                    if tool_call.function
-                                    else "",
-                                },
-                            }
-                        )
+                        _accumulate_tool_call(pending_calls, tool_call)
                 if payload:
                     if previous_finish is not None:
                         raise ValueError("stream content follows terminal")
@@ -515,8 +576,15 @@ class OpenAILLM(MultimodalFallbackMixin, LLM):
                     if primary is None:
                         raise
                     logger.warning("SDK stream close failed during unwind")
+        if pending_calls:
+            for call in pending_calls.values():
+                call["function"]["arguments"] = call["function"]["arguments"] or "{}"
+            yield {"tool_calls": [pending_calls[index] for index in sorted(pending_calls)]}
         if finish_reason:
-            yield {"finish_reason": finish_reason}
+            terminal: dict[str, Any] = {"finish_reason": finish_reason}
+            if reasoning_items:
+                terminal["reasoning_blocks"] = reasoning_items
+            yield terminal
         if stream_usage is not None:
             yield {"usage": stream_usage}
 

@@ -19,33 +19,7 @@ class ContextSummaryDispatchValidator:
     ):
         require_summary_lineage(state, request)
         binding = ContextCompactBinding.model_validate(request.input_payload)
-        row = (
-            (
-                await work.db_session.execute(
-                    text("""
-SELECT request_payload,request_digest,request_ref,definition_digest,handler_version
- FROM execution_activity_tasks WHERE activity_id=:activity AND aggregate_id=CAST(CAST(:run AS uuid) AS text)
- AND request_generation=:generation AND activity_type='context.compact' FOR SHARE
-"""),
-                    {
-                        "activity": request.activity_id,
-                        "run": state.run_id,
-                        "generation": request.generation,
-                    },
-                )
-            )
-            .mappings()
-            .one_or_none()
-        )
-        if row is None or (
-            canonical_json_bytes(row["request_payload"])
-            != canonical_json_bytes(request.input_payload)
-            or row["request_digest"] != request.input_digest
-            or row["request_ref"] != request.input_ref
-            or row["definition_digest"] != request.definition_digest
-            or row["handler_version"] != request.handler_version
-        ):
-            raise ValueError("CONTEXT_SUMMARY_LINEAGE_UNAVAILABLE")
+        await self._require_request(work, state, request, lock=False)
         prepared = await self.objects.load_context_document(binding.prepare_ref)
         plan = ContextCompilation.model_validate(prepared.get("compilation")).compaction
         if (
@@ -77,6 +51,10 @@ SELECT request_payload,request_digest,request_ref,definition_digest,handler_vers
             raise ValueError("CONTEXT_SUMMARY_PAYLOAD_CHANGED")
         # The implementation must lock live authority until this same UoW commits.
         await self.sources.validate_in_uow(work, plan.boundary, chunk.sources)
+        # Lock the claim row only now, still until this UoW commits: the worker's
+        # lease heartbeat updates the same row and must not wait out the closure
+        # validation above.
+        await self._require_request(work, state, request, lock=True)
         logical = logical_summary_identity(
             state.run_id,
             state.definition_pin,
@@ -89,6 +67,38 @@ SELECT request_payload,request_digest,request_ref,definition_digest,handler_vers
             "chunk_digest": chunk.digest,
             "namespace_id": str(namespace_id) if namespace_id else None,
         }
+
+    @staticmethod
+    async def _require_request(work, state, request, *, lock):
+        row = (
+            (
+                await work.db_session.execute(
+                    text(
+                        """
+SELECT request_payload,request_digest,request_ref,definition_digest,handler_version
+ FROM execution_activity_tasks WHERE activity_id=:activity AND aggregate_id=CAST(CAST(:run AS uuid) AS text)
+ AND request_generation=:generation AND activity_type='context.compact'"""
+                        + (" FOR SHARE" if lock else "")
+                    ),
+                    {
+                        "activity": request.activity_id,
+                        "run": state.run_id,
+                        "generation": request.generation,
+                    },
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None or (
+            canonical_json_bytes(row["request_payload"])
+            != canonical_json_bytes(request.input_payload)
+            or row["request_digest"] != request.input_digest
+            or row["request_ref"] != request.input_ref
+            or row["definition_digest"] != request.definition_digest
+            or row["handler_version"] != request.handler_version
+        ):
+            raise ValueError("CONTEXT_SUMMARY_LINEAGE_UNAVAILABLE")
 
 
 async def validate_candidate_metadata(work, scope, candidates):

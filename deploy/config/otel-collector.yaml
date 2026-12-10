@@ -1,0 +1,18 @@
+# Local OTLP sink for the Compose "observability" profile (not for production).
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+exporters:
+  debug:
+    verbosity: basic
+  file:
+    path: /var/otel/traces.jsonl
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug, file]

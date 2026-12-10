@@ -203,7 +203,8 @@ async def test_partial_review_after_completed_preserves_model_and_history(budget
         assert row["review_status"] == "complete"
         history = await work.evaluation_score.history(scope, batch.id, evaluation_revision=3)
         model = [s for s in history if s.score.source == "model"]
-        assert len(model) == 3
+        # One model score per rubric dimension (the default rubric has five).
+        assert len(model) == len(rubric.dimensions)
         assert all(s.score.value == 4 for s in model)
         assert len([s for s in history if s.score.source == "human"]) == 2
         old_human = next(

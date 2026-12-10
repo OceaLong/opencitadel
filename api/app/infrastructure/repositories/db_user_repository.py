@@ -3,10 +3,16 @@ from datetime import datetime
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.errors import ConflictError
 from app.domain.models.user import User
 from app.domain.repositories.user_repository import UserRepository
 from app.infrastructure.execution.original_evidence import retain_read
 from app.infrastructure.models.user import UserORM
+from app.infrastructure.repositories.db_approver_group_repository import (
+    drop_group_memberships,
+    lock_user_teams_approvers,
+)
+from app.infrastructure.security.run_grant_authorization import lock_or_busy
 
 _OWNED_RESOURCE_TABLES = (
     "scheduled_jobs",
@@ -111,6 +117,10 @@ class DBUserRepository(UserRepository):
         return moved
 
     async def revoke_security_material(self, user_id: str) -> None:
+        # Every team membership goes: wait for in-flight approval decisions of
+        # those teams, and drop approver-group rows so a rejoin re-grants nothing.
+        await lock_user_teams_approvers(self.db_session, user_id)
+        await drop_group_memberships(self.db_session, user_id)
         statements = (
             (
                 "UPDATE service_api_keys SET revoked_at = CURRENT_TIMESTAMP "
@@ -123,6 +133,9 @@ class DBUserRepository(UserRepository):
             await self.db_session.execute(text(statement), {"user_id": user_id})
 
     async def save(self, user: User) -> None:
+        # Its FOR UPDATE row lock conflicts with the P4-05 grant guard's KEY
+        # SHARE: saving an existing user waits for that user's in-flight tool
+        # sends (bounded by the send's own duration).
         user.email = user.email.lower()
         record = await self.db_session.get(
             UserORM, user.id, populate_existing=True, with_for_update=True
@@ -133,7 +146,21 @@ class DBUserRepository(UserRepository):
             self.db_session.add(UserORM.from_domain(user))
         await self.db_session.flush()
 
+    async def lock_against_sends(self, user_id: str) -> None:
+        """A send for a Run this user requested holds the row ``FOR KEY SHARE``
+        until it returns (P4-05 grant guard); deleting the user conflicts with
+        it: wait a bounded time, then 409."""
+        await lock_or_busy(
+            self.db_session,
+            text("SELECT id FROM users WHERE id = :id FOR UPDATE"),
+            {"id": user_id},
+            error=ConflictError("A tool call of this user's Run is being sent; retry"),
+        )
+
     async def delete_by_id(self, user_id: str) -> None:
+        await self.lock_against_sends(user_id)
+        # The FK cascade removes the user's memberships and approver-group rows.
+        await lock_user_teams_approvers(self.db_session, user_id)
         await self.db_session.execute(delete(UserORM).where(UserORM.id == user_id))
 
     async def replace_password(
@@ -144,6 +171,7 @@ class DBUserRepository(UserRepository):
         expected_version: int,
         password_hash: str,
     ) -> bool:
+        # Not blocked by a send: the grant guard holds the row only FOR KEY SHARE.
         result = await self.db_session.execute(
             update(UserORM)
             .where(

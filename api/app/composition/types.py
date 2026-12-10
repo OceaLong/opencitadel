@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     )
     from app.application.services.a2a_server_service import A2AServerService
     from app.application.services.agent_service import AgentService
+    from app.application.services.approver_group_service import ApproverGroupService
     from app.application.services.artifact_service import ArtifactService
     from app.application.services.audit_service import AuditService
     from app.application.services.auth_service import AuthService
@@ -61,10 +62,12 @@ if TYPE_CHECKING:
     from app.application.services.inference_endpoint_service import InferenceEndpointService
     from app.application.services.inference_model_service import InferenceModelService
     from app.application.services.inference_status_service import InferenceStatusService
+    from app.application.services.integration_secret_service import IntegrationSecretService
     from app.application.services.integration_server_service import (
         A2AIntegrationService,
         MCPServerService,
     )
+    from app.application.services.kek_rotation_service import KekRotationService
     from app.application.services.knowledge_base_service import KnowledgeBaseService
     from app.application.services.llm_token_usage_service import LLMTokenUsageService
     from app.application.services.memory_service import MemoryService
@@ -169,6 +172,7 @@ class ApiRuntime:
     usage_stats_service: UsageStatsService
     quota_service: QuotaService
     mcp_integration_service: MCPServerService
+    integration_secret_service: IntegrationSecretService
     a2a_integration_service: A2AIntegrationService
     inference_model_service: InferenceModelService
     inference_endpoint_service: InferenceEndpointService
@@ -177,6 +181,7 @@ class ApiRuntime:
     inference_status_service: InferenceStatusService
     skill_service: SkillService
     team_service: TeamService
+    approver_group_service: ApproverGroupService
     service_api_key_service: ServiceApiKeyService
     memory_service: MemoryService
     llm_token_usage_service: LLMTokenUsageService
@@ -211,6 +216,10 @@ class ApiRuntime:
     execution_view_factory: Callable[[AuthorizationContext], ExecutionViewService]
     execution_event_factory: Callable[[AuthorizationContext], ExecutionEventService]
     definition_management_factory: Callable
+    # P3-10: MCP input requests of a Run (list / answer), per request identity.
+    input_request_factory: Callable | None = None
+    # Platform-admin KEK re-encryption (integration secrets + evidence signing key).
+    kek_rotation_service: KekRotationService | None = None
 
 
 @dataclass(frozen=True)

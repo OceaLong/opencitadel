@@ -2,14 +2,18 @@
 
 import { useTranslations } from "next-intl";
 
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { FieldDescription, FieldGroup, FieldLegend, FieldSet } from "@/components/ui/field";
 
 import type { OperationsPolicy } from "@/lib/api/runtime-policies";
 
 import {
+  collectPolicyIssues,
   PolicyField,
+  type PolicyFieldIssue,
   type PolicyGroupDefinition,
   readPolicyPath,
+  usePolicyIssueMessage,
   writePolicyPath,
 } from "./policy-field";
 
@@ -104,6 +108,9 @@ const GROUPS: readonly PolicyGroupDefinition[] = [
       },
       { path: "sandbox.admission_reclaim_enabled", type: "boolean" },
       { path: "sandbox.reclaim_leader_lease_seconds", type: "number", min: 1, max: 3600 },
+      { path: "sandbox.runtime_class_name", type: "string", pattern: "dns1123", maxLength: 253 },
+      { path: "sandbox.runtime_class_user_namespaces", type: "boolean" },
+      { path: "sandbox.chromium_sandbox", type: "enum", options: ["auto", "enabled", "disabled"] },
     ],
   },
   {
@@ -126,7 +133,24 @@ const GROUPS: readonly PolicyGroupDefinition[] = [
       { path: "source_access.url_denylist", type: "string-list" },
     ],
   },
+  {
+    key: "egress_proxy",
+    fields: [{ path: "egress_proxy.mode", type: "enum", options: ["denylist", "allowlist"] }],
+  },
+  {
+    key: "kill_switch",
+    fields: [
+      { path: "kill_switch.tool_names", type: "string-list" },
+      { path: "kill_switch.integration_ids", type: "string-list" },
+      { path: "kill_switch.run_ids", type: "string-list", pattern: "uuid" },
+    ],
+  },
 ];
+
+/** 运维策略的前端校验（与后端字段约束一致）。 */
+export function operationsPolicyIssues(policy: OperationsPolicy): Record<string, PolicyFieldIssue> {
+  return collectPolicyIssues(GROUPS, policy);
+}
 
 export function OperationsPolicyForm({
   policy,
@@ -138,6 +162,10 @@ export function OperationsPolicyForm({
   onChange: (policy: OperationsPolicy) => void;
 }) {
   const t = useTranslations("runtimePolicy");
+  const issueMessage = usePolicyIssueMessage();
+  const issues = operationsPolicyIssues(policy);
+  const allowlistMode = policy.egress_proxy?.mode === "allowlist";
+  const allowlistEmpty = (policy.source_access?.url_allowlist ?? []).length === 0;
 
   return (
     <FieldGroup className="gap-6">
@@ -149,6 +177,14 @@ export function OperationsPolicyForm({
           <FieldDescription>
             {t(`groupDescriptions.operations.${group.key}` as Parameters<typeof t>[0])}
           </FieldDescription>
+          {group.key === "egress_proxy" && allowlistMode ? (
+            <Alert variant="destructive">
+              <AlertDescription className="text-foreground">
+                {t("egress.allowlistWarning")}
+                {allowlistEmpty ? ` ${t("egress.allowlistEmpty")}` : ""}
+              </AlertDescription>
+            </Alert>
+          ) : null}
           {group.fields.map((definition) => (
             <PolicyField
               key={definition.path}
@@ -156,6 +192,7 @@ export function OperationsPolicyForm({
               label={t(`fields.${definition.path}` as Parameters<typeof t>[0])}
               value={readPolicyPath(policy, definition.path)}
               disabled={disabled}
+              error={issues[definition.path] ? issueMessage(issues[definition.path]) : undefined}
               onChange={(value) => onChange(writePolicyPath(policy, definition.path, value))}
             />
           ))}
