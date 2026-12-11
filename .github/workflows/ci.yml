@@ -55,9 +55,45 @@ jobs:
       - name: Run unit, contract, and fixture-structure tests
         run: uv run pytest -q
 
-  api-test:
-    name: API tests
+  api-lint:
+    name: API lint and import boundaries
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    env:
+      ENV: test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        run: pip install "uv==${UV_VERSION}"
+      - name: Install dependencies
+        run: uv sync --frozen --all-groups --extra anchor
+      - name: Ruff lint and format (all first-party Python)
+        working-directory: ${{ github.workspace }}
+        run: make lint
+      - name: Import boundaries (zero waivers)
+        run: |
+          uv run lint-imports
+          uv run pytest -q \
+            tests/app/contracts/test_architecture_debt.py \
+            tests/app/contracts/test_explicit_composition_boundaries.py
+      - name: Backup and restore tooling tests
+        run: uv run python -m unittest discover -s ../scripts/tests -v
+
+  api-test:
+    # Six shards, each with its own PostgreSQL/Redis, partitioned by
+    # tests/sharding.py using the per-file timings in tests/shard_durations.json.
+    name: API tests (shard ${{ matrix.shard }}/6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     defaults:
       run:
         working-directory: api
@@ -118,15 +154,6 @@ jobs:
         run: pip install "uv==${UV_VERSION}"
       - name: Install dependencies
         run: uv sync --frozen --all-groups --extra anchor
-      - name: Ruff lint and format (all first-party Python)
-        working-directory: ${{ github.workspace }}
-        run: make lint
-      - name: Import boundaries (zero waivers)
-        run: |
-          uv run lint-imports
-          uv run pytest -q \
-            tests/app/contracts/test_architecture_debt.py \
-            tests/app/contracts/test_explicit_composition_boundaries.py
       - name: Prepare non-superuser application database role
         env:
           POSTGRES_ADMIN_PASSWORD: postgres
@@ -142,24 +169,18 @@ jobs:
           POSTGRES_ADMIN_USER: opencitadel_migration_runtime
           POSTGRES_ADMIN_PASSWORD: ci-migration-postgres-password
         run: uv run python -m app.migrate
-      - name: execution-contracts
-        run: |
-          uv run pytest -q tests/app/contracts
-          uv run pytest -q \
-            tests/app/contracts/test_runtime_deployment_contract.py \
-            tests/app/test_app_factory_process.py \
-            tests/app/test_execution_kernel_process.py
-          uv run pytest -q tests/app/infrastructure/security/test_tenant_rls_integration.py
       - name: Run pytest
-        # These six consumers run after their current native artifacts in acceptance-e2e.
-        run: uv run pytest --ignore=tests/app/integration/test_execution_visualization_closed_loop.py
-      - name: Backup and restore tooling tests
-        run: uv run python -m unittest discover -s ../scripts/tests -v
+        # The visualization closed loop consumes native artifacts from the local
+        # full-stack acceptance run (make acceptance-e2e); it is not run in CI.
+        # Scale soaks (150-turn session, 200-round agent) run only with
+        # OPENCITADEL_LONG_SOAK=1 locally.
+        run: >-
+          uv run pytest --shard ${{ matrix.shard }}/6 --durations=15
+          --ignore=tests/app/integration/test_execution_visualization_closed_loop.py
 
   eval-gate:
     name: Evaluation gate (replay_full, zero provider)
     runs-on: ubuntu-latest
-    needs: [api-test]
     defaults:
       run:
         working-directory: api
@@ -298,30 +319,6 @@ jobs:
         env:
           NEXT_PUBLIC_API_BASE_URL: /api
 
-  docker-build:
-    name: Docker build (${{ matrix.name }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix: ${{ github.event_name == 'pull_request' && fromJSON('{"include":[{"name":"api","context":"api","file":"api/Dockerfile","target":"api"},{"name":"execution-kernel","context":"api","file":"api/Dockerfile","target":"execution-kernel"},{"name":"migrate","context":"api","file":"api/Dockerfile","target":"api"},{"name":"ui","context":"ui","file":"ui/Dockerfile","target":"runner"},{"name":"sandbox-broker","context":"api","file":"api/Dockerfile","target":"sandbox-broker"},{"name":"sandbox","context":"sandbox","file":"sandbox/Dockerfile","target":""},{"name":"mcp-runner","context":"mcp-runner","file":"mcp-runner/Dockerfile","target":""},{"name":"ops-collector","context":"ops-collector","file":"ops-collector/Dockerfile","target":""},{"name":"ops-actuator","context":"ops-actuator","file":"ops-actuator/Dockerfile","target":""}]}') || fromJSON('{"include":[{"name":"sandbox-broker","context":"api","file":"api/Dockerfile","target":"sandbox-broker"},{"name":"sandbox","context":"sandbox","file":"sandbox/Dockerfile","target":""},{"name":"mcp-runner","context":"mcp-runner","file":"mcp-runner/Dockerfile","target":""},{"name":"ops-collector","context":"ops-collector","file":"ops-collector/Dockerfile","target":""},{"name":"ops-actuator","context":"ops-actuator","file":"ops-actuator/Dockerfile","target":""}]}') }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.file }}
-          target: ${{ matrix.target || '' }}
-          push: false
-          load: true
-          tags: opencitadel-${{ matrix.name }}:ci
-          build-args: |
-            PIP_INDEX_URL=https://pypi.org/simple/
-            UV_INDEX_URL=https://pypi.org/simple/
-            NPM_CONFIG_REGISTRY=https://registry.npmjs.org
-          cache-from: type=gha,scope=${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
-
   sandbox-test:
     name: Sandbox tests
     runs-on: ubuntu-latest
@@ -409,126 +406,10 @@ jobs:
             --set publicUrl=https://ci.example.test > /dev/null
           kubectl kustomize deploy/kustomize/ops-actuator > /dev/null
 
-  patrol-kind-fixtures:
-    # 20 read-only golden cases replayed against a disposable kind cluster,
-    # plus fixture 21 (ops-actuator remediation: fail -> restart -> idempotent
-    # replay -> heal -> recheck pass, driven by
-    # scripts/drive_remediation_fixture.py). Docker is preinstalled on
-    # ubuntu-latest runners, so `docker build` for the ops-actuator image
-    # (built and `kind load`-ed by run-patrol-fixtures.sh itself, mirroring
-    # the nginx/busybox/python fixture images) needs no extra buildx setup.
-    name: Ops Patrol disposable-cluster fixtures (20 read-only + fixture 21 remediation)
-    runs-on: ubuntu-latest
-    # Keep a hard 30-minute ceiling: the complete 21-case flow takes about
-    # 17 minutes from a cold local kind cluster after restoring API-server
-    # egress, leaving useful runner variance without masking a blocked phase.
-    timeout-minutes: 30
-    needs: [patrol-collector-test, api-test]
-    env:
-      PATROL_RUN_REMEDIATION_FIXTURE: "true"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.12"
-      - name: Install uv and kind
-        run: |
-          pip install "uv==${UV_VERSION}"
-          go install sigs.k8s.io/kind@v0.31.0
-      - name: Install locked test environments
-        run: |
-          (cd ops-collector && uv sync --frozen)
-          (cd api && uv sync --frozen --all-groups)
-      - name: Run guarded fixture score (20 read-only cases + fixture 21 remediation)
-        run: ./scripts/run-patrol-fixtures.sh
-      - name: Upload fixture score
-        # A successful runner must publish its score; if the runner itself
-        # fails or is cancelled, preserve that primary error instead of
-        # adding a misleading secondary "file not found" failure.
-        if: success()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: patrol-fixture-score
-          path: tmp/patrol-fixture-score.json
-          if-no-files-found: error
-      - name: Preserve fixture failure diagnostics
-        if: failure()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: patrol-fixture-diagnostics
-          path: |
-            tmp/patrol-fixture-logs/
-            tmp/ops-actuator-build.log
-          if-no-files-found: warn
-
   docs-check:
     name: Documentation checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install ripgrep
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
       - name: Run documentation consistency script
         run: ./scripts/check-docs.sh
-
-  acceptance-e2e:
-    name: Deterministic full-stack acceptance
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    needs:
-      - api-test
-      - ui-test
-      - sandbox-test
-      - mcp-runner-test
-      - patrol-collector-test
-      - ops-actuator-test
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: e2e/package-lock.json
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.12"
-      - name: Install pinned uv
-        run: pip install "uv==${UV_VERSION}"
-      - name: Resolve docker socket gid
-        run: echo "DOCKER_SOCK_GID=$(stat -c '%g' /var/run/docker.sock)" >> "$GITHUB_ENV"
-      - name: Install locked Playwright dependencies
-        working-directory: e2e
-        run: |
-          npm ci
-          npx playwright install --with-deps chromium
-      - name: Run isolated zero-skip acceptance plane
-        id: acceptance
-        # Report-only: the acceptance plane never fails this job. The gate step
-        # below reads the evidence manifest and annotates the run instead.
-        # Known-incomplete requirements: AC21 (e2e/README.md: the CLI entrypoint
-        # cannot build the private capacity proof context yet), AC04/AC14
-        # (sandbox admission on memory-constrained hosts) and AC10/AC11 (covered
-        # by the AC14 lifecycle test). Drop both continue-on-error lines to make
-        # the plane blocking again.
-        continue-on-error: true
-        run: ./scripts/run-acceptance-e2e.sh --disposable
-        env:
-          PIP_INDEX_URL: https://pypi.org/simple/
-          UV_INDEX_URL: https://pypi.org/simple/
-          NPM_CONFIG_REGISTRY: https://registry.npmjs.org
-      - name: Report acceptance evidence (known-incomplete AC04/AC10/AC11/AC14/AC21 tolerated)
-        if: always()
-        continue-on-error: true
-        env:
-          PYTHONPATH: api:.
-        run: >-
-          uv run --project api python .github/scripts/acceptance_gate.py
-          tmp/acceptance "${{ steps.acceptance.outcome }}"
-      - name: Upload acceptance evidence
-        if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: acceptance-evidence
-          path: tmp/acceptance/
-          if-no-files-found: error

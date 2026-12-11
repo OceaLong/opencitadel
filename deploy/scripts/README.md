@@ -1,36 +1,53 @@
-[English](README.md) · [简体中文](README.zh-CN.md)
-
 # Deploy Scripts
 
-Shell utilities for **production host preparation** on Ubuntu servers running OpenCitadel via Docker Compose.
+[中文](README.zh-CN.md)
+
+Host preparation for a single Ubuntu server that runs the OpenCitadel Compose
+stack. These scripts change or inspect the host only; they do not touch
+Compose services, container limits or Runtime Policy.
 
 ## Scripts
 
-| Script                                           | Purpose                                                                   |
-| ------------------------------------------------ | ------------------------------------------------------------------------- |
-| [`host-tune.sh`](host-tune.sh)                   | Kernel sysctl, swap, Docker log rotation for 16 GB single-node production |
-| [`verify-host-health.sh`](verify-host-health.sh) | Capture memory, swap, and container metrics before/after tuning           |
+| Script | Purpose |
+| --- | --- |
+| [`host-tune.sh`](host-tune.sh) | Apply sysctl, swap and Docker log-rotation settings (run as root) |
+| [`verify-host-health.sh`](verify-host-health.sh) | Write a text snapshot of memory, swap, `vmstat` and container usage |
 
-## Usage
+## `host-tune.sh`
 
-Run on the target server as root (or with sudo):
+Written for a 16 GB single-node host. It is idempotent and does the following:
+
+| Area | Change |
+| --- | --- |
+| `/etc/sysctl.conf` | `net.core.somaxconn = 65535`, `net.ipv4.tcp_max_syn_backlog = 65535`, `vm.swappiness = 10`, then `sysctl -p` |
+| Swap | Creates and enables `SWAP_FILE` (default `/swapfile`) of `SWAP_SIZE_GB` (default `4`) GiB and adds it to `/etc/fstab`; skipped if already active |
+| `/etc/docker/daemon.json` | Merges `log-driver: json-file` (if unset) and `log-opts` `max-size: 100m`, `max-file: 3`; creates the file if missing |
+| Docker | Restarts the daemon when it is active, which restarts running containers |
+
+Run it in a maintenance window.
+
+## `verify-host-health.sh`
 
 ```bash
-# Before tuning — baseline snapshot
+bash deploy/scripts/verify-host-health.sh [phase]   # phase defaults to "snapshot"
+```
+
+Writes `${OUT_DIR:-/tmp/opencitadel-health}/health-<phase>-<UTC timestamp>.txt`
+containing `free -h`, `swapon --show`, `vmstat 1 5`, `docker stats --no-stream`,
+the `opencitadel-sandbox-*` containers and `vm.swappiness`. It records data
+only; it does not judge capacity.
+
+## Typical sequence
+
+```bash
 bash deploy/scripts/verify-host-health.sh before
-
-# Apply host tuning (swap, sysctl, Docker log rotation)
 sudo bash deploy/scripts/host-tune.sh
-
-# After tuning — compare snapshot
 bash deploy/scripts/verify-host-health.sh after
 ```
 
-Output defaults to `/tmp/opencitadel-health/health-{phase}-{timestamp}.txt`.
-
-`host-tune.sh` defaults to a 4 GiB `/swapfile` (override `SWAP_SIZE_GB`/`SWAP_FILE`), sets `somaxconn=65535`, `tcp_max_syn_backlog=65535`, and `swappiness=10`, and rotates JSON logs at 100 MB with 3 files. It restarts a running Docker daemon; run it in a maintenance window. It does not set container memory/CPU quotas; Compose and Runtime Policy configure those. The snapshot script records metrics without tuning or capacity acceptance; `OUT_DIR` overrides its destination.
+Compare the two files: after tuning, `vmstat` `si`/`so` should stay at 0 under
+normal load.
 
 ## Related
 
-- [Production deployment](../../docs/operations/deployment.md) — memory tuning and sandbox quotas
-- [Architecture evolution](../../docs/architecture/architecture-evolution.md) — scale-out path
+- [Deployment](../../docs/operations/deployment.md)

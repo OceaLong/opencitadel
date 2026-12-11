@@ -1,73 +1,103 @@
 # Nginx Gateway
 
-[简体中文](README.zh-CN.md)
+[中文](README.zh-CN.md)
 
-OpenCitadel's edge gateway terminates HTTP/HTTPS on port **8088** (HTTP) or **443** (HTTPS when enabled), reverse-proxying to the API and UI containers.
+`opencitadel-nginx` is the Compose edge gateway. It is the only service that
+publishes host ports for the application: it serves the UI and the API under
+one origin, terminates TLS when HTTPS is enabled, and adds security headers.
+Kubernetes deployments use an Ingress instead (see the
+[Helm chart](../helm/opencitadel/README.md)).
 
-## Role in the stack
+![Compose topology](../../docs/assets/diagrams/deploy-compose-topology.png)
 
-![nginx gateway](../../docs/assets/diagrams/nginx-gateway.png)
+## Routing
 
-| Path     | Upstream               | Notes                         |
-| -------- | ---------------------- | ----------------------------- |
-| `/api/*` | `opencitadel-api:8000` | SSE chat, WebSocket VNC, REST |
-| `/`      | `opencitadel-ui:3000`  | Next.js App Router            |
+| Location | Upstream | Notes |
+| --- | --- | --- |
+| `/api/` | `opencitadel-api:8000` | REST, SSE (`/api/sessions/{id}/chat`), VNC WebSocket (`/api/sessions/{id}/vnc`) |
+| `/` | `opencitadel-ui:3000` | Next.js application, WebSocket upgrade passed through |
 
-Run `make quickstart` after changing `FRONTEND_BASE_URL`: it derives the gateway
-hostname, TLS mode and host port, while OAuth and cookie defaults use the same
-origin. Explicit domain/TLS/port overrides remain supported in
-[`deploy/config/.env.reference`](../config/.env.reference). Certificates are
-provided by the operator; rendering Nginx configuration does not obtain them.
+Upstreams are resolved at request time through Docker's embedded DNS
+(`resolver 127.0.0.11 valid=10s`) with variables in `proxy_pass`, so recreating
+the API or UI container does not leave Nginx pointing at a stale IP (502).
 
-## Configuration files
+## Files
 
-| File                                                                           | Purpose                                                               |
-| ------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| [nginx.conf](nginx.conf)                                                       | Global gzip, `client_max_body_size`, WebSocket map                    |
-| [templates/default.http.conf.template](templates/default.http.conf.template)   | HTTP server block                                                     |
-| [templates/default.https.conf.template](templates/default.https.conf.template) | HTTPS server block (TLS certs)                                        |
-| [generate-config.sh](generate-config.sh)                                       | Renders the derived domain/TLS settings and public-origin HTTPS redirect |
+| File | Purpose |
+| --- | --- |
+| [`nginx.conf`](nginx.conf) | Global settings: `server_tokens off`, gzip, `client_max_body_size 100m`, the `$connection_upgrade` map, `include /etc/nginx/conf.d/*.conf` |
+| [`templates/default.http.conf.template`](templates/default.http.conf.template) | HTTP server on port 80 |
+| [`templates/default.https.conf.template`](templates/default.https.conf.template) | Port 80 redirect plus TLS server on 443 |
+| [`generate-config.sh`](generate-config.sh) | Entrypoint hook that renders one template into `/etc/nginx/conf.d/default.conf` |
+| `letsencrypt/` | Empty placeholder mounted at `/etc/letsencrypt` unless `LETSENCRYPT_DIR` is set |
 
-Compose mounts generated config into the `opencitadel-nginx` service. See [Production deployment](../../docs/operations/deployment.md) and [HTTPS setup](../../docs/operations/https-domain-setup.md).
+Compose mounts the templates at `/etc/nginx/templates-src` (not the image's
+default `/etc/nginx/templates`, whose stock envsubst hook would render them
+with an empty domain) and mounts `generate-config.sh` as
+`/docker-entrypoint.d/40-generate-config.sh`. The rendered file lives in the
+`nginx_conf` volume.
 
-Compose maps host `NGINX_PORT=8088` to container port 80 and `NGINX_HTTPS_PORT=443` to container port 443. The HTTP template listens only on 80; the HTTPS template redirects on 80 and terminates TLS on 443. The entrypoint renders `/etc/nginx/templates-src` to the named-volume `/etc/nginx/conf.d/default.conf`; an empty domain becomes `_` for HTTP and fails startup for HTTPS. HTTPS requires `LETSENCRYPT_DIR` and existing certificates. Both templates set CSP, nosniff, and Referrer-Policy; only HTTPS sets HSTS.
+## Rendering rules
 
-## Upload size limit
+`generate-config.sh` reads `OPENCITADEL_DOMAIN`, `HTTPS_ENABLED`,
+`FRONTEND_BASE_URL` and `NGINX_HTTPS_PORT`:
 
-```nginx
-client_max_body_size 100m;
+- `HTTPS_ENABLED` not in `true|TRUE|1|yes|YES`: render the HTTP template; an
+  empty domain becomes `server_name _`.
+- HTTPS enabled: the domain is required. The redirect target is
+  `FRONTEND_BASE_URL`, or `https://<domain>[:NGINX_HTTPS_PORT]` when it is empty,
+  and must be a plain `https://` origin. Certificates are read from
+  `/etc/letsencrypt/live/<domain>/fullchain.pem` and `privkey.pem`; TLS 1.2 and
+  1.3 only.
+- Any violation exits nonzero and the container does not start.
+
+Compose maps `NGINX_PORT` (default `8088`) to container port 80 and
+`NGINX_HTTPS_PORT` (default `443`) to 443. `make quickstart` derives port,
+domain and `HTTPS_ENABLED` from `FRONTEND_BASE_URL`; explicit values in `.env`
+win. The procedure for a real domain is in
+[Deployment: Domain and HTTPS](../../docs/operations/deployment.md#domain-and-https).
+Rendering never obtains certificates.
+
+## Headers
+
+Both templates send `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: strict-origin-when-cross-origin` and this CSP:
+
+```text
+default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';
+img-src 'self' data: blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'
 ```
 
-This is the **gateway ceiling** for all POST bodies. Per-feature limits may be lower:
+Only the HTTPS template adds `Strict-Transport-Security: max-age=31536000; includeSubDomains`.
+The Helm chart injects the same CSP from `securityHeaders.contentSecurityPolicy`;
+keep the two in sync.
 
-| Feature                 | Effective limit | Enforced by                                          |
-| ----------------------- | --------------- | ---------------------------------------------------- |
-| Knowledge base document | 50 MB default   | Execution Policy `knowledge_base.document.max_bytes` |
+## Streaming
 
-Keep nginx and the typed Execution Policy aligned when changing upload limits.
+`/api/` sets `proxy_buffering off`, `proxy_cache off`, the upstream header
+`X-Accel-Buffering: no`, `gzip off`, `proxy_read_timeout`/`proxy_send_timeout`
+86400 s and a 60 s connect timeout. Both locations forward `Upgrade` /
+`Connection` and `X-Forwarded-*` headers. The API trusts `X-Forwarded-For`
+only from `TRUSTED_PROXY_CIDRS`.
 
-## SSE and WebSocket
+## Upload size
 
-The `/api/` location disables buffering and sets long timeouts for streaming:
+`client_max_body_size 100m` is the ceiling for every request body. Features can
+be stricter; knowledge-base documents are limited by the Execution Policy field
+`knowledge_base.document.max_bytes` (default 50 MiB, maximum 500 MiB). Raise the
+Nginx limit if you raise the policy above 100 MB.
 
-- `proxy_buffering off`, upstream request header `X-Accel-Buffering: no`, `gzip off`
-- `proxy_read_timeout` / `proxy_send_timeout`: 86400s
-- WebSocket upgrade via `$connection_upgrade` map in `nginx.conf`
+## Troubleshooting
 
-Required for `/api/sessions/{id}/chat` SSE and `/api/sessions/{id}/vnc` WebSocket.
-
-## Dynamic upstream DNS
-
-Templates use Docker embedded DNS (`resolver 127.0.0.11`) with variables for upstream hostnames so container IP changes after recreate do not cause 502 errors:
-
-```nginx
-set $api_upstream opencitadel-api;
-proxy_pass http://$api_upstream:8000$request_uri;
+```bash
+docker compose logs opencitadel-nginx          # "Generated nginx config (...)" or the error
+docker compose exec opencitadel-nginx cat /etc/nginx/conf.d/default.conf
+docker compose exec opencitadel-nginx nginx -t
 ```
 
-## Related documentation
+`scripts/tests/test_nginx_config.py` covers the rendering script.
 
-- [Architecture overview](../../docs/architecture/overview.md)
-- [Production deployment](../../docs/operations/deployment.md)
-- [HTTPS & domain setup](../../docs/operations/https-domain-setup.md)
-- [Knowledge base ingestion](../../docs/architecture/knowledge-base-ingestion.md) — document size limits
+## Related
+
+- [Deployment](../../docs/operations/deployment.md)
+- [Security](../../docs/architecture/security.md)

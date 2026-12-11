@@ -2,186 +2,168 @@
 
 [English](README.md)
 
-Python 后端包含三个明确进程角色。PostgreSQL 执行事件是唯一工作流事实，
-Redis 仅是可丢失的唤醒通道。
+`api/` 是 Python 3.12 后端。同一套代码构建两个常驻进程（HTTP **API** 和**执行内核**），
+外加一次性的 **migrate** 任务和只在 Compose 中使用的 **sandbox broker**。进程之间
+共享 PostgreSQL 而不共享内存；PostgreSQL 执行事件是唯一的工作流权威，Redis 只是
+可丢弃的唤醒通道。
 
-| 角色     | 入口                                                | 职责                                                                          |
-| -------- | --------------------------------------------------- | ----------------------------------------------------------------------------- |
-| API      | `app.main` / `run.sh`                               | 认证、授权、Command 准入、投影查询、SSE                                       |
-| 执行内核 | `app.execution_kernel_main` / `execution-kernel.sh` | Inbox、决策、Activity、Timer、Outbox、投影、Scheduler、评测与比较/导出 Worker |
-| Migrate  | `app.migrate` / `migrate.sh`                        | 全新 Alembic Schema 与类型化 Runtime Policy Seed                              |
+架构背景见 [架构总览](../docs/architecture/overview.zh-CN.md)、
+[执行内核](../docs/architecture/execution-kernel.zh-CN.md)。
 
-API 不执行 Agent 或摄取步骤。执行内核轮询 PostgreSQL 中的持久工作，也可等待
-Redis 提示。删除 Redis 不会删除已接受的 Command、Activity、Timer、Event 或结果。
+![后端分层](../docs/assets/diagrams/overview-backend-layers.png)
 
-Migration 在新数据库中初始化知识库文本提取和关键词检索；向量检索、重排、GraphRAG 与
-OCR 初始关闭，后续通过可选模型与 Execution Policy 字段开启。升级保留已有策略 Head、
-Revision 和 Run Snapshot。详见[知识库摄取](../docs/architecture/knowledge-base-ingestion.zh-CN.md)。
+## 目录结构
 
-## 技术栈
+| 路径 | 内容 |
+| --- | --- |
+| `app/main.py` | `create_app()` FastAPI 工厂（API 进程） |
+| `app/execution_kernel_main.py` | 内核进程：控制平面、Activity 平面、心跳、指标服务 |
+| `app/execution_kernel_health.py` | 内核的 `liveness` / `readiness` 探针 CLI |
+| `app/migrate.py` | 在 advisory lock 下执行 Alembic `upgrade head`，再写 Runtime Policy 与执行定义种子 |
+| `app/seed_demo.py` | 演示数据种子（`ProcessRole.SEED`） |
+| `app/eval_gate.py` | 离线评测门禁 CLI（见 [`evaluation_gate/README.md`](evaluation_gate/README.md)） |
+| `app/rebuild_execution_projection.py`、`app/rotate_db_signing_secret.py`、`app/migrate_storage.py` | 运维工具 |
+| `app/domain/` | 纯模型、执行命令 / 事件 / 决策、仓储抽象基类、端口 |
+| `app/application/` | 服务、执行编排与 Activity、评测、`ports/` |
+| `app/infrastructure/` | SQLAlchemy 模型与仓储、执行存储、LLM / 沙箱 / 工具适配器、存储、安全 |
+| `app/interfaces/` | FastAPI 端点、中间件、schema、SSE |
+| `app/composition/` | 手写的带类型 DI：`ApiRuntime`、`KernelRuntime`、`TaskSupervisor`、UoW 工厂 |
+| `core/config.py` | `DeploymentSettings`（全部环境变量） |
+| `alembic/versions/` | 单条线性迁移链，`0001greenfield_initial` … `0070delegated_usage_summary` |
+| `scripts/` | CI 数据库角色准备（`prepare_ci_database.py`）和策略生成脚本 |
+| `tests/` | `tests/app/{domain,application,infrastructure,interfaces,composition,contracts,alembic,integration,deploy}` |
+| `evaluation_gate/` | `make eval-gate` 用的带版本回放 bundle 与阈值 |
 
-- Python 3.12、FastAPI、Pydantic 2
-- SQLAlchemy 2 async、Alembic、PostgreSQL 16、pgvector
-- Redis 7（只用于唤醒提示和缓存）
-- OpenAI、Anthropic、Gemini 模型适配器
-- MCP、A2A、Playwright、Docker/Kubernetes 沙箱
-- OpenTelemetry 与 Prometheus
+分层规则由 `pyproject.toml` 中的 import-linter 契约强制（`uv run lint-imports`），
+完整列表见架构总览。
 
-## 源码地图
+## 进程入口
 
-![Backend module boundaries](../docs/assets/diagrams/backend-module-map.png)
+| 角色 | 脚本 | 命令 |
+| --- | --- | --- |
+| API | `run.sh` | `uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers --timeout-graceful-shutdown ${OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS:-90}` |
+| API（开发，自动重载） | `dev.sh` | 同上，改为 `--reload --timeout-graceful-shutdown 0` |
+| 执行内核 | `execution-kernel.sh` | `python -m app.execution_kernel_main` |
+| 迁移 | `migrate.sh` | `python -m app.migrate` |
+| Sandbox broker | — | `python -m app.infrastructure.external.sandbox.broker` |
 
-所有非确定 Provider 工作都建模为 Activity。外部调用前必须提交 Invocation 身份、
-输入摘要、超时、策略快照和 call-start 状态；完成结果通过强类型 Command 回写。
-Run、Activity、审批、资源构建和公开事件表都是可重建投影，不是第二状态机。
+数据库不在 Alembic head 时 API 拒绝启动（`ENV=test` 除外；`development` 下数据库
+不可达只记警告），所以要先跑迁移。
 
-## 装配与事务
+## 本地运行
 
-`app.main:create_app --factory` 只加载一次部署配置，并把 Lifespan 所有的 `ApiRuntime`
-安装到 `app.state`。`app.execution_kernel_main` 构建独立 `KernelRuntime`。
-`TaskSupervisor` 持有全部后台协程并执行有界排空；两个角色不共享资源实例。
-
-Application Mutation 显式调用 `uow.commit()`。Context 未提交即退出时一律 rollback，
-包括正常 return。Repository 永不 commit；Redis 发布只能在 PostgreSQL 成功后的
-post-commit 阶段作为提示发生。
-
-`/api/health/live` 用于进程 Liveness，`/api/health/ready` 用于完整 Runtime Readiness。
-`/api/status` 是依赖诊断，不是生命周期探针。
-
-## 安全边界
-
-认证请求解析为不可变 `AuthorizationContext` 与 `OwnerScope`。事务级 PostgreSQL
-设置驱动强制 RLS。全新部署分别创建应用、执行内核和迁移角色；运行时角色不拥有 schema。
-
-- 用户资源属于个人或单一团队工作区。
-- Auditor 只读。
-- Admin 管理全局资源与平台配置。
-- 跨 scope 查询关闭失败，通常返回未找到。
-- LLM Endpoint Secret 只使用版本化 `fernet_v2` 信封；集成凭据以 `SECRETS_KEK` 加密存于
-  `integration_secrets`（记录只保留 `secret://` 引用）。
-
-## 核心 HTTP 契约
-
-应用路由统一位于 `/api`：
-
-- `/auth/*`、`/teams/*`、`/service-keys/*`：身份与工作区
-- `/sessions/*`：会话 CRUD、消息 Command 准入、公开事件回放、VNC 与文件；`?q=`
-  标题/消息搜索，以及软删除回收站（`GET /sessions/deleted`、
-  `POST /sessions/{id}/delete|restore|purge`）
-- `/execution-runs/*`、`/execution-artifacts/*`、`/execution-sources/*`：执行工作台、固定 `at`、有界 Step/Timeline/Body、事件与 SSE
-- `/execution-analysis/*`、`/execution-comparisons/*`：固定源分析、时区偏好、比较 Revision、差异 Job 与私有 CSV/JSON 导出
-- `/evaluation/*`：Dataset、Configuration/Rubric/Suite、预检与 Batch、Recorded/Isolated Environment、Score/Review 和受保护归档
-- `/runs/*`、`/approval-batches/*`：正式执行与审批 Command
-- `/approvals`：审阅者收件箱——跨 Run 的 `GET /approvals?status=pending`（也可选
-  `approved`/`rejected`/`cancelled`/`expired`）
-- `/knowledge-bases/*`：不可变候选构建与已发布版本绑定，以及软删除回收站
-  （`GET /knowledge-bases/deleted`、`DELETE /knowledge-bases/{id}`、
-  `POST /{id}/restore`、`DELETE /{id}/purge`）
-- `/scheduled-jobs/*`、`/patrol-*`：自动化、巡检、证据、修复；
-  `GET /scheduled-jobs/{id}/runs` 返回分页触发历史
-- `/artifacts/*`：工作区 Artifact，带脱敏分享字段（`is_shared`、
-  `share_expires_at`、`share_token_preview`）；完整分享 Token 仅在创建/轮换时返回一次
-- `/a2a`（入站，`X-Api-Key`）：A2A JSON-RPC——`message/send`、`message/stream`、
-  `tasks/get`、`tasks/cancel`
-- `/capabilities`：平台能力报告，含 `report_pdf`
-- `/inference/endpoints/*`、`/inference/models/*`、`/inference/bindings/*`、
-  `/skills/*`、`/runtime-policies/*`：运行资源、策略版本与推理绑定
-- `/admin/*`：用户、用量、审计、治理、合规；团队删除
-  （`cascade` | `transfer_to_owner`）与用户删除
-  （`anonymize` | `cascade` | `transfer_to_team`）均为显式且带审计的策略
-
-路由级事实以 `/openapi.json` 为准；A2A 发现还包含根路径的 Well-known 入口。SSE Feed Cursor 使用公开 Feed 序列，不是正式事件位置；工作台历史读取使用单独的 `PlaybackBoundary`。
-
-数据库测试需要全新 schema 的独立角色与 PostgreSQL/Redis。缺失依赖时普通测试可跳过部分集成项；`make test-api-strict` 强制验证依赖，不能用跳过结果证明集成通过。部署步骤见[部署指南](../docs/operations/deployment.zh-CN.md)。
-
-Runtime Policy 种子测试只需要 PostgreSQL。将 `SQLALCHEMY_DATABASE_URI` 指向应用角色，
-`SQLALCHEMY_MIGRATION_DATABASE_URI` 指向迁移角色，目标必须是可清空的独立测试数据库：
-fixture 会执行完整 `upgrade head` 并清空策略表。数据库授权使用
-`DATABASE_AUTHORIZATION_SIGNING_SECRET`，它可以与 `SESSION_SECRET` 不同。
-以下命令要求真实数据库验证，连接失败时不会跳过：
+最简单的方式是在仓库根目录启动整套服务：
 
 ```bash
-ENV=test OPENCITADEL_REQUIRE_POSTGRES_TESTS=1 uv run pytest -q tests/app/test_migrate_runtime_policy_seed.py
+make quickstart        # 生成带持久密钥的 .env，构建并启动 Compose
 ```
 
-CI 与这两个 Make 入口只排除 `test_execution_visualization_closed_loop.py`；它的六项当次验收消费者由[验收 Runner](../e2e/README.zh-CN.md)在原生 strict 报告与恢复回执校验后执行，要求零跳过。
-
-完整本地服务栈在仓库根目录运行 `make quickstart`，自动生成持久凭据并使用 Compose
-服务默认值。可选覆盖分类见
-[`deploy/config/.env.reference`](../deploy/config/.env.reference)。在宿主直接运行 API
-时需要可访问的宿主数据库/Redis/存储端点；Docker 内部服务名只由 Compose 推导。
-
-## 本地开发
+如果要在宿主机上连自己的 PostgreSQL（pgvector）和 Redis 运行后端：
 
 ```bash
-uv sync --all-groups
-uv run pytest -q --ignore=tests/app/integration/test_execution_visualization_closed_loop.py
-uv run lint-imports
-uv run ruff check --config ../ruff.toml . ../ops-actuator ../ops-collector ../sandbox ../scripts ../demo
+cd api
+uv sync --all-groups               # 包含 dev 和 execution-kernel 依赖组
+# 导出下表中的配置，或写入 api/.env
+uv run ./migrate.sh                # 需要 POSTGRES_ADMIN_USER/PASSWORD 指向迁移角色
+uv run ./dev.sh                    # API 监听 :8000，自动重载
+uv run ./execution-kernel.sh       # 另开一个终端
 ```
 
-宿主开发在进程环境变量（或 `api/.env`）中配置可访问的 PostgreSQL/Redis/存储端点，
-然后在不同终端运行；根目录的 Compose `.env` 由 Compose 传入容器：
+`DeploymentSettings` 读取进程环境变量和 `api/.env`。根目录的 Compose `.env` 只由
+Compose 传给容器；`opencitadel-postgres` 这类 Docker 服务名在宿主机上无法解析。
+
+迁移前数据库角色必须存在。对一次性数据库，可以复用 CI 脚本创建迁移、应用和内核
+三个角色：
 
 ```bash
-uv run ./migrate.sh
-uv run ./run.sh
-uv run ./execution-kernel.sh
+POSTGRES_ADMIN_PASSWORD=... \
+POSTGRES_MIGRATION_USER=opencitadel_migration_runtime POSTGRES_MIGRATION_PASSWORD=... \
+POSTGRES_APP_USER=opencitadel_app POSTGRES_APP_PASSWORD=... \
+POSTGRES_KERNEL_USER=opencitadel_execution_kernel_runtime POSTGRES_KERNEL_PASSWORD=... \
+uv run python scripts/prepare_ci_database.py
 ```
 
-Alembic 使用从 `0001greenfield` 到 `0045execution_object_retention` 的单一线性谱系，新库执行完整 `upgrade head`。这不是旧生产版本的数据升级契约；不存在历史数据转换命令或备用执行 schema。
+可选 extra `k8s`（`kubernetes` SDK）只在 `SANDBOX_DRIVER=kubernetes` 时需要；
+extra `anchor` 用于 `EVIDENCE_ANCHOR=rfc3161`。
 
-## 外部操作结果待核验
+## 关键环境变量
 
-Worker 先保留本地执行 slot，再领取任务。调用开始、内容保存和结算以 PostgreSQL
-时钟、Worker 身份和 claim generation 验证权限；续租不会延长业务 deadline。
-审批绑定选中工具契约、最终参数、目标和授权。漂移在发送前停止；工作台可以在同一
-Run 内刷新未发送的意图并请求新审批，旧审批不能授权替换后的意图。
+所有字段定义在 `core/config.py`；Compose 默认值在 `docker-compose.yml`，可选覆盖项
+集中在 [`deploy/config/.env.reference`](../deploy/config/.env.reference)。
 
-外部写操作结果不确定时等待核验，operation 与 key 跨 Worker 恢复保持不变。
-工作台按 Provider 实际能力提供查询原操作、核验历史、基于关联证据的人工结算、
-补结果材料和放弃等待。查询不会重发原写操作；效果已应用但完整结果不符合冻结
-schema 时继续等待材料。Run 取消后仍保留晚到的外部事实，且不会复活 Run。
-业务核验不会清空未知物理 usage 或预算 hold。
+| 变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `ENV` | `development` | `development`、`test` 或 `production`（生产环境启用 fail-closed 校验） |
+| `POSTGRES_HOST`、`POSTGRES_DB`、`POSTGRES_USER`、`POSTGRES_PASSWORD` | `localhost`、`opencitadel`、`postgres`、`postgres` | 运行时连接（API 用应用角色，内核用内核角色） |
+| `POSTGRES_ADMIN_USER`、`POSTGRES_ADMIN_PASSWORD` | `postgres`、空 | `app.migrate` 使用的角色 |
+| `SQLALCHEMY_DATABASE_URI`、`SQLALCHEMY_MIGRATION_DATABASE_URI` | 由上述字段推导 | 显式 DSN，替代上面的分项配置 |
+| `REDIS_HOST`、`REDIS_PORT`、`REDIS_DB`、`REDIS_PASSWORD` | `localhost` 等 | 唤醒提示、缓存、限流 |
+| `STORAGE_PROVIDER` | `cos`（Compose 为 `minio`） | `minio`（`MINIO_*`）或 `cos`（`COS_*`） |
+| `JWT_SECRET`、`SESSION_SECRET`、`API_KEY_SECRET`、`AUDIT_SIGNING_KEY` | — | token、session、API key 与审计链密钥（Compose 中必填） |
+| `DATABASE_AUTHORIZATION_SIGNING_SECRET` | `SESSION_SECRET` | RLS 授权声明的 HMAC 密钥 |
+| `SECRETS_KEK`、`SECRETS_KEK_ID`、`SECRETS_PREVIOUS_KEKS` | — | 集成凭据 KEK；生产环境必填 |
+| `SANDBOX_DRIVER` | `auto` | `docker`、`kubernetes` 或自动探测 |
+| `SANDBOX_BROKER_URL`、`SANDBOX_BROKER_TOKEN`、`SANDBOX_TOKEN_SEED` | — | Docker 驱动经 broker 访问 |
+| `MCP_STDIO_IN_PROCESS` | `false` | 仅开发用：stdio MCP 服务在内核进程内启动，而不是 mcp-runner 容器 |
+| `FRONTEND_BASE_URL`、`CORS_ORIGINS`、`COOKIE_SECURE` | — | 链接 / OAuth 回跳的浏览器源、CORS、cookie 标志 |
+| `EXECUTION_ACTIVITY_MAX_CONCURRENCY`、`EXECUTION_ACTIVITY_BATCH_SIZE`、`EXECUTION_IDLE_POLL_SECONDS` | `8`、`100`、`1.0` | 内核吞吐与空闲节奏 |
+| `OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS` | `90` | 两个进程的排水窗口 |
+| `METRICS_TOKEN`、`EXECUTION_KERNEL_METRICS_PORT` | 空、`9108` | `/api/metrics` 与内核指标端口的 Bearer token |
+| `OTEL_ENABLED`、`OTEL_EXPORTER_ENDPOINT`、`OTEL_CAPTURE_CONTENT` | `false`、空、`none` | OpenTelemetry 导出 |
+| `LOG_LEVEL`、`LOG_FORMAT` | `INFO`、`text` | `LOG_FORMAT=json` 输出结构化日志 |
 
-API 位于 `/api/execution-runs/{run_id}/effects`：list、operation detail、
-`/{operation_id}/queries`、`/{operation_id}/resolutions`、`/{operation_id}/abandon` 和
-`/{operation_id}/requests/{request_id}`。写请求要求 `Idempotency-Key` 和
-`expected_revision`；人工结算还要求完整关联证据与 attestation。
-scope、角色和撤权在受理与异步消费时分别复验。
+## HTTP 接口面
 
-KB 与 memory 向量保留 embedding-space descriptor，不能仅凭 model ID 或相同维度
-混合空间。查询及缓存命中仍检查冻结 descriptor 与当前权限；credential 和价格变更
-不改变空间。严格不可变 revision 策略拒绝 Adapter 无法验证的 alias。
-未标明空间的旧向量需要重建。
+所有应用路由都在 `/api` 下（`app/interfaces/endpoints/routes.py`）；以
+`/openapi.json` 为权威路由清单。
 
-## 容器
+| 前缀 | 模块 |
+| --- | --- |
+| `/auth`、`/teams`、`/invitations`、`/service-keys` | 身份、工作区、邀请、服务 API key |
+| `/sessions` | 会话、对话（SSE）、会话列表流、回收站、文件、Shell、VNC WebSocket、资源绑定 |
+| `/execution-runs`、`/execution-artifacts`、`/execution-sources` | 执行工作台、事件与事件流、外部效果、输入请求 |
+| `/approval-batches`、`/approvals`、`/service/approval-batches` | 审批决策、审批收件箱、服务密钥审批 |
+| `/execution-analysis`、`/execution-comparisons`、`/execution-analysis/exports` | 捕获式分析、对比、导出 |
+| `/evaluation/*` | 数据集、配置、录制、环境、批次、汇总、复核、归档 |
+| `/knowledge-bases`、`/memories`、`/skills`、`/files`、`/artifacts`、`/share` | 产品资源 |
+| `/inference`、`/integrations`、`/capabilities`、`/runtime-policies` | 推理端点 / 模型 / 绑定、MCP/A2A 集成、能力报告、策略修订 |
+| `/scheduled-jobs`、`/notifications`、`/patrol-packs`、`/patrol-runs` | 自动化、通知（SSE）、Ops 巡检 |
+| `/admin/*`、`/compliance` | 用户、用量、审计、可观测性、执行定义、KEK 轮换、Cedar 策略、合规 |
+| `/health/live`、`/health/ready`、`/status`、`/metrics` | 探针、依赖诊断、Prometheus |
+| `/api/a2a` + 根路径 `/.well-known` | 入站 A2A JSON-RPC（`X-Api-Key`）与发现 |
 
-Dockerfile 提供 `api` 与 `execution-kernel` target。Compose 服务名是
-`opencitadel-api`、`opencitadel-execution-kernel` 和 `opencitadel-migrate`。
-Helm 使用相同的 API/Kernel 分离与独立凭据。
+## 测试与检查
 
-参见[架构概览](../docs/architecture/overview.zh-CN.md)、
-[执行内核](../docs/architecture/execution-kernel.zh-CN.md)与
-[部署指南](../docs/operations/deployment.zh-CN.md)。
+| 命令（在 `api/` 下） | 检查内容 |
+| --- | --- |
+| `uv run pytest -q --ignore=tests/app/integration/test_execution_visualization_closed_loop.py` | 全量测试（`make test-api`）；PostgreSQL/Redis 不可用时相关用例跳过 |
+| `OPENCITADEL_REQUIRE_POSTGRES_TESTS=1 OPENCITADEL_REQUIRE_REDIS_TESTS=1 uv run pytest …` | 严格模式（`make test-api-strict`）：依赖缺失直接失败而不是跳过 |
+| `uv run lint-imports` | 分层契约 |
+| `make lint`（仓库根） | 用 `../ruff.toml` 对全部一方 Python 代码跑 `ruff check` + `ruff format --check` |
+| `make quality-check`（仓库根） | lint、导入契约、架构契约测试、UI 格式 / i18n / API / 类型 / lint 检查 |
+| `make eval-gate`（仓库根） | 离线评测门禁回放，仅限 `ENV=test` |
 
-- [执行分析、比较与导出](../docs/architecture/execution-analysis.zh-CN.md)
-- [评测控制面](../docs/architecture/evaluation-control-plane.zh-CN.md)
+CI 把测试拆成 6 个 "API tests (shard i/6)" job。每个分片各自带 PostgreSQL 16
+（pgvector）和 Redis 7，以 `ENV=test` 运行：先用 `scripts/prepare_ci_database.py`
+创建三个角色，再以迁移角色执行 `python -m app.migrate`，然后跑
+`uv run pytest --shard i/6`。`tests/sharding.py` 按 `tests/shard_durations.json`
+里的单文件耗时分配测试文件（分片耗时偏差变大时用一次 CI 运行刷新该文件；未记录的文件按中位数计）。
+另有 "API lint and import boundaries" job 负责 `make lint`、`lint-imports`、
+架构契约测试和 `../scripts/tests` 下的备份工具测试。
 
-### 私有执行对象保留
+不在 CI 中运行：`test_execution_visualization_closed_loop.py` 依赖本地全栈验收
+（`make acceptance-e2e`）产出的工件；`tests/app/integration/test_long_session_context.py`
+与 `test_long_running_agent.py` 中的规模浸泡用例（150/250 轮会话、200 轮工具）只在
+`OPENCITADEL_LONG_SOAK=1` 时运行。
 
-内核在上传私有输入、结果、来源分片和上下文文档前，使用独立有界连接池持久登记对象。
-发布与回收共用 Scope Append Lock。外部 DELETE 开始前先提交不可逆删除墓碑，阻止后续
-上传、读取和新 Pin。
+## 容器镜像
 
-`EXECUTION_OBJECT_RETENTION_DAYS` 默认从最后正式事实起保留 30 天；未发布上传有
-24 小时宽限期（`EXECUTION_OBJECT_ORPHAN_HOURS`）。活跃执行、审批、未决外部操作
-（包括 abandoned/unknown）、保留的 Session（含回收站）、待处理录制、可用内容 Pin 和
-保留的评测证据优先于年龄。Session 摘要及父子 Run 保留整个相连原文集合。无法验证或过大
-的闭包继续保留，其他执行 Family 沿用既有策略。每次维护最多检查 10 个 Run，删除
-`EXECUTION_OBJECT_GC_BATCH_SIZE` 个对象（默认 100）。删除失败一分钟后重试，墓碑一小时
-后重扫以删除失联 Worker 的迟到上传。保留检查失败不删除原文，并轮转检查其他 Run。
-此回收器不删除正式事件和审计证据。
+`Dockerfile` 的构建目标：`api`（`run.sh`）、`execution-kernel`（额外安装
+`execution-kernel` 依赖组：Playwright、MCP、文档处理工具）和 `sandbox-broker`
+（额外带 Docker CLI）。构建参数 `WITH_K8S`（默认 `1`）和 `WITH_ANCHOR`（默认 `1`）
+控制可选 extra；Compose 构建时传 `WITH_K8S=0`。所有目标都以 uid 10001 运行。
 
-迁移 `0045execution_object_retention` 创建生命周期表。API 只有窄授权签名 Scope 函数，
-直接写入生命周期表的权限归 Kernel。本开发基线要求重建旧未登记执行对象，不猜测其归属。
+## 相关文档
+
+- [架构总览](../docs/architecture/overview.zh-CN.md) · [执行内核](../docs/architecture/execution-kernel.zh-CN.md) · [安全](../docs/architecture/security.zh-CN.md)
+- [部署](../docs/operations/deployment.zh-CN.md) · [可观测性](../docs/operations/observability.zh-CN.md) · [UI 模块](../ui/README.zh-CN.md)

@@ -1,68 +1,71 @@
-[简体中文](README.zh-CN.md)
-
 # OpenCitadel Ops Actuator
 
-The Ops Actuator is a separately deployable, write-capable MCP service for Ops Patrol remediation. It is the write-side sibling of the read-only [Ops Collector](../ops-collector/README.md) and shares its structure and security posture. It exposes exactly **three registered write actions** — restart, scale, and rollback — against namespace- and workload-allowlisted Kubernetes Deployments/StatefulSets. There is no arbitrary `kubectl`, no free-form command execution, and no access to Secrets, `exec`, or `attach`.
+[中文](README.zh-CN.md)
 
-## Operations
+The Ops Actuator is the write-side sibling of the [Ops Collector](../ops-collector/README.md): a separately deployed MCP service that can restart, scale or roll back Kubernetes workloads an operator registered in advance, and nothing else. Only the platform's `remediation.execute` Activity calls its write tools, after the remediation was policy-evaluated and (for T1/T2) approved; no model ever receives these tools. Each write is journaled before it is sent, bound to a platform-frozen operation identity, and answered with a receipt the platform verifies. The full lifecycle is in [Ops Patrol architecture](../docs/architecture/ops-patrol.md#remediation).
 
-| Tool                | Kind support            | Mutates | Bounded input                                                                                                                                      |
-| ------------------- | ----------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `get_target` | Deployment / StatefulSet | No | Resolve an allowlisted current UID before approval |
-| `get_operation` | — | No workload writes | Authenticated operation ID; retained receipt or conservative recovery |
-| `get_capabilities`  | —                       | No      | Returns tool/schema/capability hashes                                                                                                              |
-| `restart_workload`  | Deployment, StatefulSet | Yes     | Allowlisted namespace + registered workload id; requires `idempotency_key`                                                                         |
-| `scale_workload`    | Deployment, StatefulSet | Yes     | Allowlisted namespace + registered workload id; `replicas` must be within the registered `min_replicas`/`max_replicas`; requires `idempotency_key` |
-| `rollback_workload` | Deployment only         | Yes     | Allowlisted namespace + registered workload id; requires `idempotency_key`                                                                         |
+![Approved remediation sequence](../docs/assets/diagrams/patrol-remediation-sequence.png)
 
-`get_capabilities`, `get_target(namespace, workload, kind)` and `get_operation(operation_id)` are read-only business tools. The platform discovers `effect_contract.target_identity`, resolves the current UID through `get_target` before approval, and freezes it with the platform-generated operation ID and digest; model output never supplies these identities. All three writes require `idempotency_key`, `operation_id`, `payload_digest` and the observed `target_uid`. The authenticated static bearer represents the configured `caller_authority`; callers cannot supply a different authority in arguments. Keep the original `rem:{id}` remediation key.
+## Tools
 
-The v2 payload digest is SHA-256 of sorted, compact UTF-8 JSON containing `action`, `target_ref`, `namespace`, `workload`, `kind`, `target_uid` and `parameters` (`{"replicas": N}` for scale, `{}` otherwise). `operation_payload_digest()` in `contracts.py` is the canonical implementation. Reusing a key or operation ID for another payload/target returns `OPERATION_CONFLICT`.
+| Tool | Annotation | Arguments | Result |
+| --- | --- | --- | --- |
+| `get_capabilities` | read-only | — | Manifest: `schema_version` 2, `actuator_version`, `target_ref`, `enabled_tools`, input/output schema hashes, `effect_contract`, `overall_capability_hash` |
+| `get_target` | read-only | `namespace`, `workload`, `kind` (`deployment`/`statefulset`) | `TargetIdentity`: `schema_version` 2, `target_ref`, namespace, workload, kind, current `uid` |
+| `plan_operation` | read-only | `action`, `namespace`, `workload`, `kind`, `parameters` | `PlanEnvelope`: `target`, `capability_hash`, `before_snapshot` (incl. `template_sha256`), `planned_patch`, `impact_summary`, `plan_digest`; no patch and no journal entry |
+| `get_operation` | read-only | `operation_id` | Retained receipt, or a conservative resolution of an unfinished operation; never patches a workload |
+| `restart_workload` | destructive | `namespace`, `workload`, `kind`, `idempotency_key`, `operation_id`, `payload_digest`, `target_uid` | Sets pod-template annotation `opencitadel.io/restarted-at` |
+| `scale_workload` | destructive | same + `replicas` (0–1000, within registered bounds) | Sets `spec.replicas` |
+| `rollback_workload` | destructive | same as restart; Deployments only | Replaces the pod template with the previous owned ReplicaSet's template (`deployment.kubernetes.io/revision`); fails `NO_ROLLBACK_REVISION` if there is none |
 
-A namespaced ConfigMap journal persists the immutable binding, the first restart timestamp or rollback template, and the original target UID/resourceVersion before sending. The single main-resource patch writes the business change and `opencitadel.io/operation-id` / `opencitadel.io/payload-digest` annotations atomically. Parallel processes use ConfigMap create/CAS and the fixed target preconditions. A conflict queries the original operation; it never rebases onto a newer target version.
+`plan_digest` is SHA-256 of canonical JSON `{action, target, capability_hash, baseline, planned_patch}` where `baseline` is `uid`, `generation`, `replicas`, `template_sha256` from the before-snapshot. The platform binds it into the approval and recomputes it before sending.
 
-`get_operation` returns the retained receipt or checks the original target UID and both annotations to recover it. Missing/overwritten annotations, target recreation, and read failures remain `unknown`; matching current replicas is not proof. Same-key recovery reuses the persisted patch and preconditions. The service performs no automatic second write attempt within a call. A target gate blocks later operations until its predecessor's terminal receipt is durable. Other Kubernetes writers can still remove recovery proof, so this is not a distributed exactly-once guarantee.
+`payload_digest` is SHA-256 of canonical JSON `{action, target_ref, namespace, workload, kind, target_uid, parameters}` (`contracts.operation_payload_digest`), with `parameters` `{"replicas": N}` for scale and `{}` otherwise. A write whose digest does not recompute is `PAYLOAD_DIGEST_MISMATCH`.
 
-`ActuatorEnvelope` version 2 adds `operation_id`, `state` (`pending`, `applied`, `not_applied`, `unknown`), `receipt_revision`, `payload_digest`, `key_digest`, `target` and `receipt`. It retains `before`/`after`, evidence and errors. `action_outcome` adds `pending`/`unknown` to `applied`/`skipped_idempotent`/`failed`. Terminal receipts remain authoritative even after the workload changes or disappears. Querying can repair a journal receipt but never issues a workload patch.
+## Write protocol
 
-Journals have a 512 KiB total bound with 16 KiB reserved for receipts. Oversized patches and sensitive literals are rejected before sending. Rollback templates containing literal environment values, commands, arguments, or secret-shaped data are conservatively rejected; references to Secrets are supported without reading their values. All terminal receipts and key bindings are retained indefinitely as tombstones; there is no TTL or delete path. Journal permission/storage failure fails closed before new physical writes. Unknown/prepared entries are never automatically removed.
+Per write call (`actuator.py: _run`):
 
-## Request flow
+1. Validate arguments; require the namespace in `ALLOWED_NAMESPACES`, the workload in `ALLOWED_WORKLOADS` with the same kind (`TARGET_DENIED`, `KIND_MISMATCH`), replicas within `min_replicas..max_replicas` (`REPLICAS_OUT_OF_BOUNDS`), non-empty identity fields and a matching digest.
+2. Create or read the key journal ConfigMap (`oca-op-<hash>` of provider namespace, target ref, caller authority, key) in state `preparing`. An existing journal with a different binding is `OPERATION_CONFLICT`; a terminal one is returned as a replay (`action_outcome=skipped_idempotent`). The operation id is bound once (`oca-id-<hash>`).
+3. Acquire the per-target gate (`oca-gate-<hash>` of namespace/kind/workload). If the previous operation on that target has no durable terminal receipt, the call returns `OPERATION_PENDING`.
+4. Read the target once, check its UID (`TARGET_UID_MISMATCH`), build the patch (business change plus `opencitadel.io/operation-id` and `opencitadel.io/payload-digest` annotations, preconditioned on the original UID and `resourceVersion`), reject sensitive literals (`OPERATION_JOURNAL_SENSITIVE`: secret-shaped strings or non-empty `value`, `command`, `args`, password/token-like keys, which conservatively rejects rollbacks to templates with literal env values or commands), and persist it as `prepared`.
+5. Move to `sending` by compare-and-swap, apply the single patch, and write the receipt (`applied`, or `not_applied` for a rejection before sending).
+6. If the patch call fails or a concurrent contender won, resolve from the journal and the target annotations instead of retrying; a conflict never rebases onto a newer `resourceVersion`.
 
-![ops actuator flow](../docs/assets/diagrams/ops-actuator-flow.png)
+Envelope (`ActuatorEnvelope`, `schema_version` 2): `operation_id`, `state` (`pending`, `applied`, `not_applied`, `unknown`), `action_outcome` (`applied`, `skipped_idempotent`, `failed`, `pending`, `unknown`), `receipt_revision`, `payload_digest`, `key_digest`, `target` (`cluster`, namespace, workload, kind, uid), `receipt`, `before`, `after`, evidence and error. A receipt carries `schema_version` 1, identities, `caller_authority`, `provider_namespace`, state, `revision`, `before`, `after`, `error_code` and `recorded_at`; its evidence ref is `actuator://operations/{operation_id}/receipts/{revision}` with the receipt's SHA-256 and a 90-day expiry. A failure without a durable receipt always reports `state=unknown`; only a receipt may claim `not_applied`. If the response would exceed `MAX_OUTPUT_BYTES`, duplicate snapshots are dropped first and identities are never truncated.
 
-Only the backend execution service — never the model — calls one of the three write actions, and only after a human approves the specific call; see [Governance plane](../docs/architecture/governance-plane.md) for the approval and idempotency-key contract shared by every governed write, and [Ops Patrol architecture](../docs/architecture/ops-patrol.md#safety-invariants) for this service's own safety invariants.
+Journals have no TTL and no delete path: terminal receipts double as permanent idempotency tombstones. Each ConfigMap is limited to 512 KiB with 16 KiB reserved for the receipt (`OPERATION_JOURNAL_TOO_LARGE`). Journal read/write failure is `OPERATION_JOURNAL_UNAVAILABLE` and fails closed before a new patch. Other Kubernetes writers can still remove recovery proof (annotations), so this is not a distributed exactly-once guarantee; such cases stay `unknown`.
 
-## Configuration reference
+### Error codes
 
-Configuration is environment-only and uses the `OPS_ACTUATOR_` prefix. Structured values are JSON.
+`NAMESPACE_DENIED`, `TARGET_DENIED`, `TARGET_NOT_FOUND`, `KIND_MISMATCH`, `REPLICAS_OUT_OF_BOUNDS`, `IDEMPOTENCY_KEY_MISSING`, `NO_ROLLBACK_REVISION`, `K8S_ERROR`, `TIMEOUT`, `OUTPUT_TOO_LARGE`, `INTERNAL`, `OPERATION_CONFLICT`, `OPERATION_NOT_FOUND`, `OPERATION_UNKNOWN`, `OPERATION_PENDING`, `OPERATION_JOURNAL_UNAVAILABLE`, `OPERATION_JOURNAL_TOO_LARGE`, `OPERATION_JOURNAL_SENSITIVE`, `PAYLOAD_DIGEST_MISMATCH`, `TARGET_UID_MISMATCH`. Raw Kubernetes exception text is never returned.
 
-| Variable             | Default / range                          | Purpose                                                                                                                                         |
-| -------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TARGET_REF`         | `opencitadel-local`                      | Stable identity matched by the Pack                                                                                                             |
-| `JOURNAL_NAMESPACE` | `opencitadel` (Pod namespace in shipped manifests) | ConfigMap journals and target gates |
-| `PROVIDER_NAMESPACE` | `opencitadel-ops-actuator` | Stable provider identity; do not change for existing operations |
-| `CALLER_AUTHORITY` | `opencitadel-platform` | Stable principal represented by the configured bearer token |
-| `ALLOWED_NAMESPACES` | `["opencitadel"]`                        | Non-empty namespace allowlist                                                                                                                   |
-| `ALLOWED_WORKLOADS`  | `{}`                                     | JSON map of namespace to workload id to `{kind, min_replicas, max_replicas}`; a workload not listed here cannot be targeted by any write action |
-| `TOKEN`              | No valid default; at least 32 characters | Required for streamable HTTP; every request needs `Authorization: Bearer <token>`                                                               |
-| `TRANSPORT`          | `streamable-http`                        | `streamable-http` or development-only `stdio`                                                                                                   |
-| `ALLOW_STDIO`        | `false`                                  | Must also be true before stdio can start                                                                                                        |
-| `HOST` / `PORT`      | `0.0.0.0` / `8091`                       | Listener for streamable HTTP (`/mcp`)                                                                                                           |
-| `CONCURRENCY`        | `4`, range 1–8                           | Maximum simultaneous write actions                                                                                                              |
-| `MAX_OUTPUT_BYTES`   | `65536`, max 1 MiB                       | Serialized response cap                                                                                                                         |
-| `MAX_ROWS`           | `200`, max 1000                          | Tabular/sample cap                                                                                                                              |
-| `MAX_ARRAY_ITEMS`    | `200`, max 1000                          | Per-array cap                                                                                                                                   |
-| `MAX_STRING_CHARS`   | `32768`, max 131072                      | Per-string cap                                                                                                                                  |
+## Configuration
 
-The complete variable name is the prefix plus the table name, for example `OPS_ACTUATOR_ALLOWED_WORKLOADS`.
+Environment only, prefix `OPS_ACTUATOR_` (`config.py`).
 
-Example Helm values use native YAML objects and render them to JSON:
+| Variable | Default / range | Purpose |
+| --- | --- | --- |
+| `OPS_ACTUATOR_TARGET_REF` | `opencitadel-local` | Cluster identity; must equal the Pack `target_ref` |
+| `OPS_ACTUATOR_CALLER_AUTHORITY` | `opencitadel-platform` | Principal represented by the bearer token; part of journal names |
+| `OPS_ACTUATOR_PROVIDER_NAMESPACE` | `opencitadel-ops-actuator` | Stable provider identity; part of journal names |
+| `OPS_ACTUATOR_JOURNAL_NAMESPACE` | `opencitadel` (manifests: Pod namespace) | Where journal ConfigMaps live |
+| `OPS_ACTUATOR_ALLOWED_NAMESPACES` | `["opencitadel"]` | Non-empty namespace allowlist |
+| `OPS_ACTUATOR_ALLOWED_WORKLOADS` | `{}` | `{namespace: {workload: {kind, min_replicas (0), max_replicas}}}`; anything unlisted is denied |
+| `OPS_ACTUATOR_TOKEN` | `""` | Bearer token; HTTP transport refuses to start below 32 characters |
+| `OPS_ACTUATOR_TRANSPORT` / `_ALLOW_STDIO` | `streamable-http` / `false` | stdio for development only |
+| `OPS_ACTUATOR_HOST` / `OPS_ACTUATOR_PORT` | `0.0.0.0` / `8091` | Listener; MCP path `/mcp` |
+| `OPS_ACTUATOR_CONCURRENCY` | `4` (1–8) | Concurrent Kubernetes calls |
+| `OPS_ACTUATOR_MAX_OUTPUT_BYTES`, `_MAX_ROWS`, `_MAX_ARRAY_ITEMS`, `_MAX_STRING_CHARS` | 65536, 200, 200, 32768 | Output bounds |
+| `PATROL_DEMO_CONTEXT` | — | Required outside a cluster; there is no fallback to the current kubectl context |
+
+Do not change `TARGET_REF`, `CALLER_AUTHORITY` or `PROVIDER_NAMESPACE` for a deployment that already has journals: they are hashed into journal names and existing operations would no longer be found.
 
 ```yaml
 opsActuator:
   enabled: true
-  targetRef: production-cluster-a
+  targetRef: cluster-a
   allowedNamespaces: [opencitadel]
   allowedWorkloads:
     opencitadel:
@@ -70,49 +73,19 @@ opsActuator:
         kind: deployment
         min_replicas: 2
         max_replicas: 10
-      opencitadel-execution-kernel:
-        kind: deployment
-        min_replicas: 1
-        max_replicas: 6
 ```
 
-Only workloads listed under `allowedWorkloads` can ever be restarted, scaled, or rolled back; every other request is denied (`NAMESPACE_DENIED` / `TARGET_DENIED`) before any Kubernetes call is made.
+## Deployment and permissions
 
-## Run locally
+- Helm: `opsActuator.enabled=true` renders Deployment, Service (8091), generated token Secret, RBAC and NetworkPolicy. Kustomize: `deploy/kustomize/ops-actuator` (token Secret is empty and must be provisioned).
+- RBAC: a Role per allowed namespace grants `get/list/watch/patch` on `deployments` and `statefulsets` and `get/list` on `replicasets`; a Role in the Actuator's namespace grants `get/create/update` on `configmaps`. No Secrets, exec/attach, create/delete, list/watch/delete of ConfigMaps.
+- NetworkPolicy: ingress 8091 only from `api` and `execution-kernel` Pods; egress only DNS and TCP 443/6443. The Helm execution-kernel NetworkPolicy needs an added egress rule to 8091 (see [operations](../docs/operations/ops-patrol.md#rbac-and-network-boundaries)).
+- Register it on the platform as a **global** MCP server named exactly `ops-actuator` with an `Authorization: Bearer` header. Never attach its tools to a Skill.
+- Compose (`docker compose --profile actuator up -d opencitadel-ops-actuator`) passes no workload registry and mounts no kubeconfig: transport and authentication only.
 
-Streamable HTTP (`/mcp`, port `8091`) is the default:
+Container hardening matches the Collector: UID/GID 10001, read-only root, all capabilities dropped, `RuntimeDefault` seccomp, 32 MiB `/tmp`.
 
-```bash
-docker compose --profile actuator up -d --build opencitadel-ops-actuator
-```
-
-For a fresh Compose installation, `make configure` generates and saves a distinct strong `OPS_ACTUATOR_TOKEN` in `.env`; existing installations keep their token. The shipped Compose service does not pass `OPS_ACTUATOR_ALLOWED_WORKLOADS` or mount kubeconfig, and its default workload allowlist is empty; it supports transport/authentication checks without cluster writes. Use configured Helm/Kustomize allowlists and a dedicated ServiceAccount for real remediation.
-
-For development-only stdio:
-
-```bash
-OPS_ACTUATOR_ALLOW_STDIO=true uv run opencitadel-ops-actuator --transport stdio
-```
-
-Never enable stdio in the production deployment. Outside a cluster, an explicit `PATROL_DEMO_CONTEXT` is required; the writer never falls back to the current kubectl context.
-
-## Kubernetes deployment
-
-- Helm: set `opsActuator.enabled=true` and configure `allowedNamespaces`/`allowedWorkloads` in `deploy/helm/opencitadel/values.yaml`.
-- Kustomize: use `deploy/kustomize/ops-actuator` as a base and patch its image, target ref, and allowlists.
-- Keep the Service `ClusterIP`; only the approval/remediation caller should reach port 8091.
-- A Role in each allowed namespace grants `get/list/watch/patch` on Deployments/StatefulSets and only `get/list` on ReplicaSets for rollback history. It excludes Secrets, exec, attach, and workload create/delete. A separate Role in the Actuator management namespace permits only ConfigMap get/create/update for journals; no delete permission is granted. RBAC scopes namespaces; the server enforces the exact workload allowlist.
-- Review NetworkPolicy egress against the exact Kubernetes API location. The registered-workload allowlist is the application-layer boundary; NetworkPolicy is defense in depth.
-
-The container runs as UID/GID 10001 with a read-only root filesystem, all Linux capabilities dropped, `RuntimeDefault` seccomp, and only a bounded writable `/tmp` — the same posture as the Ops Collector.
-
-The HTTP process refuses to start if the token is missing or shorter than 32 characters. Helm generates and persists the token when enabled; `opsActuator.token` remains an explicit override; the Kustomize base Secret is empty and must be provisioned before apply. Configure `Authorization: Bearer <token>` in encrypted integration headers. TCP health probes verify only listener reachability, not Kubernetes/registered-target readiness or authenticated calls. Kubernetes manifests set `RuntimeDefault` seccomp; Compose sets non-root, read-only root, dropped capabilities, and `no-new-privileges`.
-
-## Authentication and data handling
-
-Kubernetes access uses the Pod ServiceAccount; that credential never becomes a tool argument or response field. The Actuator rejects sensitive fixed patches before persistence and exposes only whitelisted workload observations, bounded identity fields and receipts. Raw Kubernetes exception bodies are never returned. Response limits never silently truncate receipt identities or digests. Do not rely on redaction as the only control: keep the allowlist minimal and never expose the Actuator publicly.
-
-## Development and verification
+## Tests
 
 ```bash
 cd ops-actuator
@@ -120,21 +93,20 @@ uv sync --frozen
 uv run pytest -q
 ```
 
-`tests/test_rbac_baseline.py` requires the shipped Kustomize and fixture RBAC manifests and checks Kubernetes API egress on 443/6443; missing manifests fail.
-
-The real recovery suite requires an explicit disposable `kind-opencitadel-patrol-*` context and its own `KUBECONFIG`. It starts separate HTTP MCP processes with a namespace-scoped ServiceAccount, forwards requests to the actual Kubernetes API, and kills a process after a successful PATCH while withholding its response. It checks concurrent calls, conflicting keys, retained A/B/A receipts, missing recovery proof, and journal permission loss.
+CI runs this in the "Ops Actuator tests" job. `tests/test_rbac_baseline.py` asserts the shipped Kustomize and fixture RBAC and egress ports. The real recovery suite needs a disposable `kind-opencitadel-patrol-*` context and is local-only:
 
 ```bash
 ACTUATOR_K8S_INTEGRATION=1 \
 ACTUATOR_EVIDENCE_DIR=/absolute/path/to/evidence \
+PATROL_DEMO_CONTEXT=kind-opencitadel-patrol-... KUBECONFIG=/path/to/disposable/kubeconfig \
 uv run pytest -q tests/integration/test_operation_recovery.py
 ```
 
-Set `PATROL_DEMO_CONTEXT` and `KUBECONFIG` before this command. Evidence includes actual PATCH requests and API audit IDs, persisted ConfigMap journals, and MCP receipts; temporary credentials are excluded. The suite deletes its namespaces. `PATROL_RUN_REMEDIATION_FIXTURE=true ./scripts/run-patrol-fixtures.sh` also includes these tests and owns cluster creation and cleanup.
+It runs separate MCP processes, kills one after a successful PATCH while withholding the response, and checks concurrent calls, conflicting keys, retained receipts, missing recovery proof and journal permission loss. `PATROL_RUN_REMEDIATION_FIXTURE=true ./scripts/run-patrol-fixtures.sh` creates the cluster and runs it together with fixture 21 (see [demo/patrol](../demo/patrol/README.md)).
 
-## Related documentation
+## Related
 
 - [Ops Patrol architecture](../docs/architecture/ops-patrol.md)
 - [Ops Patrol operations](../docs/operations/ops-patrol.md)
-- [Run a Patrol](../docs/tutorials/06-ops-patrol.md)
-- [Ops Collector](../ops-collector/README.md) — the read-only sibling service
+- [Tutorial 06](../docs/tutorials/06-ops-patrol.md)
+- [Governance](../docs/architecture/governance.md)

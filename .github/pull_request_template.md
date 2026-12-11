@@ -13,7 +13,7 @@
 
 ## Testing
 
-- [ ] `make test-api` (API tests; the six current-invocation consumers run in acceptance)
+- [ ] `make test-api` (API tests, same as CI)
 - [ ] `npm run test` (ui)
 - [ ] Manual smoke test (describe):
 
@@ -23,6 +23,6 @@
 - [ ] No secrets or credentials in diff
 - [ ] Follows existing code style
 
-- [ ] Bilingual docs and indexes synchronized; architecture diagrams regenerated with the skill and SVG/PNG reviewed
+- [ ] Bilingual docs and indexes synchronized; architecture diagrams regenerated with the skill and PNG reviewed
 - [ ] `./scripts/check-docs.sh`
 - [ ] `make quality-check`

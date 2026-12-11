@@ -41,6 +41,21 @@ pull_runtime_image() {
     sleep "$attempt"
   done
 }
+# Docker's containerd image store keeps only the host platform's layers of a
+# multi-platform image, so `kind load docker-image` (which exports every
+# platform) fails with "content digest ... not found". Fall back to a
+# single-platform archive.
+load_kind_image() {
+  local image=$1 archive platform
+  if kind load docker-image --name "$cluster_name" "$image"; then
+    return 0
+  fi
+  platform="linux/$(docker version --format '{{.Server.Arch}}')"
+  archive=$(mktemp "${TMPDIR:-/tmp}/opencitadel-kind-image.XXXXXX")
+  docker save --platform "$platform" -o "$archive" "$image"
+  kind load image-archive --name "$cluster_name" "$archive"
+  rm -f "$archive"
+}
 if [[ -z "${PATROL_DEMO_CONTEXT:-}" ]]; then
   fixture_kubeconfig=$(mktemp "${TMPDIR:-/tmp}/opencitadel-patrol-kubeconfig.XXXXXX")
   export KUBECONFIG="$fixture_kubeconfig"
@@ -52,7 +67,7 @@ if [[ -z "${PATROL_DEMO_CONTEXT:-}" ]]; then
   created=true
   for image in nginx:1.27-alpine busybox:1.36 python:3.12-alpine; do
     pull_runtime_image "$image"
-    kind load docker-image --name "$cluster_name" "$image"
+    load_kind_image "$image"
   done
 fi
 if [[ "$PATROL_DEMO_CONTEXT" != kind-opencitadel-patrol-* ]]; then
@@ -92,7 +107,7 @@ deploy_ops_actuator() {
     tail -n 100 "$repo_dir/tmp/ops-actuator-build.log" >&2
     exit 1
   fi
-  kind load docker-image --name "$cluster_name" opencitadel-ops-actuator:latest
+  load_kind_image opencitadel-ops-actuator:latest
 
   # Deployed into its own `opencitadel` namespace -- kept out of
   # opencitadel-patrol-demo on purpose so baseline_signature() (scoped to

@@ -1,695 +1,611 @@
-# Event-Sourced Execution Kernel
-
-[简体中文](execution-kernel.zh-CN.md)
-
-OpenCitadel has one execution runtime for Agent, Ask, knowledge ingestion,
-automation, patrol, remediation, and evaluation subject/Judge Runs. PostgreSQL execution
-events are the only lifecycle authority. Product tables store content and query
-projections; Redis is only a disposable wake-up transport.
-
-## Runtime topology
-
-![Execution kernel and bounded read models](../assets/diagrams/execution-read-model.png)
-
-The diagram separates lifecycle facts, off-stream progress, and query views.
-Evaluation orchestrators submit commands through the same admission boundary;
-they do not introduce another execution engine.
-
-The API validates identity and owner scope, persists a command, and returns or
-streams projections. It never executes workflow steps. The execution-kernel
-process claims database work, calls registered Activity handlers, and reports
-outcomes through new commands. A lost Redis notification is recovered by
-polling pending PostgreSQL rows.
-
-## Authoritative records
-
-- `execution_events` is the append-only fact log. Every stream has an owner
-  scope, monotonically increasing version, and verified hash chain.
-- `execution_command_inbox` makes command submission idempotent and records a
-  stable accepted or rejected result.
-- `execution_activity_tasks` persists request generation, claim fencing,
-  call-start, heartbeat, outcome, and unknown-outcome state.
-- `execution_scheduled_commands` persists timers and cancellation.
-- `execution_outbox` persists post-commit wake-ups. Delivery may repeat without
-  changing business semantics.
-- snapshots accelerate replay; each snapshot is integrity-checked and an
-  invalid snapshot falls back to verified event replay.
-
-`execution_run_projection`, `execution_resource_build_projection`, approval
-and activity projections, and `execution_public_events` are rebuildable. They
-may lag but cannot create facts or decide terminal state.
-
-## Lease, tool intent and external effect recovery
-
-Worker slots are reserved before claiming. Claims and heartbeats carry the
-database clock, absolute lease deadline and claim generation; renewal never
-extends the Activity's business deadline. Supervision covers the handler,
-content write and settlement. A lost claim cannot publish formal content or
-settle its result, even if an old handler later returns.
-
-Tool recovery uses each Invocation's frozen `RecordedContract` and exact
-`ToolApprovalSubject`, including arguments, target, scope and authorization
-epoch. Selected schema, binding or permission drift stops before sending.
-`ActivityFailed` v3 retains explicit no-send drift evidence; earlier event
-versions upcast without rewriting stored hashes. Refreshing the intent creates
-a new Invocation and approval in the same Run. The old approval is not reusable.
-
-External effect facts remain in Run events. The operation/receipt indexes are
-rebuildable; verification requests are durable work. An uncertain write waits
-for an original-key provider query or evidence-backed human resolution.
-`applied` without a complete result waits for material, while `not_applied`
-settles the original Invocation without resending it. Late facts after Run
-cancellation do not revive it. Business recovery does not clear physical usage
-or budget holds. [Deployment recovery guidance](../operations/deployment.md)
-describes the metrics and operator actions.
-
-Queued human verification rechecks the actor before reading or copying evidence
-and again when committing the result. Reclaimed queries consume the original
-operation's query budget, including attempts whose responses were lost.
-Contradictory outcomes or business results quarantine the live Run. Later receipts
-remain evidence but cannot resume it or overwrite the original result; cancellation
-remains available and accounting holds retain their independent authority.
-
-KB and memory vectors carry an `EmbeddingSpaceDescriptor`; equal dimensions
-or model IDs do not establish compatible spaces. Access and the frozen space
-are rechecked before cache reuse. Providers without a verifiable immutable
-revision cannot satisfy strict revision policy.
-
-## Horizontal scale and single-writer projection
-
-Multiple execution-kernel replicas run safely against the same database:
-
-- **Inbox `SKIP LOCKED`.** Command-inbox claiming uses `FOR UPDATE SKIP LOCKED`,
-  so replicas claim disjoint rows instead of contending on the same batch.
-- **Safe-watermark projection.** Projectors only advance over positions below a
-  stable snapshot watermark (`pg_snapshot_xmin`), so an event committed out of
-  order behind an in-flight transaction is never skipped. A per-owner-scope
-  `execution_scope_head` table records each scope's head position; pending-scope
-  discovery degrades to a `head > checkpoint` index lookup instead of scanning.
-- **Single-writer product state.** Execution-authoritative columns on product
-  tables (session/patrol status, `active_execution_run_id`, and similar) are
-  written only by the projector. Application services read the projection. Every
-  such projected row carries a `last_event_position` column and the projector's
-  `UPDATE` is guarded by `WHERE last_event_position IS NULL OR < :position`, so a
-  slow or duplicated projection can never overwrite newer state.
-- **Poison isolation.** A decision row that cannot be processed is quarantined
-  by `run_id` in `execution_poisoned_runs` and counted
-  (`execution_poisoned_runs_total`) rather than aborting the whole batch.
-  Owner-scoped authorization revocation is handled locally. Unexpected failures
-  in critical runtime lanes still withdraw readiness and request shutdown; poison
-  isolation does not suppress durable-store or control-plane failures.
-
-## Run and Activity protocol
-
-Every production behavior is a `Run` in one of six families: `agent`, `ask`,
-`kb_ingest`, `automation`, `patrol`, or `remediation`.
-
-Evaluation subjects reuse the configured `agent` or `ask` family; a restricted
-Judge is an `ask` child Run with source type `evaluation_judge`. Batch, score, and
-review state belong to the [evaluation control plane](evaluation-control-plane.md),
-not to additional Run families.
-
-A Run accepts typed commands and produces typed events through a pure decision
-handler. Only one terminal event can be accepted.
-
-All nondeterministic work is an Activity. The request and invocation identity
-are committed before an external call. A repeated delivery for the same
-invocation reuses its persisted result; a new invocation executes even when
-its arguments match a previous one. Claim generation fences stale workers.
-Timeout, retry, approval, cancellation, and unknown outcome are explicit
-states, never inferred from process death or transport metadata.
-
-External writes require a persisted policy snapshot and formal approval before
-call-start. Approval decisions use dedicated command endpoints and projections;
-chat text cannot bypass the gate.
-
-## Resource candidates
-
-Knowledge rebuilds have one artifact authority: their immutable candidate
-version. The candidate carries `build_id`, request idempotency key,
-state, capability result, metrics, and publication timestamp. Build lifecycle
-and progress come exclusively from the source Run projection.
-
-At most one `building` candidate exists per resource. Publication validates the
-complete candidate closure and compare-and-swaps `active_version_id`. Failures
-and cancellation mark only the candidate; the active published version remains
-readable. Session resource bindings pin a concrete published version.
-
-## Public events and recovery
-
-Live delivery and replay use sanitized database projections. Formal events
-carry their original event position. Activity progress is an off-stream telemetry
-source and is not a lifecycle fact; it cannot complete, fail, or cancel a Run.
-Private Activity inputs and provider payloads never enter the public projection.
-
-## Execution visualization read model
-
-The formal projector and `PostgresActivityProgressSink` feed the per-Run
-`execution_view_observations` journal. Each observation records its source
-identity and source kind (`formal` or `progress`); insertion, deduplication,
-ordering, and view updates share one transaction and per-Run serialization.
-Formal source replay reuses its original observation cut. Progress telemetry
-failure is nonfatal to the executing Activity, so a view must expose missing
-coverage instead of assuming a complete history.
-
-The typed query service reconstructs Run, step, timeline, approval, artifact, and
-message views at one `PlaybackBoundary`. That boundary binds `run_id`,
-`formal_position`, `progress_position`, `observed_order`, projection revision,
-projector version, and observation time. Signed cursors also bind OwnerScope and
-the query digest. An event position alone is therefore insufficient to identify
-an execution-view cut. List/cohort captures, shadow generations, and read caches
-accelerate bounded queries; they do not create execution facts. An unavailable
-or expired cut is reported explicitly, and partial history retains completeness
-and missing-interval metadata.
-
-Analysis, comparisons, and exports consume captured sources and pins over these
-read models. Their metrics and saved views do not override formal Run state;
-current access checks and redaction still apply to retained query artifacts.
-
-Recovery always starts from PostgreSQL: verify the event chain, load a valid
-snapshot when available, replay later events, and reclaim expired database
-work. Redis loss, process restart, and duplicate delivery are expected
-conditions. If integrity or owner scope validation fails, execution stops
-closed and emits operational evidence.
-
-## Versioned long-running execution
-
-Admission fixes an immutable definition pin in the accepted Run. The pin names
-the planner, Activity handlers, context compiler and supported schemas; changing
-the published head affects future admissions only. Workers publish expiring
-capabilities and filter work before claiming it. Missing compatible workers
-produce a derived version-unavailable diagnostic, without changing the Run's
-lifecycle or retry count. Retirement checks include pending approvals and
-unresolved external effects, including obligations on cancelled Runs.
-
-Command recovery and ordinary physical dispatch share a verified Run loader.
-It validates snapshot identity, serializer, definition pin and formal anchor,
-then verifies and folds the event tail. A bad snapshot can be discarded; a bad
-formal event chain cannot. Stored event hashes are verified before schema
-upcasting. Snapshot state still has a loading cost even when the event tail is
-small.
-
-Agent and Ask context comes from accepted private inputs and formal results at
-a fixed source boundary. Durable `context.prepare` builds a deterministic,
-bounded manifest against every frozen model candidate. `context.compact` uses
-independently admitted and settled summary calls, with persisted proposals and
-receipts for recovery. Model and summary dispatch check the native wire payload
-against that evidence, including provider fallback. Summaries do not become
-system instructions, executable tool calls, original evidence or authority to
-send requests.
-
-Session checkpoints publish with compare-and-swap after their complete source
-collection is available. Original evidence retains bounded indexes for exact
-reads; current scope and source permissions are checked again on reads and
-physical sends. Agent may request original spans through its read tool, while
-Ask uses the kernel's original lookup without gaining execution tools. A
-revoked or missing source makes dependent content unavailable. The version-2
-Agent definition permits the configured number of tool rounds followed by one
-tools-disabled final answer; that answer still has its own prepare and budget
-admission.
-
-Private object writes register durable ownership before uploading bytes, using
-an independent bounded pool. Publication and collection share the scope append
-lock. The collector keeps active work, approvals, unresolved effects, retained
-Sessions including the recycle bin, parent/child dependencies, recordings, pins
-and evaluation evidence. It keeps unverifiable dependency closures rather than
-deleting them. Eligible collections receive an irreversible tombstone before
-external deletion; bounded retries and later sweeps also remove late uploads.
-The collector does not delete formal events. Retention defaults and the
-development database rebuild requirement are documented in `api/README.md`.
-
-## Governed agent capability (phase 3)
-
-The Agent v3 definition (and v4, which adds the phase-4 `tool.preview` step, and
-v5, which adds `safety.classify`)
-plans with `decisions/agent_v3.py`. Runs pinned to v1 or v2 keep their released
-sequential behaviour: no round batches, no tiering, no plan gate and no token
-cap. Status markers below: **implemented** means available in the v3–v5
-definitions; **pending SDK** means the
-2026-07-28 MCP protocol surface, which waits for SDK support.
-
-### Round batches (implemented)
-
-A round is one `model.call` and everything it asks for. The planner submits the
-whole round as one atomic `DeclareRoundBatch` command. The aggregate appends
-`RoundBatchDeclared{round_index, call_order, batch_digest}` together with every
-`ActivityRequested` and the round's `ApprovalBatchRequested` in one
-transaction. The batch id is `uuid5(run_id, retry_generation, round_index)`.
-The round scheduler (`round_scheduler.py`) releases calls under these rules:
-
-- at most `policy.agent.parallel_tool_calls` calls (default 4, 1..8) are active
-  at once, and a round holds at most `max_tool_calls_per_round` calls (default 16);
-- calls in the same `concurrency_group` run serially, and every
-  `workspace_write` tool has a serial group;
-- an `external_write` or `interactive` call is a barrier: nothing declared after
-  it is released until it is terminal, and terminal means its receipt has landed;
-  an unknown outcome is not terminal.
-
-Results go back to the model in `call_order`, not in completion order. A
-declined call is filled with a `TOOL_DECLINED` placeholder that carries the
-reviewer's feedback. The next context manifest records the
-`round_batch_digest`. The same Run state always yields the same command set, so
-two workers running the planner produce identical commands. Each call is still
-its own Invocation with its own `ToolApprovalSubject` and phase-1
-operation/receipt; parallelism changes scheduling only.
-
-### Approval batches (implemented, waiting model A)
-
-The gated calls of a round form one `ApprovalBatch` (`ApprovalBatchRequested`).
-It is decided per Invocation through `DecideApprovalBatch` (1..16 items; a
-subject-digest mismatch rejects the whole command) or one by one with
-`DecideApproval` (v3 introduced `declined_with_feedback`; current v4 adds
-phase-4 `revoked_approvers`), whose `decision` is `approved | rejected |
-declined_with_feedback`. Under waiting model A the Run stays RUNNING while
-ungated calls of the round run. It parks in `WAITING(approval)` only when
-nothing else is active, through `WaitRun(approval)`, which requires a pending
-approval. Any decision resumes it. A contract drift after approval fails only
-the drifted call with `TOOL_CONTRACT_CHANGED`. Refreshing the intent requests a
-new approval; the old one is never reused. Batch expiry
-(`ApprovalBatchExpired`) follows the frozen `governance.on_expire` setting
-(phase 4); expiry of an already decided batch is a no-op. An expiry or
-escalation timer that fires while the approval cannot be decided (the Run waits
-for something else, such as an unknown external outcome) is not consumed: it
-records `ApprovalTimerDeferred` and is scheduled again with exponential backoff
-(15 minutes, doubling, capped at 4 hours; the count rides on the command as
-`deferrals`), so
-`on_expire` and escalation still apply once the Run can decide it. The approvals inbox
-can group by root Run (`group_by=root_run`), with the delegation brief and lineage.
-
-### Activity-level retry (implemented)
-
-A transient Activity failure is retried as a new attempt of the same logical
-Activity, using `RetryActivity`, `ActivityAttemptScheduled`, a durable backoff
-timer and `WAITING(activity_retry)`. `retry_generation` is not bumped, so
-completed rounds are never re-run. `max_attempts` (default 3) is the total
-number of attempts. Only `native_safe` tool calls, `model.call` provider faults
-(5xx, timeouts, an open circuit) and transient `context.prepare` failures retry.
-A v3 Activity failure never leads to `RunRetried`, which is reserved for
-control-plane faults. A retried tool call that carries a subject digest must
-carry one that was approved at least once, or that earlier ran without a gate;
-a never-seen digest is refused. The v3 planner always sets the digest of a
-tool call it retries. Known residual: the aggregate does not yet require a
-digest on a `tool.call` retry, so a retry request without one is only checked
-by Activity identity (which is fresh for every attempt).
-
-### Streaming and reasoning (implemented)
-
-Agent model calls stream `text_delta` progress events in order, sanitised, onto
-the public progress stream, with a `stream_reset` on a mid-stream provider
-reset. Candidates are never switched after the first chunk. The formal result
-remains authoritative; when the delivered deltas disagree with it,
-`opencitadel.model_call.stream_result_mismatch` is counted. Evaluation, Judge
-and replay calls never stream. With thinking enabled (`thinking_mode` set to
-`adaptive` or `budget` on the chat model), reasoning blocks are sent back only
-within their own round and only to candidates that declare
-`reasoning_passthrough`. They never enter summaries, checkpoints, request
-snapshots or public projections. When Anthropic rejects a signature bound to a
-rebuilt prefix, thinking blocks are stripped and the call is retried once
-(`opencitadel.model_call.reasoning_dropped`).
-
-The thinking mode never causes a provider error. The Anthropic adapter maps
-the configured mode to a shape the model accepts, from a model-family table
-(`app/domain/models/thinking_compat.py`): Fable, Mythos, Opus 4.7+, Sonnet 5+
-and Haiku 5.5 take only adaptive thinking, so `budget` is sent as
-`{"type": "adaptive"}` (the budget is dropped, `max_tokens` and the provider's
-default effort stay as configured). Opus 4.6 and Sonnet 4.6 take both. Older
-models (Haiku 4.5, Sonnet/Opus 4.5 and earlier, Claude 3.7) take only a
-budget, so `adaptive` is sent with a default budget of `min(2048, max_tokens - 1)`
-(or as configured when no budget of at least 1024 fits). Claude 3.x other than
-3.7 has no extended thinking and gets none. Names whose version cannot be
-parsed with confidence (`claude-opus-4.7` and gateway prefixes such as
-`anthropic/` are understood) are sent as configured. If the provider still
-answers with a thinking-shape 400 ("not supported" or a type-tag mismatch;
-value errors such as budget bounds never count), the adapter resends once with
-the other shape and remembers the refusal for the endpoint and model until the
-process restarts; a remembered refusal overrides the table, so a wrong entry
-recovers. A second refusal is final (no prompt-cache resend, no loop) and is
-remembered too; thinking is turned off only after both shapes were refused. Each adjusted send is counted in
-`opencitadel.model_call.thinking_adjusted` and logged once per process. The
-model settings API returns `thinking_compatibility` (configured mode,
-effective mode and budget, reason) and the settings page shows it as a warning
-for Anthropic endpoints (computed from the saved model; hidden while an edit
-changes a setting it depends on). The request actually sent is what the dispatch
-records (native payload digest and request snapshot with `thinking`), so a
-replay sends exactly the recorded shape: replay ignores the process's learned
-refusals, follows the cassette when it recorded a fallback or a rejected
-first attempt, and never teaches the live process.
-
-### Delegation and child Runs (implemented)
-
-`agent_delegate` (spec `agent.delegate`) is an interactive, approval-gated tool
-executed by `child_run.start`. The child is admitted under the parent's exact
-definition pin and frozen policy revision, with its own admission receipt. It
-inherits the parent's requester, and its grant is narrowed to the delegation
-allow-list (depth + 1). It sees only the brief and the explicit
-`context_source_ids`. At delegation time each handle is resolved against the
-delegating turn's manifest (otherwise `CONTEXT_SOURCE_NOT_IN_CLOSURE`; a
-platform, plan, skill, reasoning, summary or ledger source is refused with
-`DELEGATION_SOURCE_UNSUPPORTED`) and frozen into the child's trusted input: the
-parent's source ref, the parent manifest's boundary and a bounded excerpt of
-its original text (16 KiB shared by all sources, at most a quarter of
-`read_bytes`). The child's context preparation adds each one as a protected
-source named `delegated:<n>` (Run-independent), keeping the original kind;
-tool, knowledge, memory and attachment text and the parent's model answers are
-fenced as untrusted, and a cut excerpt says so. If the serialized child input
-would exceed its bounded read, the excerpts are halved deterministically until
-it fits (otherwise `DELEGATION_INPUT_TOO_LARGE`, nothing admitted). Source validation recomputes it from the child's input and
-re-validates the recorded parent ref under the parent's boundary, so a revoked
-or changed original fails the child too. `context_read_source` does not page a
-delegated source. Its tool set is the intersection of the parent's tools and
-the allow-list; kernel tools (`plan_*`, `context_read_source`, `tool_search`,
-`skill_load`) are exempt from the allow-list. Limits come from
-`policy.agent.delegation` (`max_depth` 1..2, `max_fanout`,
-`default_budget_fraction`), and violations are refused with typed results
-(`DELEGATION_DEPTH_EXCEEDED`, `DELEGATION_FANOUT_EXCEEDED`,
-`DELEGATION_BUDGET_INVALID`). The `delegation_id` and the child Run id are
-derived from the Invocation and the retry generation, so a re-poll never admits
-a second child. The child's summary returns as the delegate call's tool result,
-fenced as untrusted content. `DelegationStarted`, `DelegationCompleted` and
-`DelegationFailed` record the lineage, and `execution_delegations` indexes it.
-
-Cascade: when the parent is cancelled, the formal projector queues
-`CancelRun(reason="parent_cancelled")` for every started or unknown child
-through the outbox, revoking the child's grant first. A parent grant revocation
-cascades the same way, and the kill switch is checked against the whole ancestor
-chain. A child's unknown external effect stays a fact on the child; the parent
-waits in `WAITING(effect)`.
-
-Evaluation subjects. A replayed (recorded or `replay_full`) parent never admits
-a child: its delegate call is served from the recording, whose `agent_delegate`
-slot keeps the whole delegate result (fenced summary, artifact refs,
-`child_run_id`). An isolated evaluation subject's catalog offers
-`agent_delegate` under the live catalog's pin and depth rules (a child keeps it
-only when its allow-list names it), with a contract bound to the environment
-lease. Its send gate is the isolated one (kill switch, frozen contract and
-environment authority; the admission transaction re-checks the lease under
-lock), and it refuses any parent that is not an isolated evaluation subject, so
-no path admits a non-isolated child. The child is bound in its admission
-transaction: a budget binding with source type `delegation` in the
-parent's namespace (same case, configuration, candidate proof, policy and
-requester), a lineage row in the parent's work unit under the parent's root, an
-environment binding on the parent's environment lease, and a prepared execution
-lease that occupies no pool. Its environment binding narrows the parent's
-isolated tools to the delegation allow-list, so its catalog and every send stay
-in the environment. The child runs only inside its parent's held slot, so a
-subject limit of 1 never deadlocks and is never exceeded: its transitions into
-holding and every one of its activities require the parent's slot to be held,
-and while the parent waits (for example on an approval for a parallel call)
-the child's activities defer. Environment cleanup waits until every Run bound
-to the lease, children included, is terminal. The child's sends reserve
-against the parent's batch bucket once each, under their own logical model
-rounds, and the result summary's `subject_usage` counts its sends once, with
-the parent's (migration 0070). A refusal (no held parent slot, no environment, replayed parent) is a
-typed tool result `DELEGATION_ADMISSION_REFUSED` with the reason code; a kernel
-without the binder refuses with `DELEGATION_EVALUATION_BUDGET_UNAVAILABLE`.
-
-### Token cap and usage, single source (implemented)
-
-`RunUsageAccrued` is the only source of `RunState.usage_total`. It is appended
-after `ActivityCompleted` of a `model.call` (the provider-reported total, or a
-conservative estimate flagged `estimated`), of a `context.compact` summary
-call, and of a `child_run.start` (the child's `usage_total`, including its
-descendants). `ModelUsageRecorded` is metering only. The v3 planner fails the
-Run with `RUN_TOKEN_CAP_EXCEEDED` before the next model call once
-`policy.agent.run_token_cap` (default 2,000,000) is reached, so the overrun is
-at most the round in flight. A child's cap is the parent's remaining tokens
-times its budget fraction. Refused delegations release their fraction; unknown
-ones keep it reserved. A child that hits its cap returns `BUDGET_EXHAUSTED` to
-the parent. Token counts never enter public content. Judge calls are governed
-by the evaluation budget and are not counted.
-
-### RunPlan and `plan_required` (implemented)
-
-`plan_write` and `plan_update` store content-addressed plan versions in
-`execution_run_plans`. Each call builds on the `plan_base` the planner passes,
-otherwise `PLAN_BASE_MISMATCH`. Between rounds the planner records each new
-version with `RecordPlanVersion` / `PlanVersionProduced`, and `plan_head` names
-the current one. The plan is a protected context source (`plan`, rendered right
-after the platform text): compaction never rewrites it, and the model never
-sees the plan id or digest. With `policy.agent.plan_required` and more than
-`plan_threshold_rounds` rounds, rounds stay restricted to `plan_write` plus
-read-only tools until a plan is recorded. A gated round that skips the plan
-fails with `MODEL_PLAN_REQUIRED`. The plan tools are kernel tools: neither the
-primary skill's allow-list nor a delegation's `tool_allowlist` removes them
-(nor do the grant or the send-time skill check). As a safety net, a round whose
-roster still has no `plan_write` is not restricted (the requirement could not
-be met); this is logged and the round's public exposure block carries
-`plan_gate: "unavailable"`. The Run view shows the plan timeline.
-
-### Tool exposure tiers and `tool_search` (implemented)
-
-Every tool has an `exposure_tier`. Platform tools have tiers in
-`PLATFORM_EXPOSURE_TIERS`; MCP and A2A tools default to `deferred`. When the
-number of deferred tools reaches `tool_search_threshold` (`>=`), or the
-estimate of the whole catalog's schemas (bytes / 4) exceeds
-`tool_schema_budget_tokens`, the round exposes
-core tools plus `tool_search` (lexical search). A deferred tool found by search
-is exposed from the next round on (`RecordToolExposure` /
-`ToolExposureChanged`). Exposure never grants permission. Tiered rounds add a
-compiler-rendered catalog of unexposed tools as a second system message, and
-the manifest's `exposure_set` records the reason. Untiered digests are
-unchanged. Calling an unexposed deferred tool returns a failed tool result
-("call tool_search first") and the Run continues. Tiering applies only to
-planners that record exposure (v3–v5); v1/v2 Runs keep the full catalog.
-Approved Invocations do not drift because the whole-catalog fingerprint changes.
-
-### `code_execute` and the callback bridge (implemented)
-
-`code_execute` (core tier, v3–v5 only) runs a script in the sandbox. Each tool
-the script calls goes back to the kernel through the per-execution callback
-spool. The kernel re-checks every callback under the parent Invocation's frozen
-scope and grant: credential scan, contract digest, authority, kill switch and
-policy. Only tools in the grant that are both read-only and `native_safe` are
-callable; others
-return `TOOL_NOT_CALLABLE_FROM_CODE`. At most `code_tool_callbacks_max` callbacks
-(default 50) are allowed. Each callback has a deadline, and revoking the grant
-mid-script stops callbacks and kills the script's whole process group.
-Callbacks are recorded as `sub_invocations` digests. Replay aligns them by
-`(code_invocation_id, ordinal)` and makes zero real callbacks. Outcomes are
-classified: a provable refusal before start is not applied, and anything else
-after start is applied or unknown, never blindly re-run.
-
-### MCP client value items (implemented on SDK 2025-11-25)
-
-- **Elicitation.** A server's `elicitation/create` becomes a durable input
-  request (`execution_mcp_input_requests`) and a public `ask` event that reuses
-  the clarification card. It is never auto-answered. Only form mode is
-  supported. Credential-like fields are screened after normalisation and
-  declined (`MCP_INPUT_NOT_ALLOWED`). An invocation may make at most 3 requests.
-  A timeout ends with `MCP_ELICITATION_TIMEOUT` and nothing is resent. Calls to
-  an elicitation-capable server are serialised per owner scope (`MCP_SESSION_BUSY`
-  at the deadline, never sent).
-- **Tasks.** An experimental Task's id is journalled as a pending receipt as
-  soon as it is known. The Activity polls with `deferred` and resumes from the
-  journal after a lease loss, with a read-only authority gate before each
-  resumed poll. `tasks/cancel` is sent only when the Run is terminal.
-- **`_meta`.** `_meta.traceparent` carries the Run's deterministic trace
-  identity. Nested `_meta` is stripped from results before they reach the model.
-- **Negotiation.** The negotiated protocol version, a capabilities summary and
-  an order-insensitive `tools_digest` go into `integration_mcp_negotiation`.
-  `listChanged` marks the listing stale for the next catalog build.
-- **Pending SDK.** The 2026-07-28 protocol surface (stateless mode,
-  `server/discover`, MRTR, `Mcp-Method`, CIMD, `ttlMs`/`cacheScope`) waits for
-  SDK support behind `McpInputRequestPort` / `McpTaskPort`.
-
-### Skills: multiple bindings and `skill_load` (implemented)
-
-A Session binds several skills (`sessions.skill_bindings`), one of them
-primary. The primary's full text is in context, as before; the others appear
-only as frozen metadata in a catalog. `skill_load` loads a listed skill. Its
-text becomes a protected `skill:<n>` source, capped at 262,144 characters
-(rendered text; the same cap applies to all loaded skills combined,
-`SKILL_BUDGET_EXCEEDED`), and the tool result is only an acknowledgement.
-Loading can only narrow the tool set. Kernel tools (`plan_*`,
-`context_read_source`, `tool_search`, `skill_load`) are exempt from the
-narrowing, as they are from the primary skill's allow-list. Loaded skills are re-checked by content digest, and unloaded
-entries by their metadata. See [Skills](skills.md).
-
-### Context sources and Run-independent handles
-
-The model names every source by a Run-independent handle, never by an internal
-id: `task`, `plan`, `retrieval:N`, `model:N`, `tool:R.P` (round R, position
-P), `effects:N`, `history:N`, `attachment:N`, `skill:<n>` and `turn:N/...` for
-an earlier turn of the conversation. `context_read_source` resolves
-handles through the current manifest only. Identical inputs therefore produce
-byte-identical requests across Runs and databases, which replay requires. The
-compiler orders messages chronologically: platform text first (followed, when
-present, by the deferred catalog and the protected plan and skill sources), then
-history, the current task, and this Run's tool rounds, with one user message per
-round of results. The current Run's effect ledger is
-appended as notes, never edited. Prepare reads stay linear in the number of
-rounds: 200 rounds read about 0.6 MB per prepare, against the 8 MiB
-`prepare_bytes` cap.
-
-### Phase-3 metrics
-
-| Metric | Meaning |
-| --- | --- |
-| `opencitadel.model_call.stream_result_mismatch` / `execution_stream_result_mismatch_total` | streamed deltas disagreed with the formal result |
-| `opencitadel.model_call.usage_estimated`, `opencitadel.context_compact.usage_estimated` | a call was charged an estimate (no provider usage) |
-| `opencitadel.model_call.reasoning_dropped` | thinking blocks stripped after a signature rejection |
-| `opencitadel.model_call.thinking_adjusted` | thinking sent in another shape than configured (`from`, `to`, `reason`, `source`) |
-| `execution_round_parallelism` | tool calls requested per round |
-| `opencitadel.round_batch.parallel_active`, `opencitadel.approval_batch.pending` | planned, not emitted yet. Use `execution_activity_rows{status}` and the projection's `pending_approval_count` |
-
-## GenAI span derivation and deterministic identity
-
-OpenTelemetry GenAI spans are derived observations, never authority. The
-formal projector derives them while it consumes formal events (not inside
-workers), so a killed or retried worker neither loses nor duplicates a span, and
-a span exists for exactly the events that were committed. Export failure is
-counted and never raised into the projector transaction. Export is described
-in the [observability runbook](../operations/observability.md).
-
-| Span | Source fact | Identity |
-| --- | --- | --- |
-| `invoke_agent {family}` | Run lifecycle (root or child) | `run` identity |
-| `chat {model}` | each physical model call, a fallback attempt gets its own span | `dispatch` identity from the call identity (attempt and ordinal), not the Activity |
-| `execute_tool {tool}` | each tool Invocation | `invocation` identity; `gen_ai.tool.call.id` is the invocation id |
-| `compact` | each context compaction shard | `compaction` identity |
-| `approval.wait` | approval wait interval | `approval` identity (batch id) |
-
-Identity is deterministic: `trace_id` is a hash of the root Run id and each
-`span_id` is a hash of the span kind and its kernel identity. The root Run is
-resolved by following `parent_run_id` (at most 16 levels), so a child Run joins
-its root's trace. A child `invoke_agent` is parented to the delegating
-`execute_tool` span when a delegation record exists. Workers compute the same
-IDs to write MCP `_meta.traceparent` and A2A trace headers before the projector
-has seen the event, and the evaluation event derives the subject Run's span ID
-the same way. The three internal kernel spans (`run.decision`, `activity.execute`,
-`lane.run_once`) stay outside the GenAI tree and carry span links to the
-matching GenAI span.
-
-Attributes carry digests, counts, model and tool names, and reason codes only.
-`OTEL_CAPTURE_CONTENT=redacted_preview` adds a redacted preview of at most 1 KB
-to `execute_tool` spans. Resource attributes hold a workspace hash, never the
-workspace id. `opencitadel.run.purpose` is inferred from the source entity type
-(`production`, `evaluation_subject`, `evaluation_judge`). Policy attributes
-(`opencitadel.approval.tier`, `opencitadel.policy.decision`) are copied only when
-the formal payload carries them; they stay absent until the phase-4 policy plane
-emits that fact. A rebuild of a projection does not re-export spans unless
-`OTEL_REEXPORT_ON_REBUILD` or `--reexport-spans` is set.
-
-The Run view adds `usage.tokens {input, output, cache_read, cache_write}`
-(`null` means not reported, never zero), per-call stage latency (`queue_wait_ms`,
-`ttft_ms`, `stream_ms`, `total_ms`) and `trace_id` plus an optional `trace_url`.
-`queue_wait_ms` is `ActivityCallStarted - ActivityRequested` for the matching
-attempt, and `null` when the attempt cannot be matched.
-
-## Governed execution (phase 4)
-
-The policy plane is enforced inside the Run/Activity protocol (serializer 12):
-
-- **Run principal and delegated grant.** `CreateRun` writes, in the same
-  transaction, the Run principal `agent:{run_id}` and a delegated grant bound to
-  the requester (tools, knowledge-base versions and integrations the Run may
-  use; default lifetime 30 days). A delegated child Run inherits the requester,
-  gets depth + 1 and a grant that is a subset of its parent's. Every call is
-  checked against the grant (out-of-grant tool, KB version or integration →
-  deny, no send). Before a send the activity worker holds the grant row and
-  the requester's user/team-membership rows (`FOR KEY SHARE`) on its own pool
-  across preflight and send, so a concurrent revocation, team removal or
-  deactivation either waits (bounded, then a typed 409) or wins and the call
-  ends `TOOL_AUTHORIZATION_CHANGED` with nothing sent. A signed run-grant
-  envelope (Alembic 0063) protects the grant rows under RLS.
-- **New events (v1).** `PolicyEvaluated` (frozen tier and policy digests per
-  Invocation), `ApprovalQuorumProgress` (T2 votes), `ApprovalEscalated`,
-  `ApprovalExtended`, `PreviewProduced` (preview digest; body only in object
-  storage), `GrantRevoked`. New commands: `EscalateApproval`, `RevokeGrant`.
-  Upgraded with upcasters: `RequestApproval`/`ApprovalRequested` v3,
-  `DeclareRoundBatch` v2, `ApprovalBatchRequested` v2, `DecideApproval` v4,
-  `DecideApprovalBatch` v2, `ExpireApproval` v3. `RunState` adds
-  `approval_activities`, `approval_quorum`, `previews` and `revoked_grants`.
-  The full ledger is `api/app/domain/execution/EVOLUTION.md`.
-- **Second line of defence.** The aggregate rejects a `tool.call` Activity
-  whose frozen decision is `require_approval` without a matching approved
-  subject, and a preview-bound approval whose digest no `PreviewProduced`
-  recorded. A T3 call is still requested as an Activity carrying
-  `policy_decision.outcome="deny"`; the handler backfills `POLICY_DENIED`
-  without building a send.
-- **Send-time checks** (none sends on failure): kill switch
-  (`KILL_SWITCH`), grant and standing (`TOOL_AUTHORIZATION_CHANGED`), policy
-  re-evaluation (`POLICY_DRIFT`), preview recompute (`TOOL_PREVIEW_CHANGED`:
-  `ApprovalSuperseded`, re-preview and a new approval of the same invocation
-  under the next preview cycle's identities; `TOOL_PREVIEW_UNSTABLE` after 3
-  changes; an Activity whose effect journal entry was already prepared cannot
-  hand its invocation over and fails the Run as before), credential scan (`CREDENTIAL_LEAK_BLOCKED`). A remediation whose effect may
-  already be applied consults the effect journal before any send-time deny.
-- **Approval audit outbox.** Decisions write their audit row in the decision
-  transaction (`execution_approval_audit_outbox`); the kernel outbox pass
-  delivers it to the audit chain with backoff and parks it after 10 attempts.
-  `ApprovalSuperseded` is not an outbox row: it stays in the Run's event
-  stream, and the re-approval's decision row carries `preview_changed: true`.
-- **Agent v4 and v5.** Agent v4 is v3 plus the `tool.preview` handler; v5 is v4
-  plus the read-only `safety.classify` handler (P4-07). Under a frozen
-  `safety.injection_detector=external` the v5 context gate requests
-  `safety.classify` after a ready `context.prepare` whose untrusted text is new
-  (Activity key `context:safety:{text digest}`, so unchanged text reuses the
-  settled result) and hands the result to `model.call`, which freezes the
-  round's tool calls with it. New installs default to v5; existing heads stay
-  on their pinned version (v1–v4 Runs never classify).
-
-## Runtime ownership and shutdown
-
-`app.composition.kernel` constructs one immutable `KernelRuntime`; it never
-shares the API's resources. Its `TaskSupervisor` owns the execution loop,
-heartbeat, scheduler, policy listener, sandbox pool, and maintenance loops. It
-also owns four critical evaluation lanes: scheduling, reconciliation, scoring,
-and cleanup.
-Critical-task failure requests process shutdown, while an auxiliary listener
-may restart under its declared bounded policy.
-
-The health marker is written atomically by the owned heartbeat and removed in
-its `finally` block. Readiness requires that marker, a ready Runtime Policy,
-the execution schema, and the dedicated database role; liveness checks only
-the process identity and marker freshness. On SIGTERM the supervisor first
-revokes readiness, then cancels and waits for owned tasks within
-`OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS`.
-
-Every execution mutation follows the same transaction rule as the API:
-repositories flush but never commit, application code calls `uow.commit()`,
-and an uncommitted context exit rolls back. Outbox delivery and Redis wake-ups
-are post-commit effects.
-
-## Process and privilege boundaries
-
-- API role: submit commands and read owner-scoped projections.
-- Execution role: append events, claim Activities/timers/outbox, and update
-  formal projections.
-- Migration role: schema ownership and DDL only.
-- PostgreSQL bootstrap role: provisions the narrower roles; applications do not
-  own execution tables.
-
-Row-level security is enabled and forced on every owner-scoped execution table.
-The store rejects an append whose context differs from the existing stream
-scope even when the caller has system authorization.
-
-## Implementation anchors
-
-- Runtime ownership: `api/app/composition/kernel.py`,
-  `api/app/composition/kernel_runtime.py`.
-- Formal authority and projections: `api/app/infrastructure/execution/postgres_event_store.py`,
-  `api/app/infrastructure/execution/postgres_formal_projector.py`.
-- Progress and observation journal: `api/app/infrastructure/execution/postgres_progress_sink.py`,
-  `api/app/infrastructure/execution/postgres_view_observations.py`.
-- Bounded views and cursors: `api/app/application/services/execution_view_service.py`,
-  `api/app/application/execution/view_cursor.py`,
-  `api/app/infrastructure/execution/postgres_execution_view.py`.
-- Definition lifecycle and verified recovery:
-  `api/app/infrastructure/execution/postgres_definition_store.py`,
-  `api/app/infrastructure/execution/verified_run_loader.py`.
-- Context preparation and checkpoints:
-  `api/app/infrastructure/execution/context_preparation.py`,
-  `api/app/infrastructure/execution/context_wire_payload.py`,
-  `api/app/infrastructure/execution/postgres_context_checkpoint.py`.
-- Private object retention:
-  `api/app/infrastructure/execution/execution_object_lifecycle.py`,
-  `api/app/infrastructure/execution/execution_object_roots.py`.
-- Phase-3 agent capability: `api/app/application/execution/decisions/agent_v3.py`,
-  `api/app/application/execution/round_scheduler.py`,
-  `api/app/application/execution/tool_exposure.py`,
-  `api/app/application/execution/activities/child_run.py`,
-  `api/app/application/execution/delegation_cascade.py`,
-  `api/app/application/execution/code_callbacks.py`,
-  `api/app/application/execution/context_handles.py`,
-  `api/app/domain/execution/run_plan.py`.
+# Execution Kernel
+
+[中文](execution-kernel.zh-CN.md)
+
+The execution kernel is the only component that changes Run state. Every Run
+family (`agent`, `ask`, `kb_ingest`, `automation`, `patrol`, `remediation`;
+`api/app/domain/execution/family.py`) is the same event-sourced aggregate
+(`RunAggregate`, `api/app/domain/execution/run.py`) driven by durable
+commands, executed through lease-fenced Activities and read through
+projections rebuilt from the event stream. The API process only enqueues
+commands and reads projections (`api/app/application/execution/command_ingress.py`);
+it never runs `decide()` or appends events.
+
+Why this shape: a Run may live for hours, wait on humans, cross process
+restarts and call external systems that cannot be retried blindly. Keeping one
+deterministic state machine, a hash-chained event log and explicit
+"outcome unknown" handling makes every step replayable, auditable and safe to
+recover after a crash.
+
+Related documents: [overview](overview.md), [agent capabilities](agent-capabilities.md)
+(tools, skills, MCP, sandbox), [governance](governance.md) (policy tiers,
+approvals, grants), [inference](inference.md) (model dispatch),
+[execution analysis](execution-analysis.md) (read models),
+[observability](../operations/observability.md).
+
+## Process model
+
+`api/execution-kernel.sh` runs `python -m app.execution_kernel_main`.
+`open_kernel_runtime()` (`api/app/composition/kernel.py`) builds the complete
+graph; `build_execution_kernel_runtime()` (`api/app/composition/kernel_runtime.py`)
+wires the durable workers into `ExecutionKernelRuntime` (`api/app/execution_kernel.py`).
+
+`ExecutionKernelProcess.run()` runs two planes concurrently:
+
+| Plane | Work per pass | Source |
+|-------|---------------|--------|
+| Control plane | `projectors` -> `inbox` -> `decisions` -> `timers` -> `outbox`, each lane isolated (a failing lane logs and counts as zero work) and timed (`lane.run_once` span + per-lane histogram) | `execution_kernel_main.py` |
+| Activity plane | `ActivityWorker.serve()`: up to `EXECUTION_ACTIVITY_MAX_CONCURRENCY` concurrent claims | `application/execution/activity_worker.py` |
+
+When a control-plane pass does no work the process blocks on the Redis stream
+`execution:wakeup` for `EXECUTION_IDLE_POLL_SECONDS`; if Redis is unavailable
+it keeps polling PostgreSQL at the same cadence. Redis is a hint only;
+PostgreSQL is the source of truth.
+
+The same supervisor also runs critical maintenance loops: execution definition
+capabilities, the scheduler (leader tick, which also purges queues), evaluation
+workers, `execution-definitions`, `execution-export(-cleanup)`,
+`comparison-artifact-diff`, `notification-delivery`, `patrol-recheck`,
+`execution-recovery`, `execution-effects`, `artifact-provenance`,
+`execution-usage`, `execution-object-retention`, `execution-view-cache`, and
+(when no fixed `SANDBOX_ADDRESS` is set) `sandbox-pool` and
+`sandbox-maintenance`. A critical task that keeps failing stops the process.
+
+Startup asserts that every planner's declared Activity types have a handler
+(`validate_decision_registry`) and that every published execution definition
+resolves to local code (`definitions.validate_handlers`). Shutdown is a drain:
+both planes stop claiming, in-flight handlers get
+`0.8 x OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS` before cancellation, and a handler
+that ignores cancellation makes the process exit with status 70.
+
+Health: the heartbeat lane rewrites `EXECUTION_KERNEL_HEALTH_FILE` (default
+`/tmp/opencitadel-execution-kernel.health`) every 5 s and refreshes the
+execution gauges. `python -m app.execution_kernel_health liveness` fails when
+the marker is older than 30 s; `readiness` checks the runtime-policy marker and
+database grants. Metrics are served on `EXECUTION_KERNEL_METRICS_PORT` (9108):
+bearer-protected with `METRICS_TOKEN`, loopback-only without it.
+
+## Run lifecycle
+
+![Run lifecycle](../assets/diagrams/kernel-run-lifecycle.png)
+
+`RunStatus` is `new`, `queued`, `running`, `waiting`, `completed`, `failed`,
+`cancelled`. `decide(state, command)` validates the transition and returns a
+`Decision` (events, Activity requests, scheduled commands); `evolve(state, event)`
+is the only way state changes. Selected rules from `run.py`:
+
+| Transition | Rule |
+|------------|------|
+| `CreateRun` -> `RunCreated` | only from `new`; payload carries family, definition pin + manifest, policy snapshot, `semantic_payload` (input reference and digest) |
+| `StartRun` -> `RunStarted` | only from `queued` |
+| `WaitRun` -> `RunWaiting` | only from `running`; `approval` requires a pending approval |
+| `ApprovalRequested` | parks the Run in `waiting(approval)` only when no Activity is in flight |
+| `ResumeRun` -> `RunResumed` | not allowed for `retry`, `external_outcome_unknown`, `result_material_missing` |
+| `FailRun(retryable)` -> `RunAttemptFailed` | `waiting(retry)` plus a durable `RetryRun` timer after `min(5 s x 2^retry_generation, 300 s)`; refused while external effects are unknown |
+| `RetryRun` -> `RunRetried` | back to `queued`, `retry_generation + 1`, rounds and attempts reset |
+| `RetryActivity` -> `ActivityAttemptScheduled` | `waiting(activity_retry)` plus a `ResumeRun` timer; the generation is kept |
+| `CompleteRun` -> `RunCompleted` | only from `running` with no active Activity |
+| `CancelRun` -> `RunCancelled` | from any created state; also cancels active Activities |
+
+Terminal events mark the Run's open `execution_activity_tasks` rows `cancelled`
+(`RUN_CANCELLED` / `RUN_FAILED` / `RUN_COMPLETED`) and cancel matching timers in
+the same transaction.
+
+## Commands and ingress
+
+A `CommandEnvelope` (`api/app/domain/execution/commands.py`) is addressed to one
+stream (`stream_type`, `stream_id`) and carries `command_id`, schema version,
+optional `expected_stream_version`, owner scope (`owner_user_id` xor
+`team_id`), `correlation_id`, `causation_id`, `issued_at`, the payload and, for
+worker outcomes, an `ActivityLeaseProof` (`activity_id`, request and claim
+generation, `worker_id`).
+
+Run commands (`_COMMAND_PAYLOADS` plus `EFFECT_COMMAND_MODELS`):
+`CreateRun`, `StartRun`, `WaitRun`, `ResumeRun`, `RetryRun`, `CompleteRun`,
+`FailRun`, `CancelRun`, `RequestActivity`, `MarkActivityCallStarted`,
+`CompleteActivity`, `FailActivity`, `MarkActivityOutcomeUnknown`,
+`RequestApproval`, `DecideApproval`, `ExpireApproval`, `EscalateApproval`,
+`DeclareRoundBatch`, `DecideApprovalBatch`, `RetryActivity`,
+`RecordToolExposure`, `RecordPlanVersion`, `RevokeGrant`, `RefreshToolIntent`,
+`RecordModelUsage`, `RecordArtifactVersionProduced`, `PrepareEffectOperation`,
+`StartEffectDispatch`, `RecordEffectObservation`, `ResolveActivityOutcome`,
+`SupplyActivityResult`, `AbandonEffectResolution`.
+
+Every command, wherever it comes from, passes through
+`execution_command_inbox`:
+
+- The API writes it through `CommandIngress.submit()`; timers and delegation
+  cascades insert rows; kernel workers call the orchestrator in-process
+  (`RunService.submit`), which still claims the inbox row first
+  (`handle_in_session`). The row is the idempotency record: a repeated
+  `command_id` returns the stored result, a different payload under the same id
+  is an envelope conflict.
+- `CreateRun` with a positive `EXECUTION_MAX_ACTIVE_RUNS_PER_SCOPE` (default
+  200) takes a per-scope advisory lock, counts reserved root Runs including
+  pending `CreateRun` rows, and raises `AdmissionLimitExceededError` (HTTP 429,
+  `errors.quota.maxConcurrentTasks`). Parent and child Runs share the capacity.
+- A row claimed more than `EXECUTION_INBOX_MAX_CLAIM_ATTEMPTS` (10) times is
+  parked as `dead_lettered` with rejection code `COMMAND_DEAD_LETTERED`.
+
+Rejections are results, not exceptions: `INVALID_TRANSITION`,
+`UNKNOWN_COMMAND`, `INVALID_COMMAND_SCHEMA`, `EXPECTED_VERSION_CONFLICT`,
+`CONCURRENCY_CONFLICT`, `PAYLOAD_TOO_LARGE` (`api/app/domain/execution/errors.py`).
+A command that finds another worker holding its claim, or evaluation capacity
+exhausted, is `deferred` and retried later.
+
+## Command -> event -> activity -> projection
+
+![Command pipeline](../assets/diagrams/kernel-command-pipeline.png)
+
+`SqlAlchemyExecutionOrchestrator._process()`
+(`api/app/infrastructure/execution/sqlalchemy_orchestrator.py`) handles one
+command in one PostgreSQL transaction:
+
+1. Upcast the payload to the latest registered schema version.
+2. For worker and effect commands, take the scope advisory lock and verify the
+   lease fence (`postgres_activity_fence.py`) before loading state.
+3. Load verified state (`VerifiedAggregateLoader`): latest snapshot, anchor
+   event hash check, tail replay with hash verification.
+4. `RunAggregate.decide()`; map domain errors to rejection codes.
+5. Append events (optimistic `expected_version`; up to 3 retries with
+   10/30/50 ms backoff on conflict).
+6. In the same transaction: bind content events, project effect events, settle
+   the operational Activity row (status, `decision_payload` off the event
+   stream), insert one `execution_outbox` row per event, insert new
+   `execution_activity_tasks` and `execution_scheduled_commands`, cancel timers
+   whose cancellation events appeared, and save a snapshot every 50 stream
+   versions or on a terminal event.
+
+External work is only ever caused by a persisted event: a `Decision` with
+Activity requests or timers but no events raises.
+
+## Event store and snapshots
+
+`PostgresEventStore` (`api/app/infrastructure/execution/postgres_event_store.py`):
+
+- `execution_events` is append-only. Each event stores `prev_hash` and
+  `event_hash` per stream; reads verify the chain and record
+  `event_hash_mismatch` on failure.
+- An append holds a per-owner-scope advisory lock for the whole transaction, so
+  the global `position` is gapless in commit order within a scope and the scope
+  projector can never skip a not-yet-visible position. Different scopes append
+  in parallel.
+- `execution_stream_owners` pins each stream to one owner scope; a mismatch
+  raises `StreamOwnerScopeMismatchError`.
+- Event payloads are limited to 64 KiB (`PAYLOAD_TOO_LARGE`). Large inputs,
+  results and decision payloads live in object storage or on the Activity row
+  and are bound by digest.
+- Events have a public and an internal half; only the public half reaches
+  public projections.
+- `execution_snapshots` are disposable (`PostgresSnapshotStore`); a snapshot
+  whose serializer version (currently 12) or anchor hash does not match is
+  ignored and the stream is replayed.
+
+Schema evolution follows `api/app/domain/execution/EVOLUTION.md`: a persisted
+version is never re-registered with a different shape, every field change adds
+a version plus an upcaster, and `test_schema_guards.py` pins the field sets.
+
+## Decisions
+
+`DecisionWorker` (`api/app/application/execution/decision_worker.py`) loads Runs
+whose `execution_run_projection.decision_due_at` has passed
+(`PostgresRunDecisionSource`), hydrates digest-verified decision payloads of
+settled Activities, and calls `next_command()`
+(`api/app/application/execution/decisions/__init__.py`). With a definition pin
+the pinned planner is used; the legacy `DECISION_PLANNERS` table only serves
+unpinned Runs when no definition registry is configured. The resulting command
+is submitted through `RunService`. A planner exception records a failure on the
+projection; a projection row that cannot be decoded is quarantined in
+`execution_poisoned_runs` instead of failing the batch. `RequestApproval` and
+`DeclareRoundBatch` get the live Operations Policy approval TTL injected, and
+the TTL is part of the command id.
+
+`lifecycle_command()` (`decisions/base.py`) handles common states: `queued`
+submits `StartRun`; `waiting` is idle (timers or human commands resume it);
+terminal Runs are idle.
+
+Planners per family: Agent `agent.v1`/`agent.v2` (`decisions/agent.py`) and
+`agent.v3`-`agent.v5` (`decisions/agent_v3.py`); Ask (`decisions/ask.py`);
+`kb_ingest`, `automation`, `patrol`, `remediation` use declarative
+`WorkflowPlan`s through `next_plan_command()`. Contextual definitions put a
+`context.prepare` -> `context.compact` -> `context.prepare`
+(-> `safety.classify`) gate before every model round (`decisions/context.py`).
+
+### Parallel tool calls and approval sets
+
+From `agent.v3` a model round's tool calls are declared together with
+`DeclareRoundBatch` -> `RoundBatchDeclared` (round index, call order, batch
+digest). `round_scheduler.dispatchable()` decides which calls start:
+
+- at most `parallel_tool_calls` (Agent policy, default 4, max 8) in flight;
+  `max_tool_calls_per_round` caps a round (16);
+- `filesystem`, `shell`, `browser` and `plan` concurrency groups run serially;
+- an `external_write` or `interactive` call is a barrier: it starts alone, only
+  after everything declared before it is terminal;
+- an approval-gated call waits for its approval.
+
+Approval-gated calls of a round become one approval batch
+(`ApprovalBatchRequested`, deterministic `batch_id`). Reviewers decide items one
+by one (`DecideApproval`) or together (`DecideApprovalBatch`); a T2 call needs
+the frozen `governance.quorum` distinct approvals. Expiry follows the frozen
+`governance.on_expire`; timers deferred while the approval cannot be decided
+re-arm after 15 min, doubling up to 4 h. Before approval, `agent.v4`+ runs a
+read-only `tool.preview`; the approved subject binds the preview digest, and a
+changed preview at send time supersedes the approval (`ApprovalSuperseded`).
+Endpoints and reviewer rules are in [governance](governance.md).
+
+## Activities
+
+An Activity is one unit of external work requested by an event and executed by
+a registered handler (`api/app/application/execution/activity_types.py`):
+
+| Type | Handler | Used by |
+|------|---------|---------|
+| `model.call` | `activities/model_call.py` | agent, ask |
+| `retrieval.search` | `activities/retrieval.py` | agent, ask |
+| `context.prepare`, `context.compact` | context runtime handlers | contextual agent/ask definitions |
+| `safety.classify` | `activities/safety_classify.py` | `agent.v5` |
+| `tool.call` | `activities/tool_call.py` | agent |
+| `tool.preview` | `activities/tool_preview.py` | `agent.v4`+ |
+| `tool.intent_refresh` | `activities/tool_intent_refresh.py` | agent |
+| `child_run.start` | `activities/child_run.py` | agent (`agent_delegate`), automation |
+| `knowledge.build` | `activities/resource_build.py` | kb_ingest |
+| `patrol.execute`, `patrol.validate` | `activities/patrol.py` | patrol |
+| `remediation.execute` | `activities/remediation.py` | remediation |
+
+### Lease, fences and heartbeats
+
+`ActivityWorker` claims rows from `execution_activity_tasks` through
+`PostgresActivityStore`, using a dedicated connection pool
+(`execution_activity_max_concurrency + 1` connections) so claims and heartbeats
+never queue behind handler transactions.
+
+- Claim TTL is 30 s; the worker renews every 10 s (`claim_ttl / 3`), each
+  renewal bounded by `claim_ttl / 6`. A rejected or late heartbeat loses the
+  lease locally; a late response cannot resurrect it.
+- Before the handler runs the worker resolves the exact handler version from
+  the Run's definition pin (a mismatch with the row's `definition_digest` /
+  `handler_version` is a `DefinitionIntegrityError`; missing local code defers
+  the claim), marks the call started (`mark_call_started` +
+  `MarkActivityCallStarted`), and only then starts the handler.
+- Every outcome carries the `ActivityLeaseProof`. The orchestrator checks it
+  against the locked task row in the settling transaction
+  (`authorize_activity_command`, `ensure_activity_lease_current`), so a worker
+  that lost its lease cannot settle.
+- Public data and result summaries are credential-redacted before submission
+  (`credential_redactions_total`).
+
+### Timeouts, retries and unknown outcomes
+
+- `ActivityRequested` schedules a timer that delivers
+  `FailActivity(ACTIVITY_TIMEOUT)` at `timeout_at`. The worker also stops the
+  handler at that deadline. For a started, non-idempotent Activity
+  `PostgresActivityTimeoutGuard` rejects the timeout and requests the
+  unknown-outcome protocol instead.
+- A handler that raises an infrastructure error (`SQLAlchemyError`, `OSError`,
+  `TimeoutError`) and is idempotent or recovery-safe is deferred with backoff
+  `min(5 s x claim_generation, 60 s)`; other exceptions settle
+  `ACTIVITY_HANDLER_ERROR`, or `NON_IDEMPOTENT_OUTCOME_UNKNOWN` for a
+  non-idempotent handler. A row claimed more than
+  `EXECUTION_ACTIVITY_MAX_CLAIM_ATTEMPTS` (5) times is `dead_lettered`; the
+  timeout timer then converges the Run.
+- A claim recovered after `call_started` on a non-idempotent handler is settled
+  `ActivityOutcomeUnknown`, never re-executed.
+- Activity-level retry (`RetryActivity`) re-runs one logical Activity under a
+  new attempt identity for `MODEL_PROVIDER_UNAVAILABLE`, `MODEL_CALL_TIMEOUT`,
+  `ACTIVITY_TIMEOUT`, `ACTIVITY_DEFERRED_LIMIT`,
+  `CONTEXT_PREPARATION_TRANSIENT`, with backoff `min(5 s x 2^attempt, 300 s)`
+  and the Agent policy's `max_attempts` (default 3).
+
+## Outbox, inbox worker and timers
+
+- `InboxWorker` delivers pending inbox rows to the orchestrator.
+- `TimerDispatcher` claims due `execution_scheduled_commands` rows (30 s claim
+  TTL) and writes their command envelopes into the inbox. Timers are
+  deterministic (`uuid5` ids) and cancelled by listed event types (and
+  optionally an Activity id).
+- `OutboxDispatcher` claims `execution_outbox` rows and delivers by
+  destination: `execution.events` (Redis wake-up hint), `approval.notice`
+  (in-app reviewer notices), `approval.escalation` (in-app plus the SSRF-safe
+  escalation webhook, one 10 s attempt), `run.delegation_cascade` (child
+  cancellation / grant revocation). Approval decisions also write
+  `execution_approval_audit_outbox` rows that are delivered once into the
+  signed audit chain.
+
+## Admission, grants and budgets
+
+`RunAdmissionService.admit()` (`api/app/application/execution/admission.py`) is
+the single entry for creating any Run, inside one admission transaction:
+
+1. Run id from the idempotency key (`uuid5`) or random; command id likewise.
+2. Resolve the definition: the current head for the family, or the parent's
+   exact pin for a delegated child.
+3. Freeze the policy snapshot: `derive_run_policy_snapshot()` from the active
+   Execution Policy (fresh head required), or the parent's exact revision for a
+   delegated child.
+4. Build the private input: strip kernel-only keys, drop `skill_bindings`
+   unless the pinned planner loads skills, resolve context resources and freeze
+   conversation collections for contextual definitions, attach the usage
+   marker (`production`, `evaluation_subject`, `evaluation_judge`) and
+   configuration id.
+5. Store the input object (`put_input`) and bind it by digest.
+6. Issue the Run principal and delegated grant (`run_grants.issue_run_grant`):
+   tools and integrations from the requester's primary Skill (or `*`),
+   knowledge-base versions, budget from the frozen policy. Delegated children
+   get depth `parent + 1` and a grant narrowed to the parent's.
+7. Submit `CreateRun` v3 (with the admission cap).
+
+Physical model concurrency is a separate budget: `PHYSICAL_GLOBAL_CONCURRENCY`,
+`PHYSICAL_USER_CONCURRENCY`, `PHYSICAL_PROVIDER_CONCURRENCY` (null = no cap,
+occupancy still counted) and `PHYSICAL_BUDGET_POLICY_REVISION`
+(`api/app/composition/physical_budget.py`). The kernel bootstraps the policy;
+the API only verifies it. Model sends reserve and settle occupancy in the
+caller's transaction (`infrastructure/execution/budget_dispatch.py`,
+`ordinary_budget_dispatch.py`; direct non-Run requests use
+`direct_physical_dispatch.py`). Details: [inference](inference.md).
+
+Run token cap (`api/app/domain/execution/run_budget.py`): `RunUsageAccrued` is
+the only source of `usage_total`. The v3 planner stops requesting model calls
+once usage exceeds the effective cap (`run_token_cap`, default 2,000,000, or a
+delegated child's frozen cap), so it overruns by at most one round. A model
+call with no provider usage is charged a conservative estimate.
+
+## External effects
+
+An external side effect (an MCP write, a remediation) is journaled inside the
+Run stream, not as a separate lifecycle (`api/app/domain/execution/effect.py`,
+`api/app/application/execution/effect_service.py`):
+
+1. `PrepareEffectOperation` records an `EffectOperationSpec` (operation and
+   invocation ids, provider identity and registered locator, contract,
+   arguments and target digests, idempotency key, capability, deadlines).
+2. `StartEffectDispatch` binds the send to the current lease proof.
+3. The send's observation is recorded (`RecordEffectObservation`):
+   `applied`, `not_applied`, `pending` (an MCP Task still running) or
+   `unknown`.
+
+Effect states: `prepared`, `sending`, `pending`, `unknown`, `applied`,
+`not_applied`. Capabilities (`native_safe`, `dedupe_resolve`, `dedupe_only`,
+`resolve_only`, `manual_only`) decide what recovery may do. While an outcome is
+unknown the Run waits in `external_outcome_unknown` (or
+`result_material_missing` when applied but the result is missing) and cannot
+retry the Run. A retried Activity first reads its journal (`recover`) and never
+sends twice.
+
+`EffectReconciler` (`effect_reconciler.py`, maintenance loop `execution-effects`)
+processes `execution_effect_requests`: provider queries, evidence-backed manual
+resolutions (`ResolveActivityOutcome`, `SupplyActivityResult`) and
+`AbandonEffectResolution`. Requests re-check the actor's authority before
+reading evidence. When no unresolved operation remains the Run resumes. API:
+`GET /api/execution-runs/{run_id}/effects`,
+`GET .../effects/{operation_id}`, `POST .../effects/{operation_id}/queries`,
+`.../resolutions`, `.../abandon`, `GET .../effects/{operation_id}/requests/{request_id}`.
+
+## Run plans
+
+`plan_write` / `plan_update` produce content-addressed `RunPlan` versions
+(`api/app/domain/execution/run_plan.py`; up to 64 items, statuses `pending`,
+`in_progress`, `done`, `blocked`, `skipped`). The tool stores the version in
+`execution_run_plans` (keyed by digest, immutable) before returning; the
+planner then records `RecordPlanVersion` -> `PlanVersionProduced`, which sets
+`RunState.plan_head`. With `plan_required` (Agent policy) and more than
+`plan_threshold_rounds` (6) allowed rounds, a round taken while no plan is
+recorded exposes only `plan_write` and read-only tools (the gate turns itself
+off, with a public note, if `plan_write` is not in the roster).
+`GET /api/execution-runs/{run_id}/plan` reads the current plan.
+
+## Delegation
+
+`agent_delegate` (policy `DELEGATION_INTERACTIVE`, Activity `child_run.start`)
+starts a child Agent Run (`activities/child_run.py`):
+
+- The child is admitted with the parent's exact definition pin and policy
+  snapshot, the parent's requester, depth `parent + 1` (bounded by
+  `delegation.max_depth`, default 1, max 2) and a grant narrowed to the
+  parent's. `max_fanout` (default 4, max 16) bounds the parent's active
+  children, checked when the child is admitted.
+- The child sees only the brief, explicit context source handles and the
+  parent's binding subset; its result returns as the delegate call's tool
+  result.
+- Budget: the child's token cap is `budget_fraction` (default
+  `default_budget_fraction` 0.25) of the parent's remaining tokens; the
+  fractions a Run commits sum to at most 1 (`DELEGATION_BUDGET_INVALID`).
+  The child's `usage_total` is charged to the parent.
+- Facts: `DelegationStarted`, `DelegationCompleted`, `DelegationFailed`;
+  projected into `execution_delegations`
+  (`GET /api/execution-runs/{run_id}/delegations`).
+- Cascade (`delegation_cascade.py`): a cancelled parent cancels every child
+  whose delegation is `started` or `unknown` (`CancelRun(parent_cancelled)`)
+  after revoking its grant; a revoked parent grant revokes the children's
+  grants. The projector writes cascade rows to the outbox in its transaction;
+  the dispatcher delivers them at least once with deterministic command ids.
+
+Automation Runs use the same Activity to start a linked child Run described by
+their input.
+
+## Streaming
+
+Progress is display-only telemetry and never enters the event stream
+(`api/app/application/execution/progress.py`). Handlers call
+`context.report_progress`; `PostgresActivityProgressSink` writes sanitized rows
+to `execution_public_events` with deterministic ids. Kinds: `step`, `message`,
+`text_delta`, `stream_reset`, `tool_calls_started`.
+
+`model.call` always streams. Text is published in `text_delta` slices of at
+most 4,096 characters with a per-Activity `seq`; tool-call deltas are never
+published. A transport retry after the first chunk emits `stream_reset` and
+restarts `seq` at 0. Reasoning text is published (phase `reasoning_summary`)
+only when the Agent policy enables `stream_reasoning_summary`. The formal
+result is the settled `CompleteActivity`; if delivered deltas diverge from it,
+the result wins and `opencitadel.model_call.stream_result_mismatch` counts it.
+A stream is bounded at 1 MiB.
+
+## Context compiler, compaction and checkpoints
+
+For contextual definitions (`context.prepare` in the manifest), the model input
+is compiled deterministically (`api/app/application/execution/context_compiler.py`)
+under the definition's attested `ContextPolicy`
+(`api/app/domain/runtime_policy/context.py`: `max_input_tokens` 32,768,
+`main_output_tokens` 4,096, `summary_output_tokens` 1,024, `selected_sources`
+128, `recent_units` 4, `read_bytes` 64 KiB, `prepare_bytes` 8 MiB,
+`compactions_per_round` 2 (4 for v2+ agent/ask), `compactions_per_run` 128).
+
+- Order is append-only across rounds: platform instructions (and the deferred
+  tool catalog), the Run plan and loaded skills, earlier conversation, task
+  evidence, the current task, then this Run's rounds. Only kernel-held texts at
+  the top (plan, catalog, loaded skills) may change in place, which keeps
+  provider prefix caches stable.
+- Untrusted originals (tool and child results, retrieval, memory,
+  attachments) are fenced; a summary drawing on any of them is fenced as well.
+- When the selection does not fit, `context.compact` summarizes chunks;
+  summaries carry their exact original closure. The model can page originals
+  back with `context_read_source` using Run-independent handles.
+- Completed summaries are published as context checkpoints
+  (`execution_context_checkpoints`, `execution_context_checkpoint_heads`) only
+  from formal compact completions; a stale writer cannot replace a head.
+
+## Projections and public events
+
+`PostgresFormalProjector` derives every formal read model solely from
+`execution_events`, per owner scope, behind `execution_projector_checkpoints`
+and `execution_scope_head`: `execution_run_projection` (status, decision due
+time), `execution_activity_projection`, `execution_approval_projection`,
+`execution_resource_build_projection`, `execution_public_events`,
+`execution_tool_exposure`, `execution_delegations`. It also writes the
+approval-notice, escalation and cascade outbox rows and exports GenAI spans
+when OpenTelemetry is enabled.
+
+A scope whose projection fails 3 times in a row is quarantined in
+`execution_poisoned_scopes`; the pass continues with other scopes.
+
+Public events are read with HMAC-signed opaque cursors
+(`PublicEventCursor`; `PUBLIC_CURSOR_SECRET`, falling back to a value derived
+from `API_KEY_SECRET`):
+
+- `GET /api/execution-runs/{run_id}/events?after=<cursor>`
+- `GET /api/execution-runs/{run_id}/events/stream` (SSE; resume with
+  `Last-Event-ID` or `after`; event name `execution`; a `refresh` event with a
+  code ends the stream when the view expired, is rebuilding or access was
+  revoked).
+
+The richer execution view (`/api/execution-runs`, `/view`, `/steps`,
+`/timeline`, `/tools`, content and citation reads) is described in
+[execution analysis](execution-analysis.md).
+
+## Recovery
+
+- Administrators request a scope rebuild with `POST /api/admin/execution/recover`
+  (`scope_key` `user:<id>` or `team:<id>`, reason; audited) and read state with
+  `GET /api/admin/execution/projection-status`.
+- `PostgresRecoveryWorker` (loop `execution-recovery`) runs
+  `rebuild_verified_scope()`: mark the scope rebuilding, rebuild projections
+  from events, verify decision inputs (`recover_scope`), clear the mark, and
+  audit the result. While a scope is rebuilding, Activity claims for it are
+  deferred (`RunContextUnavailableError`) instead of failing.
+- Poisoned Runs and scopes stay excluded until recovered.
+
+## Retention and garbage collection
+
+| What | Setting (default) | Mechanism |
+|------|-------------------|-----------|
+| settled inbox rows | `EXECUTION_INBOX_RETENTION_DAYS` (7) | scheduler leader tick, `ExecutionQueueRetentionService` |
+| dead-lettered inbox rows | `EXECUTION_INBOX_DEAD_LETTER_RETENTION_DAYS` (30) | same |
+| outbox rows | `EXECUTION_OUTBOX_RETENTION_DAYS` (7) | same |
+| timers | `EXECUTION_TIMER_RETENTION_DAYS` (30) | same |
+| terminal Activity rows | `EXECUTION_ACTIVITY_RETENTION_DAYS` (30), only after the Run is terminal | same |
+| batch size | `EXECUTION_QUEUE_PURGE_BATCH_SIZE` (500) | 0 days disables a queue's purge |
+| private objects (`execution/inputs`, `results`, `context_documents`, `context_sources`) | `EXECUTION_OBJECT_RETENTION_DAYS` (30), `EXECUTION_OBJECT_ORPHAN_HOURS` (24), `EXECUTION_OBJECT_GC_BATCH_SIZE` (100) | `ExecutionObjectGC`; retained sessions, pins and unresolved effects override age |
+
+Events are never deleted by these jobs. Execution view caches are cleaned by
+the `execution-view-cache` loop.
+
+## Execution definitions
+
+A `DefinitionManifest` (`api/app/domain/execution/definition.py`) is the
+code-owned meaning of a Run: family, `definition_version`, planner and context
+compiler versions, context protocol version, the exact handler versions it may
+request, supported command/event schema ranges, the build artifact digest and,
+for contextual definitions, an attested `ContextPolicy`. Its digest becomes the
+Run's `DefinitionPin`, frozen in `RunCreated`; every `RequestActivity` carries
+the definition digest and handler version.
+
+Code definitions (`api/app/composition/execution_definitions.py`):
+
+| Family | Versions |
+|--------|----------|
+| agent | v1 (legacy rounds), v2 (+ `context.prepare`/`context.compact`), v3 (round batches, delegation, `context.v3`), v4 (+ `tool.preview`), v5 (+ `safety.classify`) |
+| ask | v1, v2 (contextual), v3 (`context.v3`) |
+| kb_ingest, automation, patrol, remediation | v1 |
+
+Migration is by pinning, not rewriting: a running Run keeps its exact pin until
+it ends; only new admissions take the family head. Initial heads are the
+highest local version; existing heads are never moved by a deploy. Each kernel
+publishes its capabilities (`execution_worker_capabilities`) and the decision,
+inbox and Activity sources only offer work whose definition, schemas and
+handlers the local process supports; anything else waits
+(`DefinitionUnavailable`) rather than failing. Administrators move heads or
+retire versions through requests processed by the `execution-definitions`
+loop (admin only, audited in `execution_definition_changes`):
+
+- `GET /api/admin/execution-definitions`, `GET /api/admin/execution-workers`
+- `POST /api/admin/execution-definitions/{family}/head`
+- `POST /api/admin/execution-definitions/{family}/{version}/retire`
+- `GET /api/admin/execution-definition-requests/{request_id}`
+- `GET /api/execution-runs/{run_id}/definition-availability`
+
+## Key tables
+
+| Table | Role |
+|-------|------|
+| `execution_events` | append-only hash-chained events |
+| `execution_stream_owners` | stream -> owner scope |
+| `execution_snapshots` | disposable replay snapshots |
+| `execution_command_inbox` | command idempotency, admission reservation, dead letters |
+| `execution_outbox` | per-event and destination deliveries |
+| `execution_scheduled_commands` | durable timers |
+| `execution_activity_tasks` | Activity requests, leases, `decision_payload` |
+| `execution_run_projection`, `execution_activity_projection`, `execution_approval_projection`, `execution_resource_build_projection` | formal projections |
+| `execution_public_events` | sanitized public feed (formal events + progress) |
+| `execution_projector_checkpoints`, `execution_scope_head` | projector positions |
+| `execution_poisoned_runs`, `execution_poisoned_scopes`, `execution_recovery_requests` | quarantine and recovery |
+| `execution_approval_audit_outbox` | approval decisions to the signed audit chain |
+| `execution_run_principals`, `execution_delegated_grants` | Run identity and grant |
+| `execution_delegations`, `execution_run_plans`, `execution_tool_exposure` | delegation, plan and exposure records |
+| `execution_mcp_input_requests` | MCP elicitation requests |
+| `execution_effect_operations`, `execution_effect_receipts`, `execution_effect_requests` | effect journal and reconciliation |
+| `execution_context_checkpoints`, `execution_context_checkpoint_heads`, `execution_context_summary_proposals` | context checkpoints |
+| `execution_definitions`, `execution_definition_heads`, `execution_worker_capabilities`, `execution_definition_changes`, `execution_definition_admissions` | execution definitions |
+
+Tables are created by `api/alembic/versions/` and protected by tenant RLS.
+
+## Configuration
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `EXECUTION_ACTIVITY_BATCH_SIZE` | 100 | batch size of each control-plane lane |
+| `EXECUTION_ACTIVITY_MAX_CONCURRENCY` | 8 | concurrent Activity claims per process; keep <= `POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW` |
+| `EXECUTION_IDLE_POLL_SECONDS` | 1.0 | idle wait / Redis block time |
+| `EXECUTION_ACTIVITY_MAX_CLAIM_ATTEMPTS` | 5 | Activity dead-letter threshold |
+| `EXECUTION_INBOX_MAX_CLAIM_ATTEMPTS` | 10 | inbox dead-letter threshold |
+| `EXECUTION_MAX_ACTIVE_RUNS_PER_SCOPE` | 200 | active root Runs per owner scope (0 = unlimited) |
+| `EXECUTION_KERNEL_METRICS_PORT` | 9108 | metrics port (0 = off) |
+| `EXECUTION_KERNEL_HEALTH_FILE` | `/tmp/opencitadel-execution-kernel.health` | liveness marker |
+| `OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS` | 90 | shutdown drain window |
+| retention settings | see above | queue and object GC |
+
+Per-Run behaviour (rounds, retries, parallelism, timeouts, token cap,
+delegation, approval quorum and expiry) comes from the frozen Execution Policy
+snapshot, not from deployment settings; see [governance](governance.md).
+
+## Operational notes
+
+- Run several kernel replicas for throughput; correctness relies on PostgreSQL
+  locks, leases and idempotent commands, not on a single leader (the scheduler
+  uses a lease for its leader tick).
+- A deploy that removes a definition version still pinned by live Runs leaves
+  them waiting; retire versions only after their Runs ended.
+- A stuck Run is usually `waiting` on an approval, an unresolved effect
+  (`/effects`) or a retry timer; check the public events and the effect
+  operations before cancelling.
+- `execution_events` must never be edited by hand: the hash chain check will
+  quarantine the scope.

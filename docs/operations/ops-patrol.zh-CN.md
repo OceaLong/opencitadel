@@ -1,45 +1,66 @@
+# Ops Patrol 运维手册
+
 [English](ops-patrol.md)
 
-# Ops Patrol 运维
+本手册覆盖 Ops Collector 与可选 Ops Actuator 的部署、在平台上的注册、巡检的开关，以及故障恢复。设计见 [Ops Patrol 架构](../architecture/ops-patrol.zh-CN.md)；首次上手见[教程 06](../tutorials/06-ops-patrol.zh-CN.md)。
 
-Ops Patrol 完全通过统一执行内核运行。采集只读且判定确定；修复是独立、需要正式审批的
-Run。系统不存在 Patrol 私有任务队列，也不存在模型控制的写路径。
+## 组件与前提
 
-## 生产就绪
+| 组件 | 端口 | 交付形式 | 用途 |
+| --- | --- | --- | --- |
+| API + 执行内核 | — | 主栈 | Pack、Run、审批、复检 |
+| `opencitadel-ops-collector` | 8090（`/mcp`） | Compose profile `patrol`、Helm `opsCollector`、Kustomize `deploy/kustomize/ops-collector` | 每次巡检 |
+| `opencitadel-ops-actuator` | 8091（`/mcp`） | Compose profile `actuator`、Helm `opsActuator`、Kustomize `deploy/kustomize/ops-actuator` | 仅修复 |
 
-- API、执行内核、PostgreSQL、Redis、Migration、对象存储与模型端点均健康。
-- `AUDIT_SIGNING_KEY` 唯一且由 Secret 系统管理。
-- Collector 与 Actuator 使用不同的 ServiceAccount 和 NetworkPolicy。
-- 每个 Namespace、Workload、Query 与探针目标均已注册。
-- Fixture Replay 保持关闭。
-- 启用调度前，至少一个已验证 Pack 的手动 Patrol Run 成功。
+生产启用巡检前：
 
-## 安全边界
+- 迁移已执行，API 和执行内核健康（见[部署](deployment.zh-CN.md)）。
+- 已设置 `AUDIT_SIGNING_KEY` 并按机密管理（证据 HMAC 用它）；可选配置 Ed25519 证据签名密钥（Helm `evidenceSigning`）。
+- Collector 与 Actuator 使用不同的 token、ServiceAccount 和 NetworkPolicy。
+- Pack 需要的每个命名空间、workload、Prometheus 查询、HTTP/TLS 探针、备份状态 URL 和依赖都已在 Collector 中登记。
+- 未设置 `PATROL_FIXTURE_REPLAY_ENABLED`（`ENV=production` 时无论如何都会拒绝重放）。
 
-Collector 固定暴露九个工具：能力发现、Kubernetes Workload/Event/Log，以及注册的
-Prometheus、HTTP、TLS、备份和依赖探针。它没有 Shell、Browser、Mutation API、
-Raw URL 或 Raw PromQL 输入。所有返回字符串都视为不可信数据；服务端验证封闭 Schema
-并自行执行确定性断言。
+## 部署
 
-可选 Actuator 只为白名单 Deployment/StatefulSet 暴露注册的 Restart、Scale 与
-Rollback 操作，且绝不暴露给模型。`remediation` Run 必须先持久化审批，
-`remediation.execute` Activity 才能调用 Actuator。
-
-两种部署均使用非 Root、只读 Root Filesystem、Capability Drop、受限 `/tmp` 和内部监听；Kubernetes 清单显式设置 `RuntimeDefault` Seccomp 与 ClusterIP，Compose 设置 `no-new-privileges` 且不发布宿主端口。
-
-## 部署 Collector 与 Actuator
-
-Compose 可验证 Transport 与非 Kubernetes 探针：
+### Docker Compose
 
 ```bash
 docker compose --profile patrol up -d --build opencitadel-ops-collector
-docker compose --profile actuator up -d --build opencitadel-ops-actuator
+docker compose --profile actuator up -d --build opencitadel-ops-actuator   # 仅修复需要
 ```
 
-新的 Compose 安装通过 `make configure` 自动生成强且独立的 `OPS_COLLECTOR_TOKEN` / `OPS_ACTUATOR_TOKEN`，将保存的值填入集成加密 Headers 的对应 `Authorization: Bearer <token>`。Helm 自动生成并复用按角色划分的 Token Secret，`opsCollector.token` / `opsActuator.token` 继续支持显式覆盖；Kustomize Base 的 Secret 默认空，必须填充。Compose Actuator 未注入 Workload 白名单，只支持传输/认证检查。
+`make configure`（以及 `scripts/quickstart.sh`）在全新安装时于 `.env` 生成互不相同的 `OPS_COLLECTOR_TOKEN` 和 `OPS_ACTUATOR_TOKEN`，之后保持不变。`bash scripts/quickstart.sh --demo` 会追加 `local`、`patrol`、`demo` profile 并执行 `python -m app.seed_demo`（见[教程 06](../tutorials/06-ops-patrol.zh-CN.md)）。
 
-Compose 不挂载宿主 Kubernetes 凭证。真实集群检查必须通过 Helm 或 Kustomize 使用专用
-ServiceAccount。
+Compose 服务传入的配置（`docker-compose.yml`）：
+
+| 服务 | 环境变量 | 说明 |
+| --- | --- | --- |
+| Collector | `OPS_COLLECTOR_TARGET_REF`（默认 `opencitadel-local`）、`OPS_COLLECTOR_ALLOWED_NAMESPACES`、`OPS_COLLECTOR_TOKEN`、`OPS_COLLECTOR_HTTP_PROBES`、`OPS_COLLECTOR_DEPENDENCIES` | 默认探针：`primary-endpoint` → `http://opencitadel-api:8000/api/status`，`demo-console` → `http://ops-console:9099/health`；依赖 `primary-dependencies`（postgres:5432）和 `demo-console-tcp`（ops-console:9099）。不挂载 kubeconfig，Kubernetes 探针会失败。加入 `opencitadel-ops-network` 和 `opencitadel-network`。 |
+| Actuator | `OPS_ACTUATOR_TARGET_REF`、`OPS_ACTUATOR_ALLOWED_NAMESPACES`、`OPS_ACTUATOR_TOKEN` | 无 workload 登记、无 kubeconfig：只能验证传输和认证。只加入 `opencitadel-ops-network`。 |
+
+两者都以 UID 10001 运行，根文件系统只读，丢弃全部 capability，`no-new-privileges`，`/tmp` 为 32 MiB tmpfs，不映射宿主端口。
+
+### Helm
+
+取值（`deploy/helm/opencitadel/values.yaml`）：
+
+| 键 | 默认 | 渲染结果 |
+| --- | --- | --- |
+| `opsCollector.enabled` | `false` | Deployment、Service、Secret、RBAC、NetworkPolicy |
+| `opsCollector.targetRef` | `opencitadel-local` | `OPS_COLLECTOR_TARGET_REF` |
+| `opsCollector.allowedNamespaces` | `[opencitadel]` | `OPS_COLLECTOR_ALLOWED_NAMESPACES`；每个命名空间一套只读 Role/RoleBinding |
+| `opsCollector.allowedWorkloads` | `{}` | `OPS_COLLECTOR_ALLOWED_WORKLOADS` |
+| `opsCollector.registeredPrometheusQueries` / `registeredHttpProbes` / `registeredCertificateProbes` / `registeredBackups` / `registeredDependencies` | `{}` | `OPS_COLLECTOR_PROMETHEUS_QUERIES` / `_HTTP_PROBES` / `_CERTIFICATE_PROBES` / `_BACKUPS` / `_DEPENDENCIES` |
+| `opsCollector.token` | `""`（首次生成，≥ 32 字符，升级时保留） | Secret 键 `OPS_COLLECTOR_TOKEN` |
+| `opsActuator.enabled` | `false` | Deployment、Service、Secret、RBAC、NetworkPolicy |
+| `opsActuator.targetRef` | `opencitadel-local` | `OPS_ACTUATOR_TARGET_REF` |
+| `opsActuator.allowedNamespaces` | `[opencitadel]` | `OPS_ACTUATOR_ALLOWED_NAMESPACES`；每个命名空间一套写 Role |
+| `opsActuator.allowedWorkloads` | `{}` | `OPS_ACTUATOR_ALLOWED_WORKLOADS` |
+| `opsActuator.token` | `""`（自动生成） | Secret 键 `OPS_ACTUATOR_TOKEN` |
+| `existingSecrets.opsCollector` / `existingSecrets.opsActuator` | `""` | 用自有 Secret 代替生成的 Secret |
+| `*.serviceAccount.create` / `.name` | `true` / `""` | 使用自有 ServiceAccount |
+
+`OPS_ACTUATOR_JOURNAL_NAMESPACE` 取 Pod 所在命名空间（downward API）。
 
 ```bash
 helm upgrade --install opencitadel deploy/helm/opencitadel \
@@ -49,128 +70,156 @@ helm upgrade --install opencitadel deploy/helm/opencitadel \
   --set opsCollector.targetRef=cluster-a \
   --set-json 'opsCollector.allowedNamespaces=["opencitadel"]'
 
-# 只有需要审批修复时才启用。
+# 仅在需要审批修复时：
 helm upgrade opencitadel deploy/helm/opencitadel \
   --namespace opencitadel --values values.production.yaml \
   --set opsActuator.enabled=true \
   --set opsActuator.targetRef=cluster-a \
-  --set-json 'opsActuator.allowedNamespaces=["opencitadel"]' \
   --set-json 'opsActuator.allowedWorkloads={"opencitadel":{"opencitadel-api":{"kind":"deployment","min_replicas":2,"max_replicas":10}}}'
 ```
 
-Kustomize 验证：
+登记表在 values 文件里写原生 YAML；完整示例见 [ops-collector/README.zh-CN.md](../../ops-collector/README.zh-CN.md#配置)。
+
+### Kustomize
 
 ```bash
 kubectl kustomize deploy/kustomize/ops-collector >/dev/null
 kubectl kustomize deploy/kustomize/ops-actuator >/dev/null
 ```
 
-应用 Base 前必须 Patch 镜像 Tag、Target Ref、白名单、注册目标 Map、Namespace、资源
-限制与精确 Egress。Collector Ingress 只允许 API/执行内核访问 8090；Actuator Ingress
-只允许 API/执行内核访问 8091。默认 Collector Egress 放行 DNS 以及任意目标的 443/5432/6379/9000/9090，Actuator 放行 DNS 以及任意目标的 443/6443；这些端口规则未限定 IP/Selector。应按真实 API Endpoint 和已注册探针收紧；Collector 默认未放行 8000/8090/8080 或 6443，内网 HTTP 探针和 DNAT 后的 API 端口可能需要调整。注册表与 RBAC 仍是应用/资源权限边界。
+两个 base 的目标命名空间都是 `opencitadel`，镜像为 `opencitadel-ops-{collector,actuator}:latest`，token Secret（`opencitadel-ops-collector-secret` / `opencitadel-ops-actuator-secret`）为**空**；不提供至少 32 字符的值，进程拒绝启动。`kubectl apply -k` 前需 patch 镜像、`*_TARGET_REF`、白名单和登记表。
 
-## 注册 MCP Server
+## RBAC 与网络边界
 
-在 **设置 → 集成** 中将 Collector 注册为 Streamable HTTP：
+| 身份 | 授权 | 绝不授予 |
+| --- | --- | --- |
+| Collector | 每个允许的命名空间一个 Role：对 `pods`、`pods/log`、`events`、`services`、`persistentvolumeclaims`、`deployments`、`statefulsets`、`daemonsets`、`replicasets`、`jobs`、`cronjobs` 的 `get/list/watch`；ClusterRole：`nodes` 的 `get/list/watch` | 任何写动词、Secret、exec/attach |
+| Actuator（工作负载） | 每个允许的命名空间一个 Role：`deployments`、`statefulsets` 的 `get/list/watch/patch`；`replicasets` 的 `get/list` | create/delete、Secret、exec/attach |
+| Actuator（日志） | 自身命名空间内的 Role：`configmaps` 的 `get/create/update` | `list`、`watch`、`delete`（回执是永久墓碑） |
 
-```text
-http://opencitadel-ops-collector:8090/mcp
+RBAC 限定命名空间；Actuator 的 `allowedWorkloads` 登记表限定具体 workload 和副本范围，未登记目标在任何 Kubernetes 调用前返回 `TARGET_DENIED`。
+
+NetworkPolicy（Helm 与 Kustomize 一致）：
+
+- Collector 入站：只放行 `app.kubernetes.io/component` 为 `api` 或 `execution-kernel` 的 Pod 访问 TCP 8090。出站：kube-dns，加上到任意目的地的 TCP 443、5432、6379、9000、9090。登记探针用到的其他端口（如 8000、8080）需自行添加，并收窄目的地。
+- Actuator 入站：只放行 `api`/`execution-kernel` 访问 TCP 8091。出站：kube-dns 加 TCP 443 和 6443（Service DNAT 前后的 Kubernetes API）。
+- Chart 里执行内核的 NetworkPolicy 放行了到 Collector 8090 的出站，但**没有到 Actuator 8091 的规则**。`remediation.execute` Activity 在内核中运行，所以 `networkPolicy.enabled=true` 时，启用修复前要补一条内核到 `ops-actuator` Pod 8091 的出站规则。
+
+平台自身的出站策略也要放行内部主机名：把 Collector、Actuator 的 Service 主机名加入 `OUTBOUND_PRIVATE_HOST_ALLOWLIST`（Helm 用 `env.OUTBOUND_PRIVATE_HOST_ALLOWLIST`），并保证 `OUTBOUND_ALLOWED_PORTS` 含 8090/8091（默认 `80,443,8080,8443,8090,8091,11434`）。
+
+## 注册 MCP 服务器
+
+两者都需要管理员注册，因为工具策略和 global 可见性只有管理员能设置。使用集成 API（`POST /api/integrations/mcp-servers`）或 **设置 → 集成**。
+
+Collector（Pack 属主能看到的任意可见性均可，global 最省事）：
+
+```json
+{
+  "name": "ops-collector",
+  "transport": "streamable_http",
+  "url": "http://opencitadel-ops-collector:8090/mcp",
+  "enabled": true,
+  "visibility": "global",
+  "headers": {"Authorization": "Bearer <OPS_COLLECTOR_TOKEN>"},
+  "tool_policies": {
+    "get_capabilities":     {"capability": "integration_read", "effect": "read_only", "idempotency": "safe", "approval": "never", "concurrency_group": "ops-patrol"},
+    "k8s_workload_summary": {"capability": "integration_read", "effect": "read_only", "idempotency": "safe", "approval": "never", "concurrency_group": "ops-patrol"}
+  }
+}
 ```
 
-为每个 Collector 工具持久化保守 Tool Policy：
-`capability=integration_read`、`effect=read_only`、`idempotency=safe`、
-`approval=never`。缺少 Policy、Server 被禁用、能力发现失败、Schema Hash 漂移或缺少
-必需工具时，Pack 验证都会 Fail Closed。
+对 `k8s_recent_events`、`k8s_pod_logs`、`prom_query`、`http_probe`、`certificate_status`、`backup_status`、`dependency_status` 重复同样的策略。只要 `get_capabilities` 或任一启用探针缺少策略或策略不同，Pack 验证就失败。
 
-启用修复时，以精确名称 `ops-actuator` 注册 Actuator：
+Actuator：名字必须恰为 `ops-actuator`，可见性必须为 `global`（修复服务按名字、不带工作区 scope 查找），URL `http://opencitadel-ops-actuator:8091/mcp`，带它自己的 bearer 头。不要把 Actuator 工具加进任何 Agent Skill 或模型工具目录；只有后端会调用它们。
 
-```text
-http://opencitadel-ops-actuator:8091/mcp
-```
+## Operations Policy 开关
 
-Actuator 工具只能由修复 Activity 调用；不得加入 Agent Skill 或模型工具目录。
+管理员在 **设置 → 运行时策略 → Operations** 中修改（每次保存激活一个新修订版；对应 API 为 `POST /api/runtime-policies/operations/revisions`）：
 
-## 启用与验证
+| 键 | 取值 | 默认 | 作用 |
+| --- | --- | --- | --- |
+| `patrol.admission` | `accepting`、`paused` | `accepting` | `paused` 拒绝新的手动和定时 Run（`admissionPaused`）；历史仍可读 |
+| `patrol.remediation` | `disabled`、`propose_only`、`enabled` | `disabled` | `disabled` 拒绝提案；`propose_only` 允许提案但拒绝执行；`enabled` 审批后执行 |
+| `patrol_retention.*` | 见[架构](../architecture/ops-patrol.zh-CN.md#保留期) | 30/30/7 天，批量 100 | 保留期清理 |
+| `kill_switch` | Run id / 工具 | — | 命中的修复 Run 或其巡检执行 Run 永远到不了 Actuator |
 
-1. 确认 Migration、API 与执行内核健康。
-2. 部署并限制 Collector。
-3. 注册 Collector 并持久化全部只读 Tool Policy。
-4. 在运行时设置中确认 `patrol_policy.admission=accepting`。
-5. 在部署层保持生产 Fixture Replay 关闭。
-6. 创建、验证并激活 Pack。
-7. 手动运行并检查结果与证据。
-8. 只有手动 Run 成功后才启用 Schedule。
-9. 可选：部署/注册 Actuator，并设 `patrol_policy.remediation=enabled`。
-10. 完成一次提案、审批、执行与验证闭环。
+## 启用清单
 
-Pack 变更会生成新版本，必须重新验证和激活。Scheduled Admission、Patrol 执行、修复
-审批与复核都生成正式 Run。
+1. 部署 Collector，提供 token，确认 Pod 就绪。
+2. 把它的主机名加入 `OUTBOUND_PRIVATE_HOST_ALLOWLIST`；注册并配齐 9 条工具策略。
+3. 确认 `patrol.admission=accepting`。
+4. 创建 Pack（UI **Ops Patrol → 创建巡检** 或 `POST /api/patrol-packs`）；当前版本必须通过验证并激活。
+5. 手动触发一次 Run，检查结果和证据 ZIP。
+6. 之后再开启 Pack 定时。
+7. 可选修复：用最小的 `allowedWorkloads` 部署 Actuator，补上内核出站规则，以 global 注册 `ops-actuator`，先设 `patrol.remediation=propose_only` 审一条提案，再改为 `enabled`。
 
-## 修复结果待核验
+## 证据校验
 
-Actuator 响应丢失时保留原 `rem:{id}`、operation ID、payload digest 与 target UID，
-通过工作台的原操作查询调用 `get_operation`；当前副本数相同不是执行证据。
-先修复 journal 权限或存储故障，再允许新的物理写；目标标记缺失或目标被重建时仍保持 unknown。
+下载的 `patrol-{run_id}.zip` 包含会话证据文件、`patrol/*.json`、`patrol/report.md`、`manifest.json`、`signing-keys.json`、`signatures.json` 和 `chain-signature.txt`。离线校验：
 
-工作台在刷新/登录后保留查询历史，并提供经授权、有证据的人工结算。已 applied 但缺所需完整结果时等待材料。
-确认 not_applied 后原操作终结；新尝试必须重新提案、创建新 Invocation 并审批。
-取消或放弃 Run 不证明效果不存在，也不清除计费 hold。备份 Actuator journal namespace 及稳定 provider/caller 身份。
-Prepared/unknown journal 和终态 key tombstone 没有自动删除路径，应规划容量与 namespace 配额。
-详见 [Actuator 契约](../../ops-actuator/README.zh-CN.md) 与
-[执行恢复指标](deployment.zh-CN.md#执行异常与校验恢复)。
+1. 对 `manifest.json.file_hashes` 中每个成员重算 SHA-256。
+2. 用 `manifest.signing_key_id` 对应的 `AUDIT_SIGNING_KEY` 计算 `HMAC-SHA256(密钥, manifest.json 原始字节)`，与 `chain-signature.txt` / `signatures.json` 比对。
+3. 若 `signatures.json` 含 Ed25519 签名，用 `signing-keys.json` 中、且你信任的公钥验证。
 
-## 验证命令
+不要把 HMAC 密钥发到浏览器或第三方校验工具。
+
+## 备份与恢复
+
+- 从同一恢复点备份 PostgreSQL（Pack、Run、Finding、修复、审计）、对象存储（报告产物、会话证据）、审计与证据签名密钥历史、MCP 服务器配置。
+- 备份 Actuator 日志命名空间：名为 `oca-op-*`（键绑定与回执）、`oca-id-*`（operation id 绑定）、`oca-gate-*`（按目标的闸门）的 ConfigMap。不要修改 `OPS_ACTUATOR_PROVIDER_NAMESPACE`、`OPS_ACTUATOR_TARGET_REF`、`OPS_ACTUATOR_CALLER_AUTHORITY`，它们参与日志名哈希。日志永不删除，需为其增长预留命名空间配额（单个上限 512 KiB）。
+
+在不丢证据的前提下停止新工作：设 `patrol.admission=paused`（必要时 `patrol.remediation=disabled`），暂停受影响的 Pack，修好 Collector 或登记表，重新验证，手动跑一次，再恢复准入和定时。不要为图省事把登记表放宽成任意目的地。
+
+### 结果未知的修复
+
+`unknown` 表示平台无法证明写操作是否发生（响应丢失、回执无效、调用中会话结束）。原操作身份（`rem:{id}`、operation id、payload digest、目标 UID）保持冻结；唯一允许的后续动作是 `get_operation`，由内核对该修复执行 Run 的恢复流程发起（见[执行内核](../architecture/execution-kernel.md)）。当前副本数对得上不算证明。日志读不到时先修 Actuator 的 RBAC/存储；注解丢失或目标被重建的情况保持 `unknown`。`not_applied` 是终态：重试需要新提案和新审批。取消 Run 永远不能证明效果未发生。
+
+### 复检卡住
+
+没有复检 Run 的 `executed` 修复由内核 `patrol-recheck` worker 重试（最多 5 次，带退避）；`POST /api/patrol-remediations/{id}/retry-recheck` 可再强制一次。此时该 Pack 不能有其他活跃 Run。
+
+## 验证
+
+CI（`.github/workflows/ci.yml`）在 `ops-collector/`、`ops-actuator/` 中执行 `uv run pytest -q`（"Ops Collector tests"、"Ops Actuator tests" 两个 job），并跑完整 API 测试。本地：
 
 ```bash
-make test-patrol
-make test-actuator
-helm lint deploy/helm/opencitadel --values values.production.yaml
-helm template opencitadel deploy/helm/opencitadel \
-  --namespace opencitadel --values values.production.yaml \
-  --set opsCollector.enabled=true \
-  --set opsActuator.enabled=true >/dev/null
+make test-patrol        # ops-collector 测试 + 巡检 API 单测
+make test-actuator      # ops-actuator 测试 + 修复相关 API 测试
+helm template opencitadel deploy/helm/opencitadel --namespace opencitadel \
+  --values values.production.yaml \
+  --set opsCollector.enabled=true --set opsActuator.enabled=true >/dev/null
 kubectl kustomize deploy/kustomize/ops-collector >/dev/null
 kubectl kustomize deploy/kustomize/ops-actuator >/dev/null
-docker compose --env-file .env config --quiet
 ```
 
-部署后确认 Collector 能读 Pod，但不能写 Pod 或读 Secret。Actuator 的 Namespaced Role 对 Namespace 内 Deployment/StatefulSet 授予 Patch，而精确 Workload 白名单由服务校验；分别验证 RBAC 跨 Namespace 拒绝、服务对未注册 Workload 的 `TARGET_DENIED`，以及无 Secret 权限。TCP 探针成功后还必须做认证能力发现与真实目标检查。
+`make test-patrol-fixtures`（`scripts/run-patrol-fixtures.sh`）是**仅限本地**的检查：创建一次性 kind 集群并运行 [demo/patrol](../../demo/patrol/README.zh-CN.md) 中的故障夹具，不在 CI 中运行。
 
-破坏性 Fixture Suite 只能通过 `./scripts/run-patrol-fixtures.sh` 运行；脚本管理并删除
-自己的临时 kind 集群，除非显式要求保留。
+部署后用 `kubectl auth can-i --as=system:serviceaccount:<ns>:<sa>` 确认 Collector 没有写动词、读不到 Secret，Actuator 只能 patch 允许命名空间里的 Deployment/StatefulSet。TCP 就绪只说明监听端口已起；要证明认证和登记目标可用，需验证一次 Pack。
 
-## 证据验证
+## 故障排查
 
-下载的 Patrol Evidence ZIP 包含冻结 Pack Snapshot、Run、Check、Finding、Report、
-Evidence Index、Manifest 与 Chain Signature。先验证 `manifest.json` 中每个 Hash，再按
-Manifest 的 Key Id 验证
-`HMAC-SHA256(AUDIT_SIGNING_KEY, manifest 原始字节)`。禁止把签名 Key 发送给浏览器或
-第三方验证服务。
+| 现象 | 检查项 |
+| --- | --- |
+| Collector Pod 启动即退出 | `OPS_*_TOKEN` 为空或不足 32 字符 |
+| `401 {"error":"unauthorized"}` | 集成里的 `Authorization: Bearer` 头与 Secret 不一致 |
+| 注册或调用被出站策略拒绝 | `OUTBOUND_PRIVATE_HOST_ALLOWLIST`、`OUTBOUND_ALLOWED_PORTS` |
+| 验证：`Collector tool policy missing` / `not fixed read-only` | MCP 服务器上的工具策略 |
+| 验证：`output schema hash mismatch` | Collector 镜像改了 envelope schema；更新 Pack 的 `output_schema_hash` |
+| 验证：`namespace outside Pack scope` / `raw probe arguments are forbidden` | Pack 探针参数 |
+| 检查 `error`，错误码 `PROBE_DENIED` / `NAMESPACE_DENIED` | Collector 中 id 未登记或命名空间不在白名单 |
+| 检查 `error`，错误码 `EVIDENCE_INCOMPLETE` | 探针没有返回必需的证据类型 |
+| 检查 `error`，错误码 `UPSTREAM_*`、`AUTH_FAILED`、`TARGET_NOT_FOUND` | 登记目标是否可达、NetworkPolicy 出站 |
+| 定稿时 `collectorCapabilityMismatch` | Collector 以不同清单重新部署；重新验证并激活 |
+| 触发：`runAlreadyActive` / `packNotActive` / `admissionPaused` | 活跃 Run、Pack 状态、Operations Policy |
+| 没有定时 Run | Pack 为 `active` 且 `schedule.enabled`、调度器在运行、时区 |
+| 提案：`actuatorServerMissing` | `ops-actuator` 未以 global 注册或已停用 |
+| 提案：`actionNotAllowed` | Finding 的探针不是 `k8s_*` |
+| 提案：`workloadMissing` | 请求中传 `workload` |
+| 提案：`disabled` / `policyDenied` | `patrol.remediation`、策略等级/法定人数、`PREVIEW_REQUIRED` |
+| Activity `POLICY_DENIED` / `POLICY_DRIFT` / `KILL_SWITCH` | 模式已改为非 `enabled`、策略修订版变化、kill switch |
+| 修复 `failed`，错误码 `CAPABILITY_DRIFT` / `TOOL_PREVIEW_CHANGED` | 审批后 Actuator 重新部署或 workload 变化；重新提案 |
+| Actuator `TARGET_DENIED` / `KIND_MISMATCH` / `REPLICAS_OUT_OF_BOUNDS` | `OPS_ACTUATOR_ALLOWED_WORKLOADS` |
+| Actuator `OPERATION_JOURNAL_UNAVAILABLE` | 日志 Role、命名空间配额、API server 可达性 |
+| 保留期清理不运行 | 调度 leader 租约、`patrol_retention` 取值 |
 
-## 保留与恢复
-
-执行内核 Scheduler 运行有界、带租约的 Retention Tick。产品 Run/Finding 引用可按
-`patrol_retention` 过期，Audit Chain 行始终保留。PostgreSQL、对象存储、签名 Key
-历史与集成配置必须使用同一恢复点备份。
-
-停止新 Patrol 工作时，设置 `patrol_policy.admission=paused` 并暂停相关 Pack，不要删除证据；
-导航与已有 Run 仍保持可读。恢复 Collector 连通性或注册目标后重新验证 Pack，先手动运行，
-再设回 `accepting` 并恢复调度。不得把放宽到 Raw Destination 当作恢复捷径。
-
-## 排障
-
-| 现象               | 检查                                                  |
-| ------------------ | ----------------------------------------------------- |
-| 新 Run 被拒绝      | 全局 `patrol_policy.admission`、Pack 激活状态         |
-| Collector 不可用   | MCP URL、DNS、Service、NetworkPolicy、Readiness       |
-| 能力不匹配         | 镜像/工具 Schema 是否变化；重新验证 Pack              |
-| Target 被拒绝      | Target Ref 与 Namespace/Workload/Endpoint 白名单      |
-| 证据不完整         | 必需类型、SHA-256、过期时间、截断                     |
-| Run 长期排队/运行  | 执行内核健康、PostgreSQL Claim、模型/Collector 可用性 |
-| Scheduled Run 缺失 | Pack 激活、Schedule、Timezone、Scheduler Leader       |
-| Retention 停滞     | 执行内核 Scheduler、Leader Lease、保留限制            |
-| 修复被拒绝         | 审批结果、冻结参数 Hash、能力基线                     |
-| Actuator 失败      | 8091 Policy、Readiness、精确 Workload 白名单          |
-
-日志必须包含 Run、Pack、Session、Check、Request、Target 与 Error Code 标识，但不得包含
-凭证或原始 Authorization Header。
+日志和审计记录带 Run、Pack、会话、检查和修复 id，但从不包含 token 或请求头。

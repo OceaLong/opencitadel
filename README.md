@@ -74,33 +74,30 @@ The first build downloads browser and system dependencies; its duration depends
 on the network and image caches. Subsequent starts reuse the built images.
 
 - Step-by-step: [Self-hosting tutorial](docs/tutorials/01-self-host-10-minutes.md)
-- Production: [Deployment guide](docs/operations/deployment.md)
-- HTTPS & domain: [HTTPS setup](docs/operations/https-domain-setup.md)
+- Production, HTTPS and domains: [Deployment guide](docs/operations/deployment.md)
 
 ## Architecture at a glance
 
-![Runtime architecture](docs/assets/diagrams/runtime-topology.png)
+![Runtime topology](docs/assets/diagrams/overview-runtime-topology.png)
 
 - **Single execution authority**: PostgreSQL events drive every Run; Redis is only a recoverable wake-up hint
 - **Explicit composition**: independent typed `ApiRuntime` / `KernelRuntime` graphs own resources, supervised tasks, and bounded shutdown
 - **Identity-safe client data**: authenticated caches are scoped by `userId + workspaceId` and invalidated before identity changes
 - **Sandbox isolation**: on-demand Docker or Kubernetes sandboxes with browser automation and VNC
-- **Governed write plane**: `ops-collector` (8090) is read-only; `ops-actuator` (8091) accepts exactly three registered write actions, reachable only after human approval — see [Governance plane](docs/architecture/governance-plane.md)
+- **Governed write plane**: `ops-collector` (8090) is read-only; `ops-actuator` (8091) accepts exactly three registered write actions, reachable only after policy evaluation and approval — see [Governance](docs/architecture/governance.md)
 - **Deployment**: Docker Compose (single node) or Helm / Kubernetes (horizontal scale)
 
-Full design: [Architecture overview](docs/architecture/overview.md).
-
-The execution workbench, analysis, comparisons, and exports read pinned evidence cuts. Evaluation Subject/Judge Runs reuse the same kernel. See [Execution analysis](docs/architecture/execution-analysis.md) and [Evaluation control plane](docs/architecture/evaluation-control-plane.md).
+Full design: [Architecture overview](docs/architecture/overview.md). The execution workbench, analysis, comparisons, and exports read pinned evidence cuts; evaluation Subject/Judge Runs reuse the same kernel — see [Execution analysis](docs/architecture/execution-analysis.md) and [Evaluation](docs/architecture/evaluation.md).
 
 ## Documentation map
 
-| Audience             | Start here                                                                                                                                                                                                                                                                                                        |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| First run            | [Self-hosting tutorial](docs/tutorials/01-self-host-10-minutes.md) · [10-minute governance demo loop](docs/tutorials/08-ten-minute-governance-demo.md)                                                                                                                                                            |
-| Ops / DevOps         | [Deployment](docs/operations/deployment.md) · [Ops Patrol](docs/tutorials/06-ops-patrol.md) · [Approved remediation](docs/tutorials/07-approved-remediation.md) · [Patrol operations](docs/operations/ops-patrol.md) · [HTTPS](docs/operations/https-domain-setup.md) · [Helm](deploy/helm/opencitadel/README.md) |
-| Enterprise use cases | [Internal knowledge base](docs/tutorials/02-internal-knowledge-base.md) · [MCP integrations](docs/tutorials/03-mcp-integrations.md) · [Governed Web Operator](docs/tutorials/04-governed-web-operator.md) · [Refund reconciliation & compliance](docs/tutorials/05-refund-reconciliation-compliance.md)           |
-| Platform engineers   | [Docs index](docs/README.md) · [Execution kernel](docs/architecture/execution-kernel.md) · [Security model](docs/architecture/security-model.md) · [Ops Patrol architecture](docs/architecture/ops-patrol.md)                                                                                                     |
-| Contributors         | [Contributing](.github/CONTRIBUTING.md) · [Security](.github/SECURITY.md)                                                                                                                                                                                                                                         |
+| Audience             | Start here |
+| -------------------- | ---------- |
+| First run            | [Self-hosting tutorial](docs/tutorials/01-self-host-10-minutes.md) · [10-minute governance demo](docs/tutorials/07-ten-minute-governance-demo.md) |
+| Ops / DevOps         | [Deployment](docs/operations/deployment.md) · [Observability](docs/operations/observability.md) · [Ops Patrol tutorial](docs/tutorials/06-ops-patrol.md) · [Patrol operations](docs/operations/ops-patrol.md) · [Helm](deploy/helm/opencitadel/README.md) |
+| Enterprise use cases | [Internal knowledge base](docs/tutorials/02-internal-knowledge-base.md) · [MCP integrations](docs/tutorials/03-mcp-integrations.md) · [Governed Web Operator](docs/tutorials/04-governed-web-operator.md) · [Refund reconciliation & compliance](docs/tutorials/05-refund-reconciliation-compliance.md) |
+| Platform engineers   | [Docs index](docs/README.md) · [Execution kernel](docs/architecture/execution-kernel.md) · [Governance](docs/architecture/governance.md) · [Security](docs/architecture/security.md) · [Ops Patrol architecture](docs/architecture/ops-patrol.md) |
+| Contributors         | [Contributing](.github/CONTRIBUTING.md) · [Security policy](.github/SECURITY.md) |
 
 ## Repository layout
 
@@ -133,7 +130,7 @@ cd ui && npm ci && npm run test
 ```
 
 API integration tests require the configured PostgreSQL database; strict mode also requires its supporting services. See the module guide for Docker setup.
-The excluded six current-invocation consumers run in the [acceptance runner](e2e/README.md), after their native evidence is produced and validated; all six must pass without skips.
+The excluded visualization closed-loop test consumes native artifacts from the local full-stack acceptance run (`make acceptance-e2e`, see [e2e/README.md](e2e/README.md)); it is not part of CI.
 
 Module guides: [api/README.md](api/README.md) · [ui/README.md](ui/README.md) · [sandbox/README.md](sandbox/README.md)
 

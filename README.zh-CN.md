@@ -70,34 +70,31 @@ make quickstart
 `make quickstart` 还会构建沙箱镜像，并默认使用内置 MinIO 存储——如需云存储或生产配置，见下方指南。
 首次构建需要下载浏览器和系统依赖，耗时取决于网络和镜像缓存；后续启动复用已构建的镜像。
 
-- 详细步骤：[自托管教程（中文）](docs/tutorials/01-self-host-10-minutes.zh-CN.md)
-- 生产部署：[部署指南](docs/operations/deployment.zh-CN.md)
-- 域名与 HTTPS：[HTTPS 配置](docs/operations/https-domain-setup.zh-CN.md)
+- 详细步骤：[自托管教程](docs/tutorials/01-self-host-10-minutes.zh-CN.md)
+- 生产部署、HTTPS 与域名：[部署指南](docs/operations/deployment.zh-CN.md)
 
 ## 架构概览
 
-![运行架构](docs/assets/diagrams/runtime-topology.png)
+![运行拓扑](docs/assets/diagrams/overview-runtime-topology.png)
 
 - **单一执行事实**：所有 Run 都由 PostgreSQL 事件驱动；Redis 只提供可恢复的唤醒提示
 - **显式装配**：独立强类型 `ApiRuntime` / `KernelRuntime` 对象图持有资源、受监管任务与有界关闭
 - **身份安全客户端数据**：认证缓存按 `userId + workspaceId` 隔离，并在身份变化前失效
 - **沙箱隔离**：Docker 或 Kubernetes 中按需创建沙箱，支持浏览器自动化与 VNC
-- **受治理写平面**：`ops-collector`（8090）只读；`ops-actuator`（8091）仅接受三个注册制写动作，且必须经人工审批后才可达——见[治理平面](docs/architecture/governance-plane.zh-CN.md)
+- **受治理写平面**：`ops-collector`（8090）只读；`ops-actuator`（8091）仅接受三个注册制写动作，必须经策略评估与审批后才可达——见[治理](docs/architecture/governance.zh-CN.md)
 - **部署形态**：Docker Compose（单节点）或 Helm / Kubernetes（水平扩展）
 
-完整设计说明见 [系统架构（中文）](docs/architecture/overview.zh-CN.md)。
-
-执行工作台、分析、比较和导出读取固定证据切面；评测 Subject/Judge 复用同一执行内核。专题说明：[执行分析](docs/architecture/execution-analysis.zh-CN.md) · [评测控制面](docs/architecture/evaluation-control-plane.zh-CN.md)。
+完整设计见[系统架构](docs/architecture/overview.zh-CN.md)。执行工作台、分析、比较和导出读取固定证据切面；评测 Subject/Judge Run 复用同一执行内核——见[执行分析](docs/architecture/execution-analysis.zh-CN.md)与[评测](docs/architecture/evaluation.zh-CN.md)。
 
 ## 文档地图
 
-| 受众          | 推荐阅读                                                                                                                                                                                                                                                                                                                                       |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 首次体验      | [自托管教程](docs/tutorials/01-self-host-10-minutes.zh-CN.md) · [10 分钟治理演示闭环](docs/tutorials/08-ten-minute-governance-demo.zh-CN.md)                                                                                                                                                                                                   |
-| 运维 / DevOps | [生产部署](docs/operations/deployment.zh-CN.md) · [Ops Patrol 教程](docs/tutorials/06-ops-patrol.zh-CN.md) · [已批准的修复教程](docs/tutorials/07-approved-remediation.zh-CN.md) · [Patrol 运维](docs/operations/ops-patrol.zh-CN.md) · [HTTPS](docs/operations/https-domain-setup.zh-CN.md) · [Helm](deploy/helm/opencitadel/README.zh-CN.md) |
-| 企业场景      | [内部知识库](docs/tutorials/02-internal-knowledge-base.zh-CN.md) · [MCP 集成](docs/tutorials/03-mcp-integrations.zh-CN.md) · [受治理 Web Operator](docs/tutorials/04-governed-web-operator.zh-CN.md) · [退款对账与合规](docs/tutorials/05-refund-reconciliation-compliance.zh-CN.md)                                                           |
-| 平台 / 后端   | [文档中心](docs/README.zh-CN.md) · [执行内核](docs/architecture/execution-kernel.zh-CN.md) · [安全模型](docs/architecture/security-model.zh-CN.md) · [Ops Patrol 架构](docs/architecture/ops-patrol.zh-CN.md)                                                                                                                                  |
-| 开源贡献      | [贡献指南](.github/CONTRIBUTING.zh-CN.md) · [安全政策](.github/SECURITY.zh-CN.md)                                                                                                                                                                                                                                                              |
+| 受众          | 推荐阅读 |
+| ------------- | -------- |
+| 首次体验      | [自托管教程](docs/tutorials/01-self-host-10-minutes.zh-CN.md) · [10 分钟治理演示](docs/tutorials/07-ten-minute-governance-demo.zh-CN.md) |
+| 运维 / DevOps | [生产部署](docs/operations/deployment.zh-CN.md) · [可观测性](docs/operations/observability.zh-CN.md) · [Ops Patrol 教程](docs/tutorials/06-ops-patrol.zh-CN.md) · [Patrol 运维](docs/operations/ops-patrol.zh-CN.md) · [Helm](deploy/helm/opencitadel/README.zh-CN.md) |
+| 企业场景      | [内部知识库](docs/tutorials/02-internal-knowledge-base.zh-CN.md) · [MCP 集成](docs/tutorials/03-mcp-integrations.zh-CN.md) · [受治理 Web Operator](docs/tutorials/04-governed-web-operator.zh-CN.md) · [退款对账与合规](docs/tutorials/05-refund-reconciliation-compliance.zh-CN.md) |
+| 平台 / 后端   | [文档中心](docs/README.zh-CN.md) · [执行内核](docs/architecture/execution-kernel.zh-CN.md) · [治理](docs/architecture/governance.zh-CN.md) · [安全](docs/architecture/security.zh-CN.md) · [Ops Patrol 架构](docs/architecture/ops-patrol.zh-CN.md) |
+| 开源贡献      | [贡献指南](.github/CONTRIBUTING.zh-CN.md) · [安全政策](.github/SECURITY.zh-CN.md) |
 
 ## 仓库目录
 
@@ -128,7 +125,7 @@ cd api && uv sync --all-groups && uv run pytest --ignore=tests/app/integration/t
 cd ui && npm ci && npm run test
 ```
 
-排除的六项当次验收消费者由[验收 Runner](e2e/README.zh-CN.md)在原生证据生成并校验后执行，要求六项全部通过且零跳过。
+被排除的可视化闭环测试依赖本地全栈验收（`make acceptance-e2e`，见 [e2e/README.zh-CN.md](e2e/README.zh-CN.md)）产出的原生证据，不在 CI 中运行。
 
 模块说明：[api/README.zh-CN.md](api/README.zh-CN.md) · [ui/README.zh-CN.md](ui/README.zh-CN.md) · [sandbox/README.zh-CN.md](sandbox/README.zh-CN.md)
 

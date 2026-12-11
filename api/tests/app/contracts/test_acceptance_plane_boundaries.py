@@ -10,7 +10,6 @@ import yaml
 REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
 COMPOSE_PATH = REPOSITORY_ROOT / "docker-compose.yml"
 EVIDENCE_SCHEMA_PATH = REPOSITORY_ROOT / "contracts/acceptance-evidence.schema.json"
-CI_WORKFLOW_PATH = REPOSITORY_ROOT / ".github/workflows/ci.yml"
 
 REQUIRED_ACCEPTANCE_IDS = frozenset(f"AC{i:02d}" for i in range(1, 23)) | frozenset(
     {
@@ -130,38 +129,3 @@ def test_evidence_schema_declares_the_complete_acceptance_matrix() -> None:
     declared = schema["$defs"]["requirementId"]["enum"]
     assert len(declared) == len(set(declared))
     assert frozenset(declared) == REQUIRED_ACCEPTANCE_IDS
-
-
-def test_ci_runs_the_disposable_acceptance_plane_and_always_uploads_evidence() -> None:
-    text = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
-    workflow = yaml.safe_load(text)
-    job = workflow["jobs"]["acceptance-e2e"]
-
-    assert "pull_request:" in text
-    assert "branches: [main]" in text
-    assert 1 <= int(job["timeout-minutes"]) <= 45
-    assert "if" not in job
-
-    steps = job["steps"]
-    assert any("actions/setup-node@" in step.get("uses", "") for step in steps)
-    assert any(step.get("with", {}).get("node-version") == "22" for step in steps)
-    assert any("actions/setup-python@" in step.get("uses", "") for step in steps)
-    assert any(step.get("with", {}).get("python-version") == "3.12" for step in steps)
-    assert any("docker/setup-buildx-action@" in step.get("uses", "") for step in steps)
-
-    commands = [str(step.get("run", "")).strip() for step in steps if "run" in step]
-    # uv is pinned once at the workflow level (env.UV_VERSION); the job must
-    # install through that single source instead of a hand-copied literal pin.
-    assert any('pip install "uv==${UV_VERSION}"' in command for command in commands)
-    assert workflow["env"]["UV_VERSION"]
-    assert any("stat -c '%g' /var/run/docker.sock" in command for command in commands)
-    assert any("npm ci" in command for command in commands)
-    assert any("playwright install --with-deps chromium" in command for command in commands)
-    assert commands.count("./scripts/run-acceptance-e2e.sh --disposable") == 1
-    assert "PATROL_E2E" not in "\n".join(commands)
-
-    uploads = [step for step in steps if "actions/upload-artifact@" in step.get("uses", "")]
-    assert len(uploads) == 1
-    assert uploads[0].get("if") == "always()"
-    assert uploads[0]["with"]["path"] == "tmp/acceptance/"
-    assert uploads[0]["with"]["if-no-files-found"] == "error"

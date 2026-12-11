@@ -19,6 +19,7 @@ from app.domain.models.knowledge_version import (
 from app.domain.models.scope import OwnerScope, OwnerScopeType
 from app.main import create_app
 from core.config import DeploymentSettings
+from tests.sharding import pytest_addoption, pytest_collection_modifyitems  # noqa: F401
 
 app = create_app(DeploymentSettings(env="test"))
 

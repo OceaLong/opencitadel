@@ -1,208 +1,176 @@
 # OpenCitadel API and Execution Kernel
 
-[简体中文](README.zh-CN.md)
+[中文](README.zh-CN.md)
 
-The Python backend has three explicit process roles. PostgreSQL execution
-events are the only workflow authority; Redis is a disposable wake-up channel.
+`api/` is the Python 3.12 backend. One code base builds two long-running
+processes — the HTTP **API** and the **execution kernel** — plus the one-shot
+**migrate** job and the Compose-only **sandbox broker**. The processes share
+PostgreSQL, not memory; PostgreSQL execution events are the only workflow
+authority and Redis is a disposable wake-up channel.
 
-| Role             | Entrypoint                                          | Responsibility                                                                                                |
-| ---------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| API              | `app.main` / `run.sh`                               | Authentication, authorization, command admission, projection queries, SSE                                     |
-| Execution kernel | `app.execution_kernel_main` / `execution-kernel.sh` | Inbox, decisions, Activities, timers, outbox, projectors, scheduler, evaluation and comparison/export workers |
-| Migrate          | `app.migrate` / `migrate.sh`                        | Greenfield Alembic schema and typed Runtime Policy seed                                                       |
+Architecture background: [Architecture overview](../docs/architecture/overview.md),
+[Execution kernel](../docs/architecture/execution-kernel.md).
 
-The API never runs Agent or ingestion workflow steps. The execution kernel
-polls durable PostgreSQL work and may also wait on Redis hints. Deleting Redis
-cannot delete an accepted command, Activity, timer, event, or outcome.
+![Backend layers](../docs/assets/diagrams/overview-backend-layers.png)
 
-Migration seeds text extraction and keyword search for knowledge bases on a new
-database. Vector search, reranking, GraphRAG, and OCR start disabled; optional
-models and Execution Policy fields enable them later. Existing policy heads,
-revisions, and Run snapshots remain unchanged on upgrade. See
-[knowledge ingestion](../docs/architecture/knowledge-base-ingestion.md).
+## Layout
 
-## Technology
+| Path | Contents |
+| --- | --- |
+| `app/main.py` | `create_app()` FastAPI factory (API process) |
+| `app/execution_kernel_main.py` | Kernel process: control plane, activity plane, heartbeat, metrics server |
+| `app/execution_kernel_health.py` | `liveness` / `readiness` probe CLI for the kernel |
+| `app/migrate.py` | Alembic `upgrade head` under an advisory lock, then Runtime Policy and execution-definition seeds |
+| `app/seed_demo.py` | Demo data seed (`ProcessRole.SEED`) |
+| `app/eval_gate.py` | Offline evaluation gate CLI (see [`evaluation_gate/README.md`](evaluation_gate/README.md)) |
+| `app/rebuild_execution_projection.py`, `app/rotate_db_signing_secret.py`, `app/migrate_storage.py` | Operator utilities |
+| `app/domain/` | Pure models, execution commands/events/decisions, repository ABCs, ports |
+| `app/application/` | Services, execution orchestration and Activities, evaluation, `ports/` |
+| `app/infrastructure/` | SQLAlchemy models and repositories, execution stores, LLM/sandbox/tool adapters, storage, security |
+| `app/interfaces/` | FastAPI endpoints, middleware, schemas, SSE |
+| `app/composition/` | Manual typed DI: `ApiRuntime`, `KernelRuntime`, `TaskSupervisor`, UoW factory |
+| `core/config.py` | `DeploymentSettings` (all environment variables) |
+| `alembic/versions/` | One linear lineage, `0001greenfield_initial` … `0070delegated_usage_summary` |
+| `scripts/` | CI database role provisioning (`prepare_ci_database.py`) and policy generators |
+| `tests/` | `tests/app/{domain,application,infrastructure,interfaces,composition,contracts,alembic,integration,deploy}` |
+| `evaluation_gate/` | Versioned replay bundle and thresholds for `make eval-gate` |
 
-- Python 3.12, FastAPI, Pydantic 2
-- SQLAlchemy 2 async, Alembic, PostgreSQL 16, pgvector
-- Redis 7 for wake-up hints and cache only
-- OpenAI, Anthropic, and Gemini model adapters
-- MCP, A2A, Playwright, Docker/Kubernetes sandboxes
-- OpenTelemetry and Prometheus
+Layer rules are enforced by import-linter contracts in `pyproject.toml`
+(`uv run lint-imports`); see the overview for the full list.
 
-## Source map
+## Process entry points
 
-![Backend module boundaries](../docs/assets/diagrams/backend-module-map.png)
+| Role | Script | Command |
+| --- | --- | --- |
+| API | `run.sh` | `uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers --timeout-graceful-shutdown ${OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS:-90}` |
+| API (dev, auto-reload) | `dev.sh` | same with `--reload --timeout-graceful-shutdown 0` |
+| Execution kernel | `execution-kernel.sh` | `python -m app.execution_kernel_main` |
+| Migrate | `migrate.sh` | `python -m app.migrate` |
+| Sandbox broker | — | `python -m app.infrastructure.external.sandbox.broker` |
 
-All nondeterministic provider work is an Activity. An invocation identity,
-input digest, timeout, policy snapshot, and call-start state are committed
-before the external call. Completion returns through a typed command. Formal
-Run, Activity, approval, resource-build, and public-event tables are
-rebuildable projections, not alternate state machines.
+The API refuses to start when the database is not at the Alembic head (except
+`ENV=test`; in `development` an unreachable database only logs a warning), so
+run migrate first.
 
-## Composition and transactions
+## Running locally
 
-`app.main:create_app --factory` loads deployment settings once and installs a
-lifespan-owned `ApiRuntime` on `app.state`. `app.execution_kernel_main` builds a
-separate `KernelRuntime`. `TaskSupervisor` owns every background coroutine and
-performs bounded drain; the roles do not share resource instances.
-
-Application mutations call `uow.commit()` explicitly. Context exit without a
-commit always rolls back, including a normal return. Repository methods never
-commit, and Redis publication is a post-commit hint after PostgreSQL succeeds.
-
-Use `/api/health/live` for process liveness and `/api/health/ready` for complete
-runtime readiness. `/api/status` is a dependency diagnostic, not a lifecycle
-probe.
-
-## Security boundaries
-
-Authenticated requests resolve an immutable `AuthorizationContext` and
-`OwnerScope`. Transaction-local PostgreSQL settings drive forced RLS. The
-greenfield deployment provisions separate application, execution-kernel, and
-migration roles; schema ownership is not granted to runtime roles.
-
-- User resources are personal or belong to one team workspace.
-- Auditors are read-only.
-- Administrators manage global resources and platform configuration.
-- Cross-scope lookups fail closed and normally return not found.
-- LLM endpoint secrets use only versioned `fernet_v2` envelopes; integration
-  credentials live in `integration_secrets` under `SECRETS_KEK` (records hold
-  `secret://` references).
-
-## Core HTTP contract
-
-All application routes are under `/api`.
-
-- `/auth/*`, `/teams/*`, `/service-keys/*`: identity and workspaces
-- `/sessions/*`: session CRUD, message command admission, public event replay,
-  VNC and files; `?q=` title/message search, and the soft-delete recycle bin
-  (`GET /sessions/deleted`, `POST /sessions/{id}/delete|restore|purge`)
-- `/execution-runs/*`, `/execution-artifacts/*`, `/execution-sources/*`: workbench, pinned `at`, bounded Step/Timeline/Body pages, events and SSE
-- `/execution-analysis/*`, `/execution-comparisons/*`: captured analysis, timezone preferences, comparison revisions, diff jobs and private CSV/JSON exports
-- `/evaluation/*`: datasets, configuration/rubric/suite, preflight and batches, recorded/isolated environments, scores/reviews and protected archival
-- `/runs/*`, `/approval-batches/*`: formal execution and approval commands
-- `/approvals`: reviewer inbox — `GET /approvals?status=pending` (also
-  `approved`/`rejected`/`cancelled`/`expired`) across Runs
-- `/knowledge-bases/*`: immutable candidate builds and published version
-  bindings, plus the soft-delete recycle bin (`GET /knowledge-bases/deleted`,
-  `DELETE /knowledge-bases/{id}`, `POST /{id}/restore`,
-  `DELETE /{id}/purge`)
-- `/scheduled-jobs/*`, `/patrol-*`: automation, patrol, evidence, remediation;
-  `GET /scheduled-jobs/{id}/runs` returns paginated firing history
-- `/artifacts/*`: workspace artifacts with desensitized share fields
-  (`is_shared`, `share_expires_at`, `share_token_preview`); the full share token
-  is returned only once on create/rotate
-- `/a2a` (inbound, `X-Api-Key`): A2A JSON-RPC — `message/send`,
-  `message/stream`, `tasks/get`, `tasks/cancel`
-- `/capabilities`: platform capability report including `report_pdf`
-- `/inference/endpoints/*`, `/inference/models/*`, `/inference/bindings/*`,
-  `/skills/*`, `/runtime-policies/*`: runtime resources, policy revisions, and inference bindings
-- `/admin/*`: users, usage, audit, governance, compliance; team deletion
-  (`cascade` | `transfer_to_owner`) and user deletion
-  (`anonymize` | `cascade` | `transfer_to_team`) are explicit audited strategies
-
-OpenAPI at `/openapi.json` is the route-level source of truth; A2A discovery also
-has a root-level Well-known entry. SSE feed cursors use the public feed sequence,
-not a formal event position. Workbench historical reads use a separate `PlaybackBoundary`.
-
-Database suites require fresh schema roles and PostgreSQL/Redis. Ordinary tests
-may skip integration cases when dependencies are absent; `make test-api-strict`
-requires them, so skipped tests cannot establish integration success. See the
-[deployment guide](../docs/operations/deployment.md) for role bootstrap.
-
-The Runtime Policy seed tests need PostgreSQL only. Point
-`SQLALCHEMY_DATABASE_URI` at the application role and
-`SQLALCHEMY_MIGRATION_DATABASE_URI` at the migration role in a disposable test
-database: their fixture applies `upgrade head` and truncates the policy tables.
-Database authorization uses `DATABASE_AUTHORIZATION_SIGNING_SECRET`, including
-when it differs from `SESSION_SECRET`. Require the database proof with:
+The simplest path is the full stack from the repository root:
 
 ```bash
-ENV=test OPENCITADEL_REQUIRE_POSTGRES_TESTS=1 uv run pytest -q tests/app/test_migrate_runtime_policy_seed.py
+make quickstart        # generates .env with persistent secrets, builds and starts Compose
 ```
 
-CI and both Make targets exclude only `test_execution_visualization_closed_loop.py`.
-Its six current-invocation consumers run through the [acceptance runner](../e2e/README.md)
-after the native strict report and restoration receipt validate, with zero skips.
-
-For the full local stack, `make quickstart` at the repository root generates
-persistent credentials and uses Compose service defaults. Optional overrides
-are grouped in [`deploy/config/.env.reference`](../deploy/config/.env.reference).
-When running the API on the host, provide reachable host database/Redis/storage
-endpoints; Docker-internal service names are derived only inside Compose.
-
-## Local development
+To run the backend on the host against your own PostgreSQL (pgvector) and Redis:
 
 ```bash
-uv sync --all-groups
-uv run pytest -q --ignore=tests/app/integration/test_execution_visualization_closed_loop.py
-uv run lint-imports
-uv run ruff check --config ../ruff.toml . ../ops-actuator ../ops-collector ../sandbox ../scripts ../demo
+cd api
+uv sync --all-groups               # dev + execution-kernel dependency groups
+# export settings (see table below) or write them to api/.env
+uv run ./migrate.sh                # needs POSTGRES_ADMIN_USER/PASSWORD = migration role
+uv run ./dev.sh                    # API on :8000 with reload
+uv run ./execution-kernel.sh       # in a second terminal
 ```
 
-For host development, configure process environment variables (or `api/.env`)
-and reachable PostgreSQL/Redis/storage endpoints, then run the roles in separate
-terminals. The root Compose `.env` is passed into containers by Compose:
+`DeploymentSettings` reads process environment variables and `api/.env`. The
+root Compose `.env` is only passed to containers by Compose; Docker service
+names such as `opencitadel-postgres` do not resolve on the host.
+
+Database roles must exist before migrating. For a disposable database you can
+reuse the CI script, which creates the migration, application and kernel roles:
 
 ```bash
-uv run ./migrate.sh
-uv run ./run.sh
-uv run ./execution-kernel.sh
+POSTGRES_ADMIN_PASSWORD=... \
+POSTGRES_MIGRATION_USER=opencitadel_migration_runtime POSTGRES_MIGRATION_PASSWORD=... \
+POSTGRES_APP_USER=opencitadel_app POSTGRES_APP_PASSWORD=... \
+POSTGRES_KERNEL_USER=opencitadel_execution_kernel_runtime POSTGRES_KERNEL_PASSWORD=... \
+uv run python scripts/prepare_ci_database.py
 ```
 
-Alembic has one linear lineage from `0001greenfield` to
-`0045execution_object_retention`; a new database applies the complete `upgrade head`.
-This is not a supported data-upgrade contract for older production releases.
-There is no historical data conversion command or alternate execution schema.
+The optional `k8s` extra (`kubernetes` SDK) is needed only for
+`SANDBOX_DRIVER=kubernetes`; the `anchor` extra enables `EVIDENCE_ANCHOR=rfc3161`.
 
-## Uncertain external operations
+## Key environment variables
 
-Workers reserve a local slot before claiming work. PostgreSQL's clock, worker
-identity and claim generation fence call start, content capture and settlement;
-a business deadline is never renewed with the lease. Approval binds the selected
-tool contract, final arguments, target and authority. Drift stops before sending.
-The workbench can refresh an unsent intent in the same Run and request a new
-approval; the previous approval cannot authorize the replacement.
+All fields live in `core/config.py`; Compose defaults are in
+`docker-compose.yml`, optional overrides in
+[`deploy/config/.env.reference`](../deploy/config/.env.reference).
 
-An uncertain external write waits for verification. Its operation and key survive
-worker recovery. The workbench exposes the provider's actual query capability,
-verification history, evidence-backed human resolution, result material upload
-and abandonment. Querying uses the original operation and does not resend it.
-An applied effect without a complete schema-valid result waits for material.
-Late facts remain visible after Run cancellation without restarting the Run.
-Business verification never clears unknown physical usage or budget holds.
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ENV` | `development` | `development`, `test` or `production` (production enables fail-closed checks) |
+| `POSTGRES_HOST`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | `localhost`, `opencitadel`, `postgres`, `postgres` | Runtime connection (API role for the API, kernel role for the kernel) |
+| `POSTGRES_ADMIN_USER`, `POSTGRES_ADMIN_PASSWORD` | `postgres`, empty | Role used by `app.migrate` |
+| `SQLALCHEMY_DATABASE_URI`, `SQLALCHEMY_MIGRATION_DATABASE_URI` | derived | Explicit DSNs instead of the parts above |
+| `REDIS_HOST`, `REDIS_PORT`, `REDIS_DB`, `REDIS_PASSWORD` | `localhost`… | Wake-up hints, caches, rate limiting |
+| `STORAGE_PROVIDER` | `cos` (Compose: `minio`) | `minio` (`MINIO_*`) or `cos` (`COS_*`) |
+| `JWT_SECRET`, `SESSION_SECRET`, `API_KEY_SECRET`, `AUDIT_SIGNING_KEY` | — | Token, session, API-key and audit-chain keys (Compose requires them) |
+| `DATABASE_AUTHORIZATION_SIGNING_SECRET` | `SESSION_SECRET` | HMAC for the RLS authorization claims |
+| `SECRETS_KEK`, `SECRETS_KEK_ID`, `SECRETS_PREVIOUS_KEKS` | — | Integration-credential KEK; required in production |
+| `SANDBOX_DRIVER` | `auto` | `docker`, `kubernetes`, or auto-detect |
+| `SANDBOX_BROKER_URL`, `SANDBOX_BROKER_TOKEN`, `SANDBOX_TOKEN_SEED` | — | Docker driver via the broker |
+| `MCP_STDIO_IN_PROCESS` | `false` | Dev only: spawn stdio MCP servers in the kernel instead of mcp-runner containers |
+| `FRONTEND_BASE_URL`, `CORS_ORIGINS`, `COOKIE_SECURE` | — | Browser origin for links/OAuth, CORS, cookie flags |
+| `EXECUTION_ACTIVITY_MAX_CONCURRENCY`, `EXECUTION_ACTIVITY_BATCH_SIZE`, `EXECUTION_IDLE_POLL_SECONDS` | `8`, `100`, `1.0` | Kernel throughput and idle cadence |
+| `OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS` | `90` | Drain window for both processes |
+| `METRICS_TOKEN`, `EXECUTION_KERNEL_METRICS_PORT` | empty, `9108` | Bearer token for `/api/metrics` and the kernel metrics port |
+| `OTEL_ENABLED`, `OTEL_EXPORTER_ENDPOINT`, `OTEL_CAPTURE_CONTENT` | `false`, empty, `none` | OpenTelemetry export |
+| `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `text` | `LOG_FORMAT=json` for structured logs |
 
-The API is under `/api/execution-runs/{run_id}/effects`: list, operation detail,
-`/{operation_id}/queries`, `/{operation_id}/resolutions`, `/{operation_id}/abandon`, and
-`/{operation_id}/requests/{request_id}`. Mutations require `Idempotency-Key` and
-`expected_revision`; manual resolution also requires bound evidence and an
-attestation. Scope, role and revocation are checked at admission and consumption.
+## HTTP surface
 
-KB and memory vectors retain an embedding-space descriptor. A model ID or vector
-dimension alone does not permit mixing spaces. Querying revalidates the frozen
-descriptor and current access, including on cache hits; credential and price
-changes do not change the space. Strict immutable-revision policy rejects aliases
-that the adapter cannot verify. Legacy unidentified vectors require rebuilding.
+All application routes are under `/api` (`app/interfaces/endpoints/routes.py`);
+`/openapi.json` is the authoritative route list.
 
-## Containers
+| Prefix | Module |
+| --- | --- |
+| `/auth`, `/teams`, `/invitations`, `/service-keys` | Identity, workspaces, invitations, service API keys |
+| `/sessions` | Sessions, chat (SSE), session list stream, recycle bin, files, shell, VNC WebSocket, resource bindings |
+| `/execution-runs`, `/execution-artifacts`, `/execution-sources` | Execution workbench, events and event stream, effects, input requests |
+| `/approval-batches`, `/approvals`, `/service/approval-batches` | Approval decisions, reviewer inbox, service-key decisions |
+| `/execution-analysis`, `/execution-comparisons`, `/execution-analysis/exports` | Captured analysis, comparisons, exports |
+| `/evaluation/*` | Datasets, configurations, recordings, environments, batches, summaries, reviews, archives |
+| `/knowledge-bases`, `/memories`, `/skills`, `/files`, `/artifacts`, `/share` | Product resources |
+| `/inference`, `/integrations`, `/capabilities`, `/runtime-policies` | Inference endpoints/models/bindings, MCP/A2A integrations, capability report, policy revisions |
+| `/scheduled-jobs`, `/notifications`, `/patrol-packs`, `/patrol-runs` | Automation, notifications (SSE), Ops Patrol |
+| `/admin/*`, `/compliance` | Users, usage, audit, observability, execution definitions, KEK rotation, Cedar policy, compliance |
+| `/health/live`, `/health/ready`, `/status`, `/metrics` | Probes, dependency diagnostic, Prometheus |
+| `/api/a2a` + root `/.well-known` | Inbound A2A JSON-RPC (`X-Api-Key`) and discovery |
 
-The Dockerfile exposes `api` and `execution-kernel` targets. Compose service
-names are `opencitadel-api`, `opencitadel-execution-kernel`, and
-`opencitadel-migrate`. The Helm chart uses the same API/kernel split and
-dedicated credentials.
+## Tests and checks
 
-See [architecture overview](../docs/architecture/overview.md),
-[execution kernel](../docs/architecture/execution-kernel.md), and
-[deployment](../docs/operations/deployment.md).
+| Command (from `api/`) | What it checks |
+| --- | --- |
+| `uv run pytest -q --ignore=tests/app/integration/test_execution_visualization_closed_loop.py` | Full suite (`make test-api`); PostgreSQL/Redis suites skip when unavailable |
+| `OPENCITADEL_REQUIRE_POSTGRES_TESTS=1 OPENCITADEL_REQUIRE_REDIS_TESTS=1 uv run pytest …` | Strict mode (`make test-api-strict`): missing services fail instead of skip |
+| `uv run lint-imports` | Layer contracts |
+| `make lint` (repo root) | `ruff check` + `ruff format --check` with `../ruff.toml` over all first-party Python |
+| `make quality-check` (repo root) | Lint, import contracts, architecture contract tests, UI format/i18n/API/type/lint checks |
+| `make eval-gate` (repo root) | Offline evaluation gate replay, `ENV=test` only |
 
-- [Execution analysis, comparisons, and exports](../docs/architecture/execution-analysis.md)
-- [Evaluation control plane](../docs/architecture/evaluation-control-plane.md)
+CI splits the suite into six "API tests (shard i/6)" jobs. Each shard gets its
+own PostgreSQL 16 (pgvector) and Redis 7, runs with `ENV=test`, provisions the
+three roles with `scripts/prepare_ci_database.py`, applies `python -m app.migrate`
+as the migration role, then runs `uv run pytest --shard i/6`. `tests/sharding.py`
+partitions test files by the per-file timings in `tests/shard_durations.json`
+(refresh it from a CI run when shards drift apart; unknown files get the median).
+A separate "API lint and import boundaries" job runs `make lint`, `lint-imports`,
+the architecture contract tests and the backup tooling tests in `../scripts/tests`.
 
-### Private execution object retention
+Not part of CI: `test_execution_visualization_closed_loop.py` consumes artifacts
+from the local full-stack acceptance run (`make acceptance-e2e`), and the scale
+soaks in `tests/app/integration/test_long_session_context.py` and
+`test_long_running_agent.py` (150/250 turns, 200 rounds) run only with
+`OPENCITADEL_LONG_SOAK=1`.
 
-The kernel registers private input, result, source-chunk and context-document uploads in an independent bounded database pool before writing bytes. Publication and garbage collection share the scope append lock. A durable deletion tombstone blocks subsequent uploads, reads and new pins before the external DELETE begins.
+## Container images
 
-`EXECUTION_OBJECT_RETENTION_DAYS` defaults to 30 days after the latest formal fact; unpublished uploads have a 24-hour grace period (`EXECUTION_OBJECT_ORPHAN_HOURS`). Active executions, approvals, unresolved effects (including abandoned/unknown outcomes), retained sessions including the recycle bin, pending recording jobs, available content pins and retained evaluation evidence override age. Session summaries and parent/child Runs retain the entire connected original collection. Unverifiable or oversized dependency closures remain retained. Other execution families keep their existing retention policy. Each maintenance pass examines at most ten Runs and deletes at most `EXECUTION_OBJECT_GC_BATCH_SIZE` objects (default 100). Failed deletes retry after one minute; retained tombstones are swept again after an hour to remove late uploads from lost workers. Retention failures leave originals intact and rotate checks to other Runs. Formal events and audit evidence are not deleted by this collector.
+`Dockerfile` targets: `api` (`run.sh`), `execution-kernel` (adds the
+`execution-kernel` dependency group: Playwright, MCP, document tooling) and
+`sandbox-broker` (adds the Docker CLI). Build args `WITH_K8S` (default `1`) and
+`WITH_ANCHOR` (default `1`) control the optional extras; Compose builds with
+`WITH_K8S=0`. All targets run as uid 10001.
 
-These lifecycle tables are created by migration `0045execution_object_retention`. Runtime API roles have only narrow, signed-scope functions; direct lifecycle table writes belong to the kernel. This development baseline requires rebuilding old unregistered execution objects rather than guessing their ownership.
+## Related documentation
+
+- [Architecture overview](../docs/architecture/overview.md) · [Execution kernel](../docs/architecture/execution-kernel.md) · [Security](../docs/architecture/security.md)
+- [Deployment](../docs/operations/deployment.md) · [Observability](../docs/operations/observability.md) · [UI module](../ui/README.md)

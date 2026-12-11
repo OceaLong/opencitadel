@@ -120,13 +120,13 @@ jobs:
   container-image-scan:
     # The repository-scan job above only runs Trivy in `fs` mode, so OS
     # packages baked into container images are invisible on PRs. This job
-    # closes that gap by building each image locally (buildx `load: true`,
-    # mirroring the ci.yml docker-build job) and running Trivy in `image`
+    # closes that gap by building each image locally (buildx `load: true`)
+    # and running Trivy in `image`
     # mode against the built OS layers, gating on fixable HIGH/CRITICAL.
     #
     # Coverage prioritizes attack surface: `sandbox` first (largest OS
     # footprint: Chromium + Xvfb + x11vnc + Node + Python) and `api`, then
-    # `ui`. Build args and buildx setup mirror ci.yml's docker-build job.
+    # `ui`. These builds double as the PR-time Dockerfile build check.
     name: Container image scan (${{ matrix.name }})
     runs-on: ubuntu-latest
     strategy:

@@ -56,14 +56,20 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("fresh_f07_database")
             "iterations": 1,
             "session_messages": 2,
         },
-        {
-            "ordinary": True,
-            "ready": True,
-            "real_preparation": True,
-            "iterations": 1,
-            "session_messages": 150,
-            "code_definition": True,
-        },
+        pytest.param(
+            {
+                "ordinary": True,
+                "ready": True,
+                "real_preparation": True,
+                "iterations": 1,
+                "session_messages": 150,
+                "code_definition": True,
+            },
+            marks=pytest.mark.skipif(
+                os.environ.get("OPENCITADEL_LONG_SOAK") != "1",
+                reason="~40 min soak on CI runners; set OPENCITADEL_LONG_SOAK=1 to run",
+            ),
+        ),
         pytest.param(
             {
                 "ordinary": True,

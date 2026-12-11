@@ -62,7 +62,7 @@ make quickstart
 2. 保持变更聚焦；每个 PR 只做一类逻辑变更。
 3. API 变更请添加或更新测试（`api/tests/`）。
 4. 提交前运行 `make quality-check`、API/UI 测试和 UI 生产构建。
-5. 若行为或配置有变，请同步更新文档 — 见 [文档维护检查清单](../docs/MAINTENANCE_CHECKLIST.zh-CN.md)，并运行 `./scripts/check-docs.sh`。
+5. 若行为或配置有变，请同步更新文档 — 中英文成对同步，新文档挂到 [docs/README.zh-CN.md](../docs/README.zh-CN.md)，并运行 `./scripts/check-docs.sh`。全栈验收（`make acceptance-e2e`）与 kind 集群巡检夹具（`make test-patrol-fixtures`）只在本地运行，不在 CI 中。
 6. 提交信息清晰（推荐 [Conventional Commits](https://www.conventionalcommits.org/)）。
 
 ## 代码风格

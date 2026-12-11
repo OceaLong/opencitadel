@@ -2,70 +2,82 @@
 
 [English](README.md)
 
-基于 Next.js 16 / React 19 的前端，覆盖事件溯源 Agent 会话、不可变知识版本、
-自动化、巡检、执行工作台、分析/比较/导出、评测、治理与平台管理。
+OpenCitadel 的 Next.js 16 / React 19 Web UI：Agent 会话与执行工作台、审批、知识库、
+自动化、Ops 巡检、分析、评测、团队、设置和平台管理。UI 是投影客户端：向 API 提交
+命令、渲染 API 返回的视图，自己从不决定工作流状态。
 
-## 契约边界
+架构说明：[前端](../docs/architecture/frontend.zh-CN.md) ·
+[架构总览](../docs/architecture/overview.zh-CN.md)。
 
-UI 是投影客户端：提交 API Command，展示正式 Run、Activity、审批、资源构建和公开事件
-投影；不会根据连接状态或本地 Timer 推断工作流完成。
+![前端路由与数据流](../docs/assets/diagrams/frontend-route-data-flow.png)
 
-- 会话实时流与回放使用同一公开执行事件模型。
-- 组件把持久 Cursor 当作不透明值。
-- 审批动作针对持久 Approval Batch；聊天文本不是审批协议。
-- Activity 私有 Payload、Provider Secret 与事件哈希不进入浏览器契约。
-- 资源会话固定绑定一个不可变已发布版本。
+## 目录结构
 
-## 源码地图
+| 路径 | 内容 |
+| --- | --- |
+| `src/app/` | App Router 路由、根 `layout.tsx`、`healthz/route.ts` |
+| `src/providers/` | `ClientDataProvider`、`AuthProvider`、`ThemeProvider`，以及会话 / 巡检包 / 设置对话框 / 登录提示 / 页面标题 Provider |
+| `src/hooks/` | 领域 hook（会话详情与流、执行工作台、分页、能力） |
+| `src/lib/api/` | `fetch.ts` 传输层与 SSE 辅助函数、各领域客户端、`generated/schema.d.ts` |
+| `src/lib/session-events/`、`src/lib/execution-view/` | 事件归一化与 store、工作台状态与事件订阅 |
+| `src/components/` | 按领域划分的组件；`components/ui/` 是基于 Radix 的基础组件 |
+| `src/i18n/`、`messages/` | next-intl 配置与 `en` / `zh` 文案目录 |
+| `scripts/` | OpenAPI 类型生成（`generate-api-contract.mjs`、`export-openapi.py`）和 i18n 检查脚本 |
 
-![Frontend module map](../docs/assets/diagrams/frontend-module-map.png)
+## 本地运行
 
-主要路由包括 `/sessions/[id]`、`/knowledge`、`/automation`、
-`/patrols`、`/patrol-runs/[id]`、`/teams` 与 `/admin/*`。设置包含通用、Agent、
-推理、Skill、记忆、集成，以及仅管理员可见的运行时配置。
+推荐整套启动：在仓库根目录执行 `make quickstart`，打开 `http://localhost:8088`，
+由 nginx 提供 UI 并代理 `/api`。
 
-知识库创建继承服务端当前 Execution Policy。新安装默认文本提取与关键词检索；运行时
-表单仅在对应能力开启时展示增强调参。先在推理中配置可选模型，再启用向量检索、重排、
-GraphRAG 或视觉 OCR；已有策略值仍是权威来源。
-
-## 执行与评测入口
-
-- `/runs/[id]`：Live/Playback 工作台与有界正文，历史模式不能直接触发当前动作。
-- `/analysis`、`/analysis/comparisons/[id]`：固定源分析、比较 Revision、差异与导出。
-- `/evaluations`：Dataset、Configuration、Rubric、Suite、Recording、Environment、Batch、Review 页面。
-- Provider 缓存 `inference`/`skills` 资源并提供 Scope；执行、分析和正文响应由各自 Hook 持有。身份/工作区切换使旧 Generation 失效，晚到响应不能跨作用域。
-- SSE 触发正式 View 回读；Feed Cursor、分页 Cursor 和历史 `at` 不能互换。Generated OpenAPI 类型位于 `src/lib/api/generated/schema.d.ts`，`npm run api:check` 检查契约同步。
-
-## 开发
+在这套服务之上跑 UI 开发服务器：
 
 ```bash
+cd ui
 npm ci
-npm run format:check
-npm run api:check
-npm run i18n:check
-npm run typecheck
-npm run lint
-npm run test
-npm run build
+npm run dev            # http://localhost:3000
 ```
 
-`messages/en.json` 与 `messages/zh.json` 是唯一翻译事实来源。翻译变更直接同步修改
-两份词典；`npm run i18n:check` 会拒绝 locale 错配、缺失、未使用、未登记动态调用和
-面向用户的硬编码文本。
+`next dev` 会把 `/api/*` 重写到 `NEXT_PUBLIC_API_PROXY_TARGET`（默认
+`http://localhost:8088`，即 Compose 的 nginx）。如果从 `:3000` 登录或走邀请 / OAuth，
+需要把后端的 `FRONTEND_BASE_URL` 设为 `http://localhost:3000`，链接和回跳才会回到
+开发服务器。
 
-API 访问统一使用 `src/lib/api/fetch.ts`；保持 TypeScript strict；业务组件放在对应
-领域目录；不要在 `src/lib/api/` 之外硬编码 API 路径。
+## 脚本
 
-开发服务地址是 `http://localhost:3000`。浏览器 API 默认是相对路径 `/api`；
-Next.js Rewrite 把它代理到 `NEXT_PUBLIC_API_PROXY_TARGET`（默认 `http://localhost:8088`）。
-`NEXT_PUBLIC_API_BASE_URL` 可显式覆盖浏览器 Base URL；生产流量由 Nginx 统一代理。
+| 脚本 | 用途 |
+| --- | --- |
+| `npm run dev` / `build` / `start` | Next.js 开发服务器、生产构建（`output: "standalone"`）、生产服务器 |
+| `npm run test` | Vitest（`src/**/*.test.ts(x)`，初始化文件 `src/test-utils/setup.ts`） |
+| `npm run typecheck` | `tsc --noEmit` |
+| `npm run lint` / `lint:fix` | ESLint，`--max-warnings=0` |
+| `npm run format` / `format:check` | Prettier（含 Tailwind 插件） |
+| `npm run i18n:check` | 目录检查器测试 + `scripts/check-i18n-keys.mjs`（缺失、未使用、不一致和动态键） |
+| `npm run api:generate` / `api:check` | 从 FastAPI OpenAPI schema 重新生成 / 校验 `src/lib/api/generated/schema.d.ts`（需要 `uv` 和 `api/` 工程） |
 
-只体验完整服务栈可在根目录运行 `make quickstart`，默认访问 `http://localhost:8088`。
-独立开发 UI 使用 `http://localhost:3000` 时，将后端 `FRONTEND_BASE_URL` 设为该 Origin，
-使邀请链接与 OAuth 回调返回开发 UI。基础配置和高级覆盖分类见
-[`deploy/config/.env.reference`](../deploy/config/.env.reference)。
+CI 的 "UI tests" job 和 `make quality-check` 会跑 `format:check`、`i18n:check`、
+`api:check`、`typecheck`、`lint` 和 `test`，CI 还会跑 `build`。`make test-ui` 只跑 Vitest。
 
-参见[前端架构](../docs/architecture/frontend-ui.zh-CN.md)与
-[执行内核](../docs/architecture/execution-kernel.zh-CN.md)。
+## 环境变量
 
-[执行分析](../docs/architecture/execution-analysis.zh-CN.md) · [评测控制面](../docs/architecture/evaluation-control-plane.zh-CN.md)
+| 变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `NEXT_PUBLIC_API_BASE_URL` | `/api` | 浏览器侧 API 基础地址；也是 `Dockerfile` 的构建参数 |
+| `NEXT_PUBLIC_API_PROXY_TARGET` | `http://localhost:8088` | `next.config.ts` 中 `/api/*` 重写的目标 |
+| `PORT`、`HOSTNAME` | `3000`、`0.0.0.0` | 容器镜像里 standalone 服务的监听地址 |
+
+## 约定
+
+- 只通过 `src/lib/api/` 调用 API（`fetch.ts` 负责凭据、CSRF、`X-Workspace-Id` 和
+  一次性 token 刷新）。不要在组件里硬编码 API 路径。
+- 使用 `generated/schema.d.ts` 中的类型；后端 schema 变更后执行
+  `npm run api:generate`。
+- `messages/en.json` 和 `messages/zh.json` 是唯一的翻译来源，两份要同步更新。组件
+  里面向用户的文字一律经 `useTranslations`。
+- 已认证的共享数据通过 `ClientDataProvider` 按 `userId + workspaceId` 划分作用域，
+  不要缓存在模块级全局变量里。
+
+## 容器镜像
+
+`Dockerfile` 基于 `node:22-alpine` 分三个阶段（deps、builder、runner），在 3000
+端口运行 `node server.js`。Compose 服务名为 `opencitadel-ui`，健康检查是
+`GET /healthz`。

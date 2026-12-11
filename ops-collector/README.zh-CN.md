@@ -1,134 +1,135 @@
-[English](README.md)
-
 # OpenCitadel Ops Collector
 
-Ops Collector 是为 Ops Patrol 独立部署的只读 MCP 服务。它仅暴露九个固定操作，接收已注册标识符，不接受原始 PromQL、URL、SQL、Kubernetes 路径或 Shell 命令。
+[English](README.md)
 
-## 操作
+Ops Collector 是 Ops Patrol 背后的只读 MCP 服务。它与平台分开部署，持有唯一能读取集群和登记端点的凭据，对外只暴露 9 个固定工具，这些工具只接受登记标识，不接受原始 PromQL、URL、路径或命令。平台从执行内核（`patrol.validate`、`patrol.execute`）调用它，并自行评估每个结果；见 [Ops Patrol 架构](../docs/architecture/ops-patrol.zh-CN.md)。
 
-| Tool                   | 上游访问            | 有界输入                           |
-| ---------------------- | ------------------- | ---------------------------------- |
-| `get_capabilities`     | 无                  | 返回 Tool/Schema/Capability Hash   |
-| `k8s_workload_summary` | Kubernetes 只读 API | 白名单 Namespace 与 Workload       |
-| `k8s_recent_events`    | Kubernetes 只读 API | 白名单 Namespace、时间窗与数量     |
-| `k8s_pod_logs`         | Kubernetes Pod Log  | 白名单 Namespace、有界 Tail/时间窗 |
-| `prom_query`           | Prometheus HTTP API | 仅已注册 Query ID                  |
-| `http_probe`           | HTTP                | 仅已注册 Probe ID                  |
-| `certificate_status`   | TLS                 | 仅已注册 HTTPS Probe ID            |
-| `backup_status`        | 备份状态 Endpoint   | 仅已注册 Backup ID；不读取备份内容 |
-| `dependency_status`    | TCP 连通性          | 仅已注册 Dependency ID             |
+![Ops Patrol 读路径](../docs/assets/diagrams/patrol-read-funnel.png)
 
-每个操作均声明为只读、非破坏、幂等且 Closed-world。八个探针响应使用统一 Envelope，包含 `target_ref`、状态、耗时、有界数据、证据引用、警告和稳定错误码。
+## 工具
 
-`get_capabilities` 返回独立的能力 Manifest，包含 Tool/Schema Hash。
+所有工具都标注为 `readOnlyHint=true`、`destructiveHint=false`、`idempotentHint=true`、`openWorldHint=false`（`src/opencitadel_ops_collector/server.py`）。
 
-## 配置参考
+| 工具 | 参数（范围，默认） | 上游 | `data` 字段 | 证据类型 |
+| --- | --- | --- | --- | --- |
+| `get_capabilities` | — | 无 | 能力清单（直接返回，不套 envelope） | — |
+| `k8s_workload_summary` | `namespace`、`workload_ids`（≤ 100）、`window_seconds`（60–3600，3600）、`pvc_query_id` | Kubernetes 只读 API（设置 `pvc_query_id` 时再查登记的 Prometheus 查询） | `unavailable_replicas`、`not_ready_workloads`、`workloads`、`restart_count_1h`、`pending_pods`、`failed_jobs`、`stale_cronjobs`、`node_pressures`、`max_pvc_utilization_percent` | `summary`、`resource_refs`（+ `metric_sample`） |
+| `k8s_recent_events` | `namespace`、`since_seconds`（60–86400，3600）、`limit`（1–200，100） | Kubernetes 事件 | `warning_events`、`high_risk_count`（`FailedMount`、`FailedScheduling`、`FailedAttachVolume`、`BackOff`） | `summary`、`resource_refs` |
+| `k8s_pod_logs` | `namespace`、`pod`、`container`、`tail_lines`（1–200，100）、`since_seconds`（1–3600，600） | Pod 日志（最多读 32 KiB） | `pod`、`container`、`log_excerpt` | `log_excerpt` |
+| `prom_query` | `query_id`、`window_seconds`（60–3600，300） | 登记的 Prometheus `/api/v1/query` | `query_id`、`value`（第一个样本）、`samples`、`window_seconds` | `metric_sample` |
+| `http_probe` | `probe_id` | 登记 URL，`GET`，拒绝重定向 | `probe_id`、`status_code`、`latency_ms`、`healthy`、`body_fingerprint` | `summary` |
+| `certificate_status` | `probe_id` | 对登记的 `https` URL 做 TLS 握手 | `probe_id`、`subject`、`issuer`、`not_after`、`days_remaining` | `tls_chain` |
+| `backup_status` | `backup_id` | 登记的状态 URL（JSON，含 `last_success_at`、`state`） | `backup_id`、`last_success_at`、`age_hours`、`state` | `backup_metadata` |
+| `dependency_status` | `dependency_id` | 对每个登记的 host:port 建立 TCP 连接 | `dependency_id`、`healthy`、`dependencies[]`（`kind`、`healthy`、`latency_ms`、`error`） | `summary` |
 
-配置仅来自环境变量，统一使用 `OPS_COLLECTOR_` 前缀；结构化值使用 JSON。
+`data` 中的工作负载和 Pod 引用格式为 `kind/name`（例如 `deployment/opencitadel-api`）。`workload_ids` 把汇总限定到这些引用；为空时汇总命名空间内全部工作负载。
 
-| 变量                 | 默认值 / 范围              | 作用                                                                                     |
-| -------------------- | -------------------------- | ---------------------------------------------------------------------------------------- |
-| `TARGET_REF`         | `opencitadel-local`        | 与 Pack 匹配的稳定目标身份                                                               |
-| `ALLOWED_NAMESPACES` | `["opencitadel"]`          | 非空 Namespace 白名单                                                                    |
-| `ALLOWED_WORKLOADS`  | `{}`                       | Namespace 到 Workload ID 白名单的 JSON Map；空 List 表示允许该 Namespace 内所有 Workload |
-| `PROMETHEUS_QUERIES` | `{}`                       | Query ID 到 `base_url`、固定 `promql` 与可选超时的 Map                                   |
-| `HTTP_PROBES`        | `{}`                       | Probe ID 到 `url`、期望状态码列表与可选超时的 Map                                        |
-| `CERTIFICATE_PROBES` | `{}`                       | Probe ID 到 HTTPS `url` 与可选超时的 Map                                                 |
-| `BACKUPS`            | `{}`                       | Backup ID 到 `status_url` 与可选超时的 Map                                               |
-| `DEPENDENCIES`       | `{}`                       | ID 到单个或一组 `{kind,host,port,timeout_seconds}` 目标                                  |
-| `TOKEN`              | 无默认有效值；至少 32 字符 | Streamable HTTP 必填；每个请求必须携带 `Authorization: Bearer <token>`                   |
-| `TRANSPORT`          | `streamable-http`          | `streamable-http` 或仅开发使用的 `stdio`                                                 |
-| `ALLOW_STDIO`        | `false`                    | 启动 stdio 前还必须显式设为 true                                                         |
-| `HOST` / `PORT`      | `0.0.0.0` / `8090`         | Streamable HTTP 监听地址（`/mcp`）                                                       |
-| `CONCURRENCY`        | `4`，范围 1–8              | 最大并发探针数                                                                           |
-| `MAX_OUTPUT_BYTES`   | `65536`，最大 1 MiB        | 序列化响应上限                                                                           |
-| `MAX_ROWS`           | `200`，最大 1000           | 表格/采样行上限                                                                          |
-| `MAX_ARRAY_ITEMS`    | `200`，最大 1000           | 单个数组元素上限                                                                         |
-| `MAX_STRING_CHARS`   | `32768`，最大 131072       | 单个字符串上限                                                                           |
+### Envelope
 
-完整变量名为前缀加表中名称，例如 `OPS_COLLECTOR_HTTP_PROBES`。
+每个探针都返回 `CollectorEnvelope`（`contracts.py`）：`schema_version` 1、`request_id`、`target_ref`、`collected_at`、`duration_ms`、`status`（`ok`、`error`、`unavailable`、`denied`）、`data`、`evidence`、`warnings`（截断标记），失败时带 `error_code` / `error_message`。
 
-Helm Values 使用原生 YAML 对象，并在模板中渲染为 JSON：
+| 错误码 | 状态 | 原因 |
+| --- | --- | --- |
+| `NAMESPACE_DENIED`、`PROBE_DENIED` | `denied` | 命名空间或 workload 不在白名单、id 未登记、跨主机或私网重定向 |
+| `AUTH_FAILED`、`TARGET_NOT_FOUND`、`RATE_LIMITED`、`UPSTREAM_UNAVAILABLE` | `unavailable` | 上游 HTTP 401/403、404、429、≥ 500 或网络错误 |
+| `UPSTREAM_TIMEOUT` | `unavailable` | 超时 |
+| `OUTPUT_TOO_LARGE`、`SCHEMA_MISMATCH` | `error` | 序列化输出超过 `MAX_OUTPUT_BYTES`；其他取值错误 |
+| `INTERNAL_ERROR` | `error` | 操作系统/运行时故障（消息已脱敏） |
+
+被限流或上游不可用的调用会重试一次。每个证据项为 `{type, ref: collector://evidence/<uuid>/<type>, sha256, target_ref, expires_at}`；`sha256` 是 `data` 规范化（排序、紧凑）JSON 的摘要，`expires_at` 为七天后。平台信任证据前会自己重算该摘要。
+
+### 能力清单
+
+`get_capabilities` 返回 `schema_version` 1、`collector_version`、`target_ref`、`enabled_tools`、`input_schema_hashes`、`output_schema_hashes`，以及对其余内容求 SHA-256 的 `overall_capability_hash`。所有探针共用同一个输出 schema 哈希（envelope 的 JSON schema）。Pack 检查在 `output_schema_hash` 中固定它，Run 固定 `overall_capability_hash`；因此 Collector 版本或工具 schema 变化后需要重新验证 Pack。
+
+## 配置
+
+只通过环境变量配置，前缀 `OPS_COLLECTOR_`，结构化值用 JSON（`config.py`）。
+
+| 变量 | 默认 / 范围 | 用途 |
+| --- | --- | --- |
+| `OPS_COLLECTOR_TARGET_REF` | `opencitadel-local` | 打在每个 envelope 上的身份；必须等于 Pack 的 `target_ref` |
+| `OPS_COLLECTOR_ALLOWED_NAMESPACES` | `["opencitadel"]` | 非空、不重复的命名空间白名单 |
+| `OPS_COLLECTOR_ALLOWED_WORKLOADS` | `{}` | `{namespace: ["deployment/name", ...]}`；某命名空间一旦配置，请求中的每个 `workload_ids` 都必须在列表中 |
+| `OPS_COLLECTOR_PROMETHEUS_QUERIES` | `{}` | `{id: {base_url, promql, timeout_seconds≤120}}` |
+| `OPS_COLLECTOR_HTTP_PROBES` | `{}` | `{id: {url, expected_statuses（默认 200–299）, timeout_seconds≤120}}` |
+| `OPS_COLLECTOR_CERTIFICATE_PROBES` | `{}` | 同上；URL 必须是 `https` |
+| `OPS_COLLECTOR_BACKUPS` | `{}` | `{id: {status_url, timeout_seconds≤120}}` |
+| `OPS_COLLECTOR_DEPENDENCIES` | `{}` | `{id: 目标或[目标]}`，目标为 `{kind: postgres|redis|minio|tcp, host, port, timeout_seconds≤30}` |
+| `OPS_COLLECTOR_TOKEN` | `""` | Bearer token；HTTP 传输下不足 32 字符拒绝启动 |
+| `OPS_COLLECTOR_TRANSPORT` | `streamable-http` | 或 `stdio`（开发用） |
+| `OPS_COLLECTOR_ALLOW_STDIO` | `false` | 为 `true` 时 stdio 才能启动 |
+| `OPS_COLLECTOR_HOST` / `OPS_COLLECTOR_PORT` | `0.0.0.0` / `8090` | 监听地址；MCP 路径 `/mcp` |
+| `OPS_COLLECTOR_CONCURRENCY` | `4`（1–8） | 并发探针数 |
+| `OPS_COLLECTOR_MAX_OUTPUT_BYTES` | `65536`（1 KiB–1 MiB） | 序列化后 `data` 上限 |
+| `OPS_COLLECTOR_MAX_ROWS` / `_MAX_ARRAY_ITEMS` | `200`（≤ 1000） | 对象键数和数组长度上限 |
+| `OPS_COLLECTOR_MAX_STRING_CHARS` | `32768`（256–131072） | 单字符串上限 |
+| `PATROL_DEMO_CONTEXT` | — | 集群外运行时使用的 kubeconfig context（不设则用当前 context） |
+
+Helm 取值（`opsCollector.*`）会渲染成上述变量：
 
 ```yaml
 opsCollector:
   enabled: true
-  targetRef: production-cluster-a
+  targetRef: cluster-a
   allowedNamespaces: [opencitadel]
-  allowedWorkloads:
-    opencitadel: [opencitadel-api, opencitadel-execution-kernel]
   registeredPrometheusQueries:
     app-5xx-ratio:
       base_url: http://prometheus.monitoring.svc:9090
       promql: sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))
+    pvc-utilization:
+      base_url: http://prometheus.monitoring.svc:9090
+      promql: max(kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes) * 100
   registeredHttpProbes:
-    primary-endpoint:
-      url: https://opencitadel.example.com/api/status
-      expected_statuses: [200]
+    primary-endpoint: {url: "http://opencitadel-api:8000/api/status", expected_statuses: [200]}
   registeredCertificateProbes:
-    primary-tls:
-      url: https://opencitadel.example.com
+    primary-tls: {url: "https://opencitadel.example.com"}
   registeredBackups:
-    primary-database:
-      status_url: https://backup-status.example.internal/latest
+    primary-database: {status_url: "http://backup-status.internal/latest"}
   registeredDependencies:
     primary-dependencies:
-      - { kind: postgres, host: postgres.database.svc, port: 5432 }
-      - { kind: redis, host: redis.cache.svc, port: 6379 }
+      - {kind: postgres, host: opencitadel-postgres, port: 5432}
+      - {kind: redis, host: opencitadel-redis, port: 6379}
 ```
 
-内置 Kubernetes Baseline 会引用 `pvc-utilization`、`app-5xx-ratio`、`primary-tls`、`primary-database`、`primary-dependencies` 与 `primary-endpoint`。UI 向导会启用全部 Baseline 检查，因此验证前必须注册每个 ID；自定义 API 客户端也可以提交禁用部分检查的完整 Pack Config。
+这些 id 正是内置模板 `kubernetes-baseline-v1` 引用的 id。登记探针不发送任何凭据：请指向内部、最小化的状态端点，不要把机密写进 URL。
 
-## 本地运行
+## 安全属性
 
-默认使用 Streamable HTTP（`/mcp`，端口 `8090`）：
+- Kubernetes 访问使用 Pod 的 ServiceAccount（集群内配置）；读取器从不请求 Secret、exec 或 attach（`k8s_client.py`）。
+- 先脱敏再限界：文本中的 bearer/authorization 值、`password|token|secret|api_key=` 键值对、数据库连接 URL、cookie、JWT 样式字符串；键名含 `password`、`secret`、`token`、`authorization`、`cookie`、`dsn` 的字段整体替换（`redaction.py`）。
+- HTTP 探针不跟随重定向；遇到重定向即 `PROBE_DENIED`。
+- HTTP 传输要求 `Authorization: Bearer <token>`，以常量时间比较（`http_auth.py`）；token 缺失或太弱时直接中止启动。
+- 容器：UID/GID 10001，只读根文件系统，丢弃全部 capability，Kubernetes 下 `RuntimeDefault` seccomp，`/tmp` 32 MiB。
+
+## 运行
 
 ```bash
 docker compose --profile patrol up -d --build opencitadel-ops-collector
 ```
 
-Compose Profile 适合验证传输、配置和非 Kubernetes 注册探针；它不会挂载宿主机 kubeconfig。真实 Kubernetes 观察应使用 Helm/Kustomize ServiceAccount 部署，不应增加高权限宿主凭据挂载。
+Compose 服务只传 target ref、命名空间、token、HTTP 探针和依赖，不挂载 kubeconfig，因此其中的 Kubernetes 工具会返回错误。真实集群请用 Helm（`opsCollector.enabled=true`）或 `deploy/kustomize/ops-collector`（token Secret 为空，必须填写）。部署、RBAC 和 NetworkPolicy 详见 [Ops Patrol 运维手册](../docs/operations/ops-patrol.zh-CN.md)。
 
-新的 Compose 安装通过 `make configure` 自动生成强 `OPS_COLLECTOR_TOKEN` 并保存到 `.env`，已有安装保留原 Token。Compose 仅传入 Namespace、HTTP 探针和依赖注册项；Prometheus、证书、备份及 Workload 注册表需要 Compose 覆盖文件或 Helm/Kustomize。Collector 同时加入应用网和 Ops 网以访问本地探针，未发布宿主端口；Bearer 认证是其主要访问边界。
-
-仅开发使用的 stdio：
-
-```bash
-OPS_COLLECTOR_ALLOW_STDIO=true uv run opencitadel-ops-collector --transport stdio
-```
-
-生产部署严禁启用 stdio。
-
-## Kubernetes 部署
-
-- Helm：设置 `opsCollector.enabled=true`，并在 `deploy/helm/opencitadel/values.yaml` 配置注册表。
-- Kustomize：以 `deploy/kustomize/ops-collector` 为 Base，Patch 镜像、Target Ref、白名单和注册目标环境变量。
-- Service 保持 `ClusterIP`，仅允许 API/执行内核访问 8090。
-- 保持只读 ServiceAccount；其权限排除 Secret、exec、attach、impersonation 以及全部变更动词。
-- 根据 Kubernetes API 和注册目标的准确位置复核 NetworkPolicy Egress。注册表是应用层 SSRF 权威边界，NetworkPolicy 作为纵深防御。
-
-容器使用 UID/GID 10001、只读根文件系统、删除全部 Linux Capability、`RuntimeDefault` seccomp，并仅提供有界可写 `/tmp`。
-
-HTTP 进程会在 Token 缺失或不足 32 字符时拒绝启动。Helm 首次启用时自动生成并保存 Token，`opsCollector.token` 继续支持显式覆盖；Kustomize Base 的 Secret 为空，应用前必须填充。集成配置中的加密 Headers 应设置 `Authorization: Bearer <token>`。TCP 健康探针只说明监听端口可达，不保证 Kubernetes/注册目标或认证调用成功。`RuntimeDefault` Seccomp 由 Kubernetes 清单设置；Compose 设置非 Root、只读根目录、Capability Drop 和 `no-new-privileges`。
-
-## 认证与数据处理
-
-Kubernetes 访问使用 Pod ServiceAccount，该凭据不会成为 Tool 参数或响应字段。Developer Preview 不接受注册 Prometheus/HTTP/备份探针的任意 Authorization Header。应使用不需要应用凭据、仅返回最少数据的内网 Status Endpoint，或禁用对应检查；严禁把凭据写入注册 URL。
-
-Collector 会在应用输出上限前脱敏 Authorization 形态值、密码、API Key、Token、连接串、Cookie、JWT 形态文本和 Secret 形态对象字段。不能只依赖脱敏：状态响应应保持最小化，Collector 绝不能暴露到公网。
-
-## 开发与验证
+通过 stdio 开发：
 
 ```bash
 cd ops-collector
 uv sync --frozen
+OPS_COLLECTOR_ALLOW_STDIO=true uv run opencitadel-ops-collector --transport stdio
+```
+
+## 测试
+
+```bash
+cd ops-collector
 uv run pytest -q
 ```
 
-破坏性黄金集实验仅可在仓库根目录运行 `./scripts/run-patrol-fixtures.sh`。参见 `demo/patrol/README.zh-CN.md`，严禁将 Fixture 应用于共享集群。
+CI 的 "Ops Collector tests" job 执行这条命令。`tests/integration/test_golden_fixtures.py` 在 CI 中只校验夹具结构；它的实时用例只在本地 kind 实验室中运行（`make test-patrol-fixtures`，见 [demo/patrol](../demo/patrol/README.zh-CN.md)）。
 
 ## 相关文档
 
 - [Ops Patrol 架构](../docs/architecture/ops-patrol.zh-CN.md)
-- [Ops Patrol 运维](../docs/operations/ops-patrol.zh-CN.md)
-- [运行 Patrol](../docs/tutorials/06-ops-patrol.zh-CN.md)
+- [Ops Patrol 运维手册](../docs/operations/ops-patrol.zh-CN.md)
+- [教程 06](../docs/tutorials/06-ops-patrol.zh-CN.md)
+- [Ops Actuator](../ops-actuator/README.zh-CN.md)

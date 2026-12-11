@@ -1,134 +1,135 @@
-[简体中文](README.zh-CN.md)
-
 # OpenCitadel Ops Collector
 
-The Ops Collector is a separately deployable, read-only MCP service for Ops Patrol. It exposes exactly nine fixed operations and accepts registered identifiers instead of raw PromQL, URLs, SQL, Kubernetes paths, or shell commands.
+[中文](README.zh-CN.md)
 
-## Operations
+The Ops Collector is the read-only MCP service behind Ops Patrol. It is deployed separately from the platform, holds the only credentials that can read the cluster and registered endpoints, and exposes nine fixed tools that accept registered identifiers instead of raw PromQL, URLs, paths or commands. The platform calls it from the execution kernel (`patrol.validate`, `patrol.execute`) and evaluates every result itself; see [Ops Patrol architecture](../docs/architecture/ops-patrol.md).
 
-| Tool                   | Upstream access        | Bounded input                                      |
-| ---------------------- | ---------------------- | -------------------------------------------------- |
-| `get_capabilities`     | None                   | Returns tool/schema/capability hashes              |
-| `k8s_workload_summary` | Kubernetes read API    | Allowlisted namespace and workloads                |
-| `k8s_recent_events`    | Kubernetes read API    | Allowlisted namespace, time window, limit          |
-| `k8s_pod_logs`         | Kubernetes pod logs    | Allowlisted namespace, bounded tail/window         |
-| `prom_query`           | Prometheus HTTP API    | Registered query id only                           |
-| `http_probe`           | HTTP                   | Registered probe id only                           |
-| `certificate_status`   | TLS                    | Registered HTTPS probe id only                     |
-| `backup_status`        | Backup status endpoint | Registered backup id only; never reads backup data |
-| `dependency_status`    | TCP connectivity       | Registered dependency id only                      |
+![Ops Patrol read path](../docs/assets/diagrams/patrol-read-funnel.png)
 
-Every operation is annotated read-only, non-destructive, idempotent, and closed-world. The eight probe responses use the same envelope with `target_ref`, status, duration, bounded data, evidence references, warnings, and a stable error code.
+## Tools
 
-`get_capabilities` returns a separate capability manifest with tool/schema hashes.
+All tools are annotated `readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false` (`src/opencitadel_ops_collector/server.py`).
 
-## Configuration reference
+| Tool | Arguments (bounds) | Upstream | `data` fields | Evidence types |
+| --- | --- | --- | --- | --- |
+| `get_capabilities` | — | none | capability manifest (returned directly, not enveloped) | — |
+| `k8s_workload_summary` | `namespace`, `workload_ids` (≤ 100), `window_seconds` (60–3600, 3600), `pvc_query_id` | Kubernetes read API (+ registered Prometheus query when `pvc_query_id` is set) | `unavailable_replicas`, `not_ready_workloads`, `workloads`, `restart_count_1h`, `pending_pods`, `failed_jobs`, `stale_cronjobs`, `node_pressures`, `max_pvc_utilization_percent` | `summary`, `resource_refs` (+ `metric_sample`) |
+| `k8s_recent_events` | `namespace`, `since_seconds` (60–86400, 3600), `limit` (1–200, 100) | Kubernetes events | `warning_events`, `high_risk_count` (`FailedMount`, `FailedScheduling`, `FailedAttachVolume`, `BackOff`) | `summary`, `resource_refs` |
+| `k8s_pod_logs` | `namespace`, `pod`, `container`, `tail_lines` (1–200, 100), `since_seconds` (1–3600, 600) | Pod logs (≤ 32 KiB read) | `pod`, `container`, `log_excerpt` | `log_excerpt` |
+| `prom_query` | `query_id`, `window_seconds` (60–3600, 300) | Registered Prometheus `/api/v1/query` | `query_id`, `value` (first sample), `samples`, `window_seconds` | `metric_sample` |
+| `http_probe` | `probe_id` | Registered URL, `GET`, redirects refused | `probe_id`, `status_code`, `latency_ms`, `healthy`, `body_fingerprint` | `summary` |
+| `certificate_status` | `probe_id` | TLS handshake to a registered `https` URL | `probe_id`, `subject`, `issuer`, `not_after`, `days_remaining` | `tls_chain` |
+| `backup_status` | `backup_id` | Registered status URL (JSON with `last_success_at`, `state`) | `backup_id`, `last_success_at`, `age_hours`, `state` | `backup_metadata` |
+| `dependency_status` | `dependency_id` | TCP connect to each registered host:port | `dependency_id`, `healthy`, `dependencies[]` (`kind`, `healthy`, `latency_ms`, `error`) | `summary` |
 
-Configuration is environment-only and uses the `OPS_COLLECTOR_` prefix. Structured values are JSON.
+Workload and pod references in `data` use the form `kind/name` (for example `deployment/opencitadel-api`). `workload_ids` filters the summary to those references; with an empty list every workload in the namespace is summarized.
 
-| Variable             | Default / range                          | Purpose                                                                                                   |
-| -------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `TARGET_REF`         | `opencitadel-local`                      | Stable identity matched by the Pack                                                                       |
-| `ALLOWED_NAMESPACES` | `["opencitadel"]`                        | Non-empty namespace allowlist                                                                             |
-| `ALLOWED_WORKLOADS`  | `{}`                                     | JSON map of namespace to allowed workload ids; an empty list allows all workloads in an allowed namespace |
-| `PROMETHEUS_QUERIES` | `{}`                                     | Map of query id to `base_url`, fixed `promql`, and optional timeout                                       |
-| `HTTP_PROBES`        | `{}`                                     | Map of probe id to `url`, expected status list, and optional timeout                                      |
-| `CERTIFICATE_PROBES` | `{}`                                     | Map of probe id to HTTPS `url` and optional timeout                                                       |
-| `BACKUPS`            | `{}`                                     | Map of backup id to `status_url` and optional timeout                                                     |
-| `DEPENDENCIES`       | `{}`                                     | Map of id to one target or a list of `{kind,host,port,timeout_seconds}`                                   |
-| `TOKEN`              | No valid default; at least 32 characters | Required for streamable HTTP; every request needs `Authorization: Bearer <token>`                         |
-| `TRANSPORT`          | `streamable-http`                        | `streamable-http` or development-only `stdio`                                                             |
-| `ALLOW_STDIO`        | `false`                                  | Must also be true before stdio can start                                                                  |
-| `HOST` / `PORT`      | `0.0.0.0` / `8090`                       | Listener for streamable HTTP (`/mcp`)                                                                     |
-| `CONCURRENCY`        | `4`, range 1–8                           | Maximum simultaneous probes                                                                               |
-| `MAX_OUTPUT_BYTES`   | `65536`, max 1 MiB                       | Serialized response cap                                                                                   |
-| `MAX_ROWS`           | `200`, max 1000                          | Tabular/sample cap                                                                                        |
-| `MAX_ARRAY_ITEMS`    | `200`, max 1000                          | Per-array cap                                                                                             |
-| `MAX_STRING_CHARS`   | `32768`, max 131072                      | Per-string cap                                                                                            |
+### Envelope
 
-The complete variable name is the prefix plus the table name, for example `OPS_COLLECTOR_HTTP_PROBES`.
+Every probe returns a `CollectorEnvelope` (`contracts.py`): `schema_version` 1, `request_id`, `target_ref`, `collected_at`, `duration_ms`, `status` (`ok`, `error`, `unavailable`, `denied`), `data`, `evidence`, `warnings` (truncation markers) and on failure `error_code` / `error_message`.
 
-Example Helm values use native YAML objects and render them to JSON:
+| Error code | Status | Cause |
+| --- | --- | --- |
+| `NAMESPACE_DENIED`, `PROBE_DENIED` | `denied` | Namespace not allowlisted, workload not allowlisted, id not registered, cross-host or private redirect |
+| `AUTH_FAILED`, `TARGET_NOT_FOUND`, `RATE_LIMITED`, `UPSTREAM_UNAVAILABLE` | `unavailable` | Upstream HTTP 401/403, 404, 429, ≥ 500 or network error |
+| `UPSTREAM_TIMEOUT` | `unavailable` | Timeout |
+| `OUTPUT_TOO_LARGE`, `SCHEMA_MISMATCH` | `error` | Serialized output above `MAX_OUTPUT_BYTES`; other value errors |
+| `INTERNAL_ERROR` | `error` | OS/runtime failure (message redacted) |
+
+Rate-limited and unavailable upstream calls are retried once. Each evidence item is `{type, ref: collector://evidence/<uuid>/<type>, sha256, target_ref, expires_at}`; `sha256` is the digest of the canonical (sorted, compact) JSON of `data`, and `expires_at` is seven days out. The platform recomputes that digest before it trusts the evidence.
+
+### Capability manifest
+
+`get_capabilities` returns `schema_version` 1, `collector_version`, `target_ref`, `enabled_tools`, `input_schema_hashes`, `output_schema_hashes` and `overall_capability_hash` (SHA-256 over the rest). Every probe shares the same output schema hash (the envelope's JSON schema). Pack checks pin it in `output_schema_hash`, and Runs pin `overall_capability_hash`; changing the Collector version or tool schemas therefore requires revalidating Packs.
+
+## Configuration
+
+Environment only, prefix `OPS_COLLECTOR_`, structured values as JSON (`config.py`).
+
+| Variable | Default / range | Purpose |
+| --- | --- | --- |
+| `OPS_COLLECTOR_TARGET_REF` | `opencitadel-local` | Identity stamped on every envelope; must equal the Pack `target_ref` |
+| `OPS_COLLECTOR_ALLOWED_NAMESPACES` | `["opencitadel"]` | Non-empty, unique namespace allowlist |
+| `OPS_COLLECTOR_ALLOWED_WORKLOADS` | `{}` | `{namespace: ["deployment/name", ...]}`; when set for a namespace, every requested `workload_ids` entry must be listed |
+| `OPS_COLLECTOR_PROMETHEUS_QUERIES` | `{}` | `{id: {base_url, promql, timeout_seconds≤120}}` |
+| `OPS_COLLECTOR_HTTP_PROBES` | `{}` | `{id: {url, expected_statuses (default 200–299), timeout_seconds≤120}}` |
+| `OPS_COLLECTOR_CERTIFICATE_PROBES` | `{}` | Same shape; URL must be `https` |
+| `OPS_COLLECTOR_BACKUPS` | `{}` | `{id: {status_url, timeout_seconds≤120}}` |
+| `OPS_COLLECTOR_DEPENDENCIES` | `{}` | `{id: target or [targets]}`, target `{kind: postgres|redis|minio|tcp, host, port, timeout_seconds≤30}` |
+| `OPS_COLLECTOR_TOKEN` | `""` | Bearer token; HTTP transport refuses to start below 32 characters |
+| `OPS_COLLECTOR_TRANSPORT` | `streamable-http` | Or `stdio` (development) |
+| `OPS_COLLECTOR_ALLOW_STDIO` | `false` | Must be `true` before stdio starts |
+| `OPS_COLLECTOR_HOST` / `OPS_COLLECTOR_PORT` | `0.0.0.0` / `8090` | Listener; MCP path `/mcp` |
+| `OPS_COLLECTOR_CONCURRENCY` | `4` (1–8) | Concurrent probes |
+| `OPS_COLLECTOR_MAX_OUTPUT_BYTES` | `65536` (1 KiB–1 MiB) | Serialized `data` cap |
+| `OPS_COLLECTOR_MAX_ROWS` / `_MAX_ARRAY_ITEMS` | `200` (≤ 1000) | Object-key and array caps |
+| `OPS_COLLECTOR_MAX_STRING_CHARS` | `32768` (256–131072) | Per-string cap |
+| `PATROL_DEMO_CONTEXT` | — | Outside a cluster, kubeconfig context to use (otherwise the current context) |
+
+Helm values (`opsCollector.*`) render to these variables:
 
 ```yaml
 opsCollector:
   enabled: true
-  targetRef: production-cluster-a
+  targetRef: cluster-a
   allowedNamespaces: [opencitadel]
-  allowedWorkloads:
-    opencitadel: [opencitadel-api, opencitadel-execution-kernel]
   registeredPrometheusQueries:
     app-5xx-ratio:
       base_url: http://prometheus.monitoring.svc:9090
       promql: sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))
+    pvc-utilization:
+      base_url: http://prometheus.monitoring.svc:9090
+      promql: max(kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes) * 100
   registeredHttpProbes:
-    primary-endpoint:
-      url: https://opencitadel.example.com/api/status
-      expected_statuses: [200]
+    primary-endpoint: {url: "http://opencitadel-api:8000/api/status", expected_statuses: [200]}
   registeredCertificateProbes:
-    primary-tls:
-      url: https://opencitadel.example.com
+    primary-tls: {url: "https://opencitadel.example.com"}
   registeredBackups:
-    primary-database:
-      status_url: https://backup-status.example.internal/latest
+    primary-database: {status_url: "http://backup-status.internal/latest"}
   registeredDependencies:
     primary-dependencies:
-      - { kind: postgres, host: postgres.database.svc, port: 5432 }
-      - { kind: redis, host: redis.cache.svc, port: 6379 }
+      - {kind: postgres, host: opencitadel-postgres, port: 5432}
+      - {kind: redis, host: opencitadel-redis, port: 6379}
 ```
 
-The built-in Kubernetes baseline references `pvc-utilization`, `app-5xx-ratio`, `primary-tls`, `primary-database`, `primary-dependencies`, and `primary-endpoint`. The UI wizard enables every baseline check, so register every id before validation. Custom API clients may instead submit a full Pack config with selected checks disabled.
+These ids are the ones the built-in `kubernetes-baseline-v1` template references. Registered probes send no credentials: point them at internal, minimal status endpoints and never put secrets in a URL.
 
-## Run locally
+## Security properties
 
-Streamable HTTP (`/mcp`, port `8090`) is the default:
+- Kubernetes access uses the Pod ServiceAccount (in-cluster config); the reader never requests Secrets, exec or attach (`k8s_client.py`).
+- Redaction before bounding: bearer/authorization values, `password|token|secret|api_key=` pairs, database connection URLs, cookies and JWT-shaped strings in text; keys containing `password`, `secret`, `token`, `authorization`, `cookie` or `dsn` are replaced (`redaction.py`).
+- HTTP probes do not follow redirects; a redirect is `PROBE_DENIED`.
+- HTTP transport requires `Authorization: Bearer <token>` compared in constant time (`http_auth.py`); a missing or weak token aborts startup.
+- Container: UID/GID 10001, read-only root filesystem, all capabilities dropped, `RuntimeDefault` seccomp (Kubernetes), 32 MiB `/tmp`.
+
+## Run
 
 ```bash
 docker compose --profile patrol up -d --build opencitadel-ops-collector
 ```
 
-The Compose profile is useful for transport/configuration checks and non-Kubernetes registered probes. It does not mount a host kubeconfig. For real Kubernetes observations, deploy with the Helm or Kustomize ServiceAccount instead of adding a privileged host credential mount.
+The Compose service passes only target ref, namespaces, token, HTTP probes and dependencies, and mounts no kubeconfig; Kubernetes tools return errors there. For a real cluster use Helm (`opsCollector.enabled=true`) or `deploy/kustomize/ops-collector` (empty token Secret, must be filled). Deployment, RBAC and NetworkPolicy details: [Ops Patrol operations](../docs/operations/ops-patrol.md).
 
-For a fresh Compose installation, `make configure` generates and saves a strong `OPS_COLLECTOR_TOKEN` in `.env`; existing installations keep their token. Compose passes namespace, HTTP-probe, and dependency registrations only; use an override or Helm/Kustomize for Prometheus, certificate, backup, and workload registries. The Collector joins both the application and Ops networks for local probes and publishes no host port; bearer authentication is its primary access boundary.
-
-For development-only stdio:
-
-```bash
-OPS_COLLECTOR_ALLOW_STDIO=true uv run opencitadel-ops-collector --transport stdio
-```
-
-Never enable stdio in the production deployment.
-
-## Kubernetes deployment
-
-- Helm: set `opsCollector.enabled=true` and configure the registries in `deploy/helm/opencitadel/values.yaml`.
-- Kustomize: use `deploy/kustomize/ops-collector` as a base and patch its image, target ref, allowlists, and registered-target environment values.
-- Keep the Service `ClusterIP`; only API and the execution kernel should reach port 8090.
-- Keep the read-only ServiceAccount. It excludes Secrets, exec, attach, impersonation, and all mutation verbs.
-- Review NetworkPolicy egress against the exact Kubernetes API and registered target locations. The registry is the application-layer SSRF boundary; NetworkPolicy is defense in depth.
-
-The container runs as UID/GID 10001 with a read-only root filesystem, all Linux capabilities dropped, `RuntimeDefault` seccomp, and only a bounded writable `/tmp`.
-
-The HTTP process refuses to start if the token is missing or shorter than 32 characters. Helm generates and persists the token when enabled; `opsCollector.token` remains an explicit override; the Kustomize base Secret is empty and must be provisioned before apply. Configure `Authorization: Bearer <token>` in encrypted integration headers. TCP health probes verify only listener reachability, not Kubernetes/registered-target readiness or authenticated calls. Kubernetes manifests set `RuntimeDefault` seccomp; Compose sets non-root, read-only root, dropped capabilities, and `no-new-privileges`.
-
-## Authentication and data handling
-
-Kubernetes access uses the Pod ServiceAccount; that credential never becomes a tool argument or response field. The Developer Preview does not accept arbitrary authorization headers for registered Prometheus/HTTP/backup probes. Use network-internal, least-data status endpoints that do not require application credentials, or disable the check. Never place credentials in a registered URL.
-
-The Collector redacts authorization-shaped values, passwords, API keys, tokens, connection strings, cookies, JWT-shaped values, and secret-shaped object fields before output limiting. Do not rely on redaction as the only control: make status responses minimal and never expose the Collector publicly.
-
-## Development and verification
+Development over stdio:
 
 ```bash
 cd ops-collector
 uv sync --frozen
+OPS_COLLECTOR_ALLOW_STDIO=true uv run opencitadel-ops-collector --transport stdio
+```
+
+## Tests
+
+```bash
+cd ops-collector
 uv run pytest -q
 ```
 
-The destructive golden-fixture lab is run only from the repository root with `./scripts/run-patrol-fixtures.sh`. See `demo/patrol/README.md`; never apply those fixtures to a shared cluster.
+CI runs this in the "Ops Collector tests" job. `tests/integration/test_golden_fixtures.py` checks the fixture structure in CI; its live cases only run inside the local kind lab (`make test-patrol-fixtures`, see [demo/patrol](../demo/patrol/README.md)).
 
-## Related documentation
+## Related
 
 - [Ops Patrol architecture](../docs/architecture/ops-patrol.md)
 - [Ops Patrol operations](../docs/operations/ops-patrol.md)
-- [Run a Patrol](../docs/tutorials/06-ops-patrol.md)
+- [Tutorial 06](../docs/tutorials/06-ops-patrol.md)
+- [Ops Actuator](../ops-actuator/README.md)

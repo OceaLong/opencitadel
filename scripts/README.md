@@ -1,76 +1,100 @@
-[English](README.md) · [简体中文](README.zh-CN.md)
-
 # Repository Scripts
 
-Operational and documentation maintenance scripts at the repository root.
+[中文](README.zh-CN.md)
+
+Operational, test and documentation scripts run from the repository root.
+Most are wrapped by `make` targets.
 
 ## Scripts
 
-| Script                                                                                                                       | Purpose                                                                                                                                          |
-| ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [`backup.sh`](backup.sh) / [`backup_tool.py`](backup_tool.py)                                                                | Quiesced Compose database + object backup with integrity manifest                                                                                |
-| [`verify-backup.sh`](verify-backup.sh) / [`restore.sh`](restore.sh)                                                          | Offline checks and a fresh-volume recovery drill; see the [runbook](../docs/operations/deployment.md#local-compose-backup-and-isolated-recovery) |
-| [`configure-local.sh`](configure-local.sh) | Generate and persist first-install credentials without starting containers (`make configure`) |
-| [`quickstart.sh`](quickstart.sh)                                                                                             | First-run onboarding: create `.env`, build `opencitadel-sandbox`, start Compose stack                                                            |
-| [`check-docs.sh`](check-docs.sh)                                                                                             | CI documentation checks: bilingual pairs, index coverage, stale content guards                                                                   |
-| [`run-acceptance-e2e.sh`](run-acceptance-e2e.sh)                                                                             | Own an isolated full-stack acceptance run, evidence manifest, and exact-label cleanup                                                            |
-| [`run-patrol-fixtures.sh`](run-patrol-fixtures.sh)                                                                           | Create a disposable kind cluster, run/reset 20 Patrol cases, verify Collector read-only access, and score the gate                               |
-| [`score_patrol_fixtures.py`](score_patrol_fixtures.py)                                                                       | Validate the machine-readable Patrol fixture result; normally invoked by the runner                                                              |
-| [`drive_remediation_fixture.py`](drive_remediation_fixture.py)                                                               | Deterministic, LLM-free harness for the remediation fixture; invoked by `run-patrol-fixtures.sh` when `PATROL_RUN_REMEDIATION_FIXTURE=true`      |
-| [`verify_evidence_package.py`](verify_evidence_package.py)                                                                   | Verify an evidence package ZIP offline (manifest HMAC signature + per-file SHA-256 digests)                                                      |
-| [`seed_execution_visualization.py`](seed_execution_visualization.py) / [`execution_capacity/`](execution_capacity/README.md) | Owned historical capacity source construction, finite live load and reference evidence tooling; full AC21 runtime gate remains incomplete        |
-| [`acceptance/`](acceptance/)                                                                                                 | Python helpers behind `run-acceptance-e2e.sh`: ownership-safe orchestration (`runner.py`) and evidence manifests (`manifest.py`)                 |
+| Script | Make target | Purpose |
+| --- | --- | --- |
+| [`quickstart.sh`](quickstart.sh) | `make quickstart` | Create or reuse `.env`, build the sandbox image, start Compose and wait for readiness; `--demo` adds the `local,patrol,demo` profiles and runs `python -m app.seed_demo` |
+| [`configure-local.sh`](configure-local.sh) | `make configure` | Create `.env` with generated secrets without starting containers; sourced by `quickstart.sh` |
+| [`backup.sh`](backup.sh) | | Quiesced backup of the local Compose PostgreSQL and bundled MinIO with a hashed manifest |
+| [`verify-backup.sh`](verify-backup.sh) | | Offline check of a backup manifest and its payloads |
+| [`restore.sh`](restore.sh) | | Recovery drill into fresh volumes and an isolated PostgreSQL container |
+| [`backup_tool.py`](backup_tool.py) | | Implementation behind the three backup scripts (standard library + Docker CLI) |
+| [`verify_evidence_package.py`](verify_evidence_package.py) | | Offline verification of an evidence package ZIP: Ed25519 signatures against trusted keys, optional HMAC, per-member SHA-256, optional RFC 3161 / transparency-log anchor |
+| [`run-acceptance-e2e.sh`](run-acceptance-e2e.sh) | `make acceptance-e2e` | Local full-stack acceptance; runs `python -m scripts.acceptance.runner` |
+| [`acceptance/`](acceptance/) | | Runner, evidence manifests, capacity and fault helpers behind the acceptance run; `compose.loopback.yml` binds host ports to loopback |
+| [`run-patrol-fixtures.sh`](run-patrol-fixtures.sh) | `make test-patrol-fixtures` | Create a disposable kind cluster, replay the Ops Patrol fixtures in `demo/patrol/fixtures/` and score them |
+| [`score_patrol_fixtures.py`](score_patrol_fixtures.py) | | Writes the measured fixture score; called by the runner |
+| [`drive_remediation_fixture.py`](drive_remediation_fixture.py) | | LLM-free driver for fixture 21 (Actuator remediation); used when `PATROL_RUN_REMEDIATION_FIXTURE=true` |
+| [`seed_execution_visualization.py`](seed_execution_visualization.py) | | Deterministic capacity fixture construction used by the capacity tooling |
+| [`execution_capacity/`](execution_capacity/) | `make test-capacity` | Capacity source, live load and reference-evidence tooling with its own tests |
+| [`check-docs.sh`](check-docs.sh) | | Documentation checks used by CI: bilingual pairs and size parity, index coverage, link resolution, diagram references, banned terms, env-template consistency |
+| [`tests/`](tests/) | | Unit tests for backup tooling, quickstart, Nginx rendering and the evidence verifier, plus live-stack checks `egress_allowlist_check.sh` and `mcp_runner_compose_check.sh` |
 
-## Usage
+## Quickstart and configuration
 
-`acceptance/` holds the Python orchestration behind the E2E runner;
-`execution_capacity/` holds capacity source and proof tooling. Capacity tests
-live in `execution_capacity/tests/` and run with `make test-capacity` from the
-repository root, using the API dependency environment. This includes large
-local proof fixtures and is separate from the default API test collection.
-Passing these helper tests does not establish full AC21 acceptance.
+`quickstart.sh` needs Docker with Compose v2 and a running daemon. It never
+overwrites stored secrets; an existing `.env` without any installation secret
+is refused. `make configure` prepares `.env` without Docker. Behavior, generated
+keys and derived gateway settings are described in
+[Deployment](../docs/operations/deployment.md#quick-start).
 
-Quickstart requires a running Docker daemon (`docker info` must succeed). It
-checks this before creating configuration or building images. `make configure`
-can still prepare configuration without Docker.
+## Backup and recovery
 
 ```bash
-# Recommended first run (also: make quickstart)
-bash scripts/quickstart.sh
-
-# Prepare only; no Docker startup and no interactive input
-make configure
-
-# Documentation consistency (run before docs PRs)
-./scripts/check-docs.sh
-
-# Full acceptance attempt (AC21 prerequisites described in e2e/README.md); removes only owned volumes
-./scripts/run-acceptance-e2e.sh --disposable
-
-# Destructive fixtures, but only inside the script-created disposable kind cluster
-./scripts/run-patrol-fixtures.sh
+bash scripts/backup.sh [backups/<name>]
+bash scripts/verify-backup.sh backups/<name>
+bash scripts/restore.sh backups/<name> restore_<target>
 ```
 
-Do not invoke individual Patrol fixture setup manifests against a shared context. The runner enforces a `kind-opencitadel-patrol-*` context and disposable namespace label, and removes the cluster unless `PATROL_KEEP_DEMO_CLUSTER=true` is explicitly set for debugging.
+Only the bundled MinIO backend is supported. The backup stops application
+services during the dump. The restore is a drill that ends with
+`payload_verified` and `application_smoke_verified: false`. See
+[Deployment: Backup and recovery](../docs/operations/deployment.md#backup-and-recovery-compose).
 
-The acceptance runner is the only supported full-stack E2E entrypoint. It
-allocates a unique Compose project and run id, validates loopback ports, emits
-`tmp/acceptance/<run-id>/manifest.json`, and requires exact project/run labels
-before inspecting or removing Docker resources. Omit `--disposable` to retain
-only project volumes and product history for investigation; containers,
-networks, and dynamic Sandboxes are always drained. Never substitute a broad
-`docker system prune` or a fixed Compose project name.
+## Evidence verification
 
-For full or `execution` acceptance, AC21 additionally requires report/fixture
-inputs and a trusted private `OfflineProofContext`. The CLI currently does not
-construct that context, and full reference collection/reuse remains incomplete.
-See the [acceptance status](../e2e/README.md#ac21-capacity-prerequisite-and-current-status)
-before interpreting a product-test result as a passing release gate.
+```bash
+python scripts/verify_evidence_package.py package.zip --public-keys keys.json [--tsa-root tsa-root.pem]
+```
+
+`keys.json` is an archived copy of the signing keys served by
+`GET /api/compliance/signing-keys`. Set `AUDIT_SIGNING_KEY` to also check the
+HMAC signature. Exit codes: `0` verified, `1` a check failed, `2` usage or
+unusable trusted inputs, `3` not fully trusted (embedded keys only, or an
+anchor that cannot be verified offline).
+
+## Acceptance and Patrol fixtures
+
+Both are local-only and not run in CI.
+
+```bash
+make acceptance-e2e
+./scripts/run-acceptance-e2e.sh --disposable
+make test-patrol-fixtures
+```
+
+The acceptance runner owns a unique Compose project and run id and only
+removes resources carrying its exact labels; see [E2E](../e2e/README.md).
+
+`run-patrol-fixtures.sh` needs `kind`, `kubectl` and Docker. It creates
+`kind-opencitadel-patrol-<timestamp>` (node image `PATROL_KIND_NODE_IMAGE`,
+default `kindest/node:v1.35.0`), refuses any context not named
+`kind-opencitadel-patrol-*`, validates fixtures with a server-side dry run,
+replays fixtures 01–20 read-only and deletes the cluster unless
+`PATROL_KEEP_DEMO_CLUSTER=true`. `PATROL_RUN_REMEDIATION_FIXTURE=true` also
+builds the Actuator and runs fixture 21. Never apply fixture manifests to a
+shared cluster. See [Ops Patrol fault lab](../demo/patrol/README.md).
+
+## Documentation checks
+
+```bash
+./scripts/check-docs.sh
+```
+
+Run before changing docs. It requires every doc under `docs/` and every module
+README to exist as an English/Chinese pair, links in `docs/README.md` to every
+doc, resolvable relative links and images, PNG-only diagrams that are all
+referenced, and no removed terms.
 
 ## Related
 
+- [Deployment](../docs/operations/deployment.md)
 - [Self-host in 10 minutes](../docs/tutorials/01-self-host-10-minutes.md)
-- [Documentation maintenance checklist](../docs/MAINTENANCE_CHECKLIST.md)
-- [Deterministic full-stack acceptance](../e2e/README.md)
-- [Deploy scripts](../deploy/scripts/README.md) — production host tuning
-- [Ops Patrol fault lab](../demo/patrol/README.md)
+- [E2E acceptance](../e2e/README.md)
+- [Deploy scripts](../deploy/scripts/README.md)

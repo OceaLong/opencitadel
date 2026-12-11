@@ -1,6 +1,7 @@
 """Local supervision proof; real PostgreSQL fencing is tested separately."""
 
 import asyncio
+import gc
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -20,6 +21,23 @@ from tests.app.application.execution.test_activity_worker import (
     Handler,
     claim,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_gc_pauses():
+    """These tests assert lease timing at a 90 ms claim TTL.
+
+    A full collection on the heap left by a large test session can pause the
+    event loop for longer than that, so the lease lapses before the handler
+    task ever starts. Collect up front and keep the collector off while each
+    test runs.
+    """
+    gc.collect()
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.enable()
 
 
 def worker_for(store, handler, *, service=None, **kwargs):
@@ -264,14 +282,16 @@ async def test_unresponsive_handler_quarantines_slot_and_stops_further_claims():
     )
     try:
         with pytest.raises(ActivityWorkerUnresponsiveError):
-            await asyncio.wait_for(worker.run_once(now=NOW, limit=1), timeout=0.5)
+            # Hang guards only (generous for loaded CI runners); the behavior
+            # under test is driven by the 0.02s cancellation grace.
+            await asyncio.wait_for(worker.run_once(now=NOW, limit=1), timeout=5)
         with pytest.raises(ActivityWorkerUnresponsiveError):
             await worker.run_once(now=NOW, limit=1)
         assert len(store.claims) == 1
         assert [c.command_type for c, _ in service.commands] == ["MarkActivityCallStarted"]
     finally:
         release.set()
-        await asyncio.wait_for(exited.wait(), timeout=0.2)
+        await asyncio.wait_for(exited.wait(), timeout=5)
         await asyncio.gather(*worker._drainers)
 
 

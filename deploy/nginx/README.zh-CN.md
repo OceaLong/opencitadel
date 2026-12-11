@@ -2,71 +2,93 @@
 
 [English](README.md)
 
-OpenCitadel 边缘网关对外暴露 **8088**（HTTP）或 **443**（启用 HTTPS 时），反向代理至 API 与 UI 容器。
+`opencitadel-nginx` 是 Compose 的边缘网关，也是应用唯一对宿主暴露端口的服务：
+它在同一个 Origin 下提供 UI 与 API，启用 HTTPS 时终止 TLS，并添加安全响应头。
+Kubernetes 部署改用 Ingress（见 [Helm Chart](../helm/opencitadel/README.zh-CN.md)）。
 
-## 在栈中的位置
+![Compose 拓扑](../../docs/assets/diagrams/deploy-compose-topology.png)
 
-![nginx gateway](../../docs/assets/diagrams/nginx-gateway.png)
+## 路由
 
-| 路径     | 上游                   | 说明                          |
-| -------- | ---------------------- | ----------------------------- |
-| `/api/*` | `opencitadel-api:8000` | SSE 聊天、WebSocket VNC、REST |
-| `/`      | `opencitadel-ui:3000`  | Next.js App Router            |
+| Location | 上游 | 说明 |
+| --- | --- | --- |
+| `/api/` | `opencitadel-api:8000` | REST、SSE（`/api/sessions/{id}/chat`）、VNC WebSocket（`/api/sessions/{id}/vnc`） |
+| `/` | `opencitadel-ui:3000` | Next.js 应用，透传 WebSocket 升级 |
 
-修改 `FRONTEND_BASE_URL` 后运行 `make quickstart`，自动推导网关域名、TLS 模式与
-宿主端口，OAuth 和 Cookie 默认值也使用同一个 Origin。显式域名/TLS/端口覆盖继续支持，
-分类见 [`deploy/config/.env.reference`](../config/.env.reference)。证书由运维提供，
-渲染 Nginx 配置不会申请证书。
+上游通过 Docker 内置 DNS 在请求时解析（`resolver 127.0.0.11 valid=10s`，
+`proxy_pass` 使用变量），因此重建 API 或 UI 容器后 Nginx 不会指向旧 IP 而返回 502。
 
-## 配置文件
+## 文件
 
-| 文件                                                                           | 用途                                                        |
-| ------------------------------------------------------------------------------ | ----------------------------------------------------------- |
-| [nginx.conf](nginx.conf)                                                       | 全局 gzip、`client_max_body_size`、WebSocket 映射           |
-| [templates/default.http.conf.template](templates/default.http.conf.template)   | HTTP server 块                                              |
-| [templates/default.https.conf.template](templates/default.https.conf.template) | HTTPS server 块（TLS 证书）                                 |
-| [generate-config.sh](generate-config.sh)                                       | 根据推导的域名/TLS 配置渲染模板，HTTPS 重定向使用公开 Origin |
+| 文件 | 用途 |
+| --- | --- |
+| [`nginx.conf`](nginx.conf) | 全局设置：`server_tokens off`、gzip、`client_max_body_size 100m`、`$connection_upgrade` 映射、`include /etc/nginx/conf.d/*.conf` |
+| [`templates/default.http.conf.template`](templates/default.http.conf.template) | 80 端口 HTTP server |
+| [`templates/default.https.conf.template`](templates/default.https.conf.template) | 80 端口跳转 + 443 端口 TLS server |
+| [`generate-config.sh`](generate-config.sh) | 入口钩子，把一个模板渲染为 `/etc/nginx/conf.d/default.conf` |
+| `letsencrypt/` | 空占位目录；未设置 `LETSENCRYPT_DIR` 时挂载到 `/etc/letsencrypt` |
 
-Compose 将生成后的配置挂载到 `opencitadel-nginx` 服务。详见[生产部署](../../docs/operations/deployment.zh-CN.md)与 [HTTPS 配置](../../docs/operations/https-domain-setup.zh-CN.md)。
+Compose 把模板挂载到 `/etc/nginx/templates-src`（而不是镜像默认的
+`/etc/nginx/templates`，否则自带的 envsubst 钩子会用空域名渲染它们），并把
+`generate-config.sh` 挂载为 `/docker-entrypoint.d/40-generate-config.sh`。渲染结果
+存放在 `nginx_conf` 卷中。
 
-Compose 默认将宿主 `NGINX_PORT=8088` 映射到容器 80，`NGINX_HTTPS_PORT=443` 映射到容器 443。HTTP 模板只监听 80；HTTPS 模板在 80 重定向并在 443 终止 TLS。启动脚本从 `/etc/nginx/templates-src` 渲染到命名卷的 `/etc/nginx/conf.d/default.conf`；域名为空时 HTTP 使用 `_`，HTTPS 则拒绝启动。启用 HTTPS 必须设置 `LETSENCRYPT_DIR` 并提供已有证书。HTTP/HTTPS 均设置 CSP、nosniff 和 Referrer-Policy，仅 HTTPS 设置 HSTS。
+## 渲染规则
 
-## 上传大小限制
+`generate-config.sh` 读取 `OPENCITADEL_DOMAIN`、`HTTPS_ENABLED`、
+`FRONTEND_BASE_URL`、`NGINX_HTTPS_PORT`：
 
-```nginx
-client_max_body_size 100m;
+- `HTTPS_ENABLED` 不属于 `true|TRUE|1|yes|YES`：渲染 HTTP 模板；域名为空时使用
+  `server_name _`。
+- 启用 HTTPS：域名必填。跳转目标取 `FRONTEND_BASE_URL`，为空时取
+  `https://<domain>[:NGINX_HTTPS_PORT]`，且必须是不带路径的 `https://` Origin。
+  证书读取 `/etc/letsencrypt/live/<domain>/fullchain.pem` 与 `privkey.pem`，只允许
+  TLS 1.2 与 1.3。
+- 任一条件不满足即非零退出，容器无法启动。
+
+Compose 把 `NGINX_PORT`（默认 `8088`）映射到容器 80 端口，`NGINX_HTTPS_PORT`（默认
+`443`）映射到 443。`make quickstart` 从 `FRONTEND_BASE_URL` 推导端口、域名和
+`HTTPS_ENABLED`，`.env` 中的显式值优先。真实域名的操作步骤见
+[部署：域名与 HTTPS](../../docs/operations/deployment.zh-CN.md#域名与-https)。
+渲染过程从不申请证书。
+
+## 响应头
+
+两个模板都下发 `X-Content-Type-Options: nosniff`、
+`Referrer-Policy: strict-origin-when-cross-origin` 和以下 CSP：
+
+```text
+default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';
+img-src 'self' data: blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'
 ```
 
-这是所有 POST 请求的**网关上限**。各功能可能有更低限制：
+只有 HTTPS 模板额外下发 `Strict-Transport-Security: max-age=31536000; includeSubDomains`。
+Helm Chart 从 `securityHeaders.contentSecurityPolicy` 注入同一 CSP，两处需保持一致。
 
-| 功能       | 有效限制   | 执行方                                               |
-| ---------- | ---------- | ---------------------------------------------------- |
-| 知识库文档 | 默认 50 MB | Execution Policy `knowledge_base.document.max_bytes` |
+## 流式传输
 
-修改上传上限时需同步 nginx 与类型化 Execution Policy。
+`/api/` 设置 `proxy_buffering off`、`proxy_cache off`、上游请求头
+`X-Accel-Buffering: no`、`gzip off`，`proxy_read_timeout`/`proxy_send_timeout` 为
+86400 秒，连接超时 60 秒。两个 location 都转发 `Upgrade` / `Connection` 与
+`X-Forwarded-*` 头。API 只信任来自 `TRUSTED_PROXY_CIDRS` 的 `X-Forwarded-For`。
 
-## SSE 与 WebSocket
+## 上传大小
 
-`/api/` location 关闭缓冲并设置长超时以支持流式传输：
+`client_max_body_size 100m` 是所有请求体的上限，各功能可以更严格；知识库文档受
+Execution Policy 字段 `knowledge_base.document.max_bytes` 限制（默认 50 MiB，最大
+500 MiB）。把策略调到 100 MB 以上时，需要同步提高 Nginx 上限。
 
-- `proxy_buffering off`、向上游传递 `X-Accel-Buffering: no`、`gzip off`
-- `proxy_read_timeout` / `proxy_send_timeout`：86400s
-- 通过 `nginx.conf` 中 `$connection_upgrade` 映射支持 WebSocket 升级
+## 排查
 
-用于 `/api/sessions/{id}/chat` SSE 与 `/api/sessions/{id}/vnc` WebSocket。
-
-## 动态上游 DNS
-
-模板使用 Docker 内置 DNS（`resolver 127.0.0.11`）与变量上游主机名，避免容器重建后 IP 变化导致 502：
-
-```nginx
-set $api_upstream opencitadel-api;
-proxy_pass http://$api_upstream:8000$request_uri;
+```bash
+docker compose logs opencitadel-nginx          # "Generated nginx config (...)" 或错误信息
+docker compose exec opencitadel-nginx cat /etc/nginx/conf.d/default.conf
+docker compose exec opencitadel-nginx nginx -t
 ```
+
+`scripts/tests/test_nginx_config.py` 覆盖渲染脚本。
 
 ## 相关文档
 
-- [系统架构](../../docs/architecture/overview.zh-CN.md)
-- [生产部署](../../docs/operations/deployment.zh-CN.md)
-- [HTTPS 与域名](../../docs/operations/https-domain-setup.zh-CN.md)
-- [知识库摄取](../../docs/architecture/knowledge-base-ingestion.zh-CN.md) — 文档大小限制
+- [部署](../../docs/operations/deployment.zh-CN.md)
+- [安全](../../docs/architecture/security.zh-CN.md)

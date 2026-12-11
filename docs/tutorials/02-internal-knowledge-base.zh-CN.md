@@ -1,170 +1,191 @@
+# 教程 2：搭建并使用内部知识库
+
 [English](02-internal-knowledge-base.md)
 
-# 构建并使用内部知识库
+本教程创建一个文档知识库，观察第一个版本发布，用带引用、固定版本的方式提问，
+然后在不打断读者的前提下更新内容。知识库的每次变更都会产生一个新的不可变**版本**；
+会话绑定到某个已发布版本，直到你主动升级。机制说明见
+[知识库](../architecture/knowledge-base.zh-CN.md)。
 
-本教程将创建版本化知识库、跟踪构建、启动固定版本的 Ask/Agent 会话，并在没有检索中断的前提下安全更新内容。
+前提：已有一个配置了对话绑定的实例（[教程 1](01-self-host-10-minutes.zh-CN.md)）。
+文本文档建索引完全不需要模型；Ask 和 Agent 回答需要对话模型。
 
-## 1. 创建逻辑知识库
+## 1. 先决定开哪些能力
 
-在目标工作区打开 **知识库**，创建名称稳定的资料库，例如“研发手册”。新安装默认使用文本
-提取和关键词检索；上传、索引文本资料无需推理模型，Ask 与 Agent 生成回答仍需配置 Chat 模型。
+知识库处理遵循系统**执行策略**中的**知识库**分组（账号菜单 → **系统设置** →
+**运行时策略**，仅管理员可改，审计员只读）。新安装默认是基础模式：
 
-分块与检索行为遵循系统当前的 Execution Policy，由管理员在 **设置 → 运行时策略** 管理。
-升级保留已有策略 Revision 与进行中的任务，不会用新安装默认值覆盖它们。
+| 字段 | 新安装取值 | 依赖 | 生效时机 |
+| ---- | ---------- | ---- | -------- |
+| `knowledge_base.vector_enabled` | `false` | 向量嵌入用途绑定到 1536 维模型 | 新构建；已有知识库需重新索引 |
+| `knowledge_base.rerank.enabled` | `false` | 任务的对话模型（无需单独的重排绑定） | 之后的 Ask/Agent 运行 |
+| `knowledge_base.graphrag.enabled` | `false` | 对话用途绑定 | 新构建；已有知识库需重新索引 |
+| `knowledge_base.ocr.mode` | `off` | `vision_llm`：对话绑定到开启多模态的模型 | 新增或此前解析失败的文档修订 |
 
-启用增强能力时，先在 **设置 → 推理** 配置所需模型，再开启 Execution Policy 的知识库字段：
+`ocr.mode` 还接受 `rapidocr`，目前只是预留，尚未实现。关键词检索（BM25）始终开启。
+同一分组的其他参数：`chunk.parent_max_chars`（2000）、`chunk.child_max_chars`（400）、
+`chunk.overlap`（50）、`retrieval.final_top_k`（8）、`document.max_bytes`（50 MiB）、
+`document.max_pages`（1000），以及 GraphRAG 预算（`max_chunks`、`max_llm_calls`、
+`max_tokens`、`deadline_seconds`、`concurrency`）。
 
-| 能力 | 所需配置 | 生效范围 |
-| ---- | -------- | -------- |
-| 向量检索 | 1536 维 Embedding 模型及 `embedding` Binding；`vector_enabled=true` | 新构建；已有知识库重建后补充向量 |
-| 重排 | Ask/Agent 当前选择的 Chat 模型，未选择时使用有效 `chat` Binding；`rerank.enabled=true` | 新的 Ask/Agent Run |
-| GraphRAG | 有效 `chat` Binding；`graphrag.enabled=true` | 新构建；已有知识库重建后补充图数据 |
-| 扫描 PDF OCR | 支持视觉的 Chat 模型及 `chat` Binding；`ocr.mode=vision_llm` | 解析新文档修订或之前失败的修订 |
+保存表单会激活一个新的策略修订。升级上来的实例保留原有修订；上表的基础模式取值
+只用于初始化全新数据库。
 
-OCR 初始关闭。请使用可提取文本的 PDF，或在导入扫描件前启用 OCR。策略变更不修改已发布版本
-与进行中的 Run；重建会复用已有提取文本。
+> 如果 `vector_enabled=true` 却没有生效的向量嵌入绑定，发起构建会直接被拒绝
+> （冲突："推理用途尚未配置模型绑定"），而不是产出降级版本。先配好绑定。
 
-当前知识库重排使用任务的 Chat 模型，不消费独立的 `rerank` Binding。
+以开启向量检索为例：在**推理管理**里，在某个端点下新增一个 `embedding` 模型
+（维度 `1536`），把**向量嵌入**绑定到它；再到**运行时策略**打开"启用向量索引"，
+点**保存执行策略**。
 
-此时知识库可能还没有 active 版本。文档数量或 `ready_doc_count` 本身不足以开启生产问答；必须存在已发布的 `ready` 或 `degraded` 版本。
+## 2. 创建知识库
 
-## 2. 添加不可变来源
+在左侧导航打开**知识库**（路由 `/knowledge`），点**新建知识库**。知识库属于当前
+工作区（个人或团队）。刚创建时还没有已发布版本，第一次构建发布之前无法查询。
 
-上传支持的文件，或添加获准的 Web、Confluence、飞书 URL。服务端下载源内容、记录摘要，并创建不可变文档修订。添加内容会创建候选版本和持久构建，不会修改当前 active 版本。
+等价 API：
 
-候选清单复用未变化修订，并保存精确的 `(document_id, document_revision_id)`。源内容变化时会创建新修订，而不是覆盖旧字节。
+```text
+POST /api/knowledge-bases            {"name": "Engineering Handbook"}
+```
 
-## 3. 跟踪构建
+## 3. 添加文档
 
-资料库视图会显示 active 版本和 active 候选，也可以查看：
+点**添加文档**：
+
+- **文件**：PDF、Office、Markdown 或纯文本；上传 ZIP 会按压缩包来源处理。
+- **网页**：页面 URL。URL 要通过运维策略**来源访问**分组的检查
+  （`source_access.url_allowlist` / `url_denylist`）；私网和元数据地址会被拒绝，
+  端口只允许 80/443。
+
+点**添加并索引**。服务端下载每个来源、记录内容摘要、生成不可变的文档修订，并开始构建
+一个**候选版本**。当前生效版本不受影响。
+
+等价 API（文件先通过 `POST /api/files` 上传）：
+
+```text
+POST /api/knowledge-bases/{kb_id}/documents
+{"file_ids": ["..."], "source_type": "upload"}
+{"urls": ["https://..."], "source_type": "web"}
+```
+
+文件的 `source_type` 为 `upload` 或 `zip`，URL 为 `web`、`confluence` 或 `feishu`。
+
+## 4. 观察构建
+
+知识库卡片显示生效版本和正在构建的候选版本，格式为
+`{state} · {phase} · {progress}%`；**查看构建**可看详情。同样的数据也可以从下面获取：
 
 ```text
 GET /api/knowledge-bases/{kb_id}/versions
 GET /api/knowledge-bases/{kb_id}/versions/{version_id}
+GET /api/knowledge-bases/{kb_id}/ingest          （SSE 进度流）
 ```
 
-流水线会报告解析、分块、关键词索引、向量、图、验证和发布进度。状态含义如下：
+版本最终处于以下状态之一：
 
-| 状态       | 含义                                                  |
-| ---------- | ----------------------------------------------------- |
-| `building` | 候选尚不完整，Ask 和 Agent 都不能使用                 |
-| `ready`    | 已发布，所有配置能力可用                              |
-| `degraded` | 已发布；已索引文档可检索，明确报告失败文档或可选阶段 |
-| `failed`   | 候选未发布；上一个 active 版本持续可读                |
+| 状态 | 含义 |
+| ---- | ---- |
+| `building` | 候选版本构建中，Ask/Agent 不可用 |
+| `ready` | 已发布，所有已开启能力都可用 |
+| `degraded` | 已发布，但 `degraded_reasons` 列出了缺失项 |
+| `failed` | 未发布；之前的生效版本继续服务 |
 
-修订处于 `parsed` 仍不可检索。必须等待候选版本发布，不能用 `ready_doc_count` 绕过检查。
+每个已发布版本都带 `capabilities`（`keyword_search`、`vector_search`、
+`graph_search`）。基础模式的构建是 `ready`，只有 `keyword_search=true`；
+没开启的能力不会让构建降级。可能出现的降级原因：
 
-成功的基础构建状态为 `ready`，能力为 `keyword_search=true`、`vector_search=false`、
-`graph_search=false`。主动关闭增强能力不会使构建降级。
+- `DOCUMENT_PARTIAL`：部分文档解析失败，已索引的文档仍可检索。
+- `EMBEDDING_UNAVAILABLE`：开了向量但没建成，关键词检索照常可用。
+- `GRAPH_PARTIAL`：图谱提取在 GraphRAG 预算、截止时间或单文档上限处停止。
+- `GRAPH_UNAVAILABLE`：图谱提取失败，该版本不提供图检索。
 
-## 4. 处理降级构建
+所有文档都失败，或某个必需阶段失败时，候选版本为 `failed`。不要把文档数或
+`ready_doc_count` 当作"可以查询"的依据，只有已发布的 `ready` 或 `degraded` 版本才算。
 
-部分文档解析失败，或已开启的向量/GraphRAG 能力故障，可能产生如实的 `degraded` 发布。
-请查看版本/构建的 capabilities 和 `degraded_reasons`：
+## 5. 带引用提问
 
-- `vector_search=false` 表示检索继续使用关键词。
-- `graph_search=false` 表示图浏览不可用，且不会返回半成品图。
-- `DOCUMENT_PARTIAL` 表示部分文档解析失败，已成功索引的文档仍可检索。
-- 所有文档解析失败，或分块、关键词、验证、发布等强制阶段失败时，候选会失败，active 版本不变。
-
-图接口本身以 `capability=false` 和空节点、空边表达不可用；详细原因位于版本/构建状态面。
-
-## 5. 启动固定版本的 Ask 或 Agent 会话
-
-在知识库中选择 **Ask** 进行聚焦问答，或选择 **Agent** 执行使用工具的工作流。两种模式都会解析一个明确的已发布版本，并将绑定与会话原子保存。
-
-若 UI 或 API 提供版本选择器，可以选择已发布历史版本；否则选择当前 active 已发布版本。会话上下文会展示所选版本。
-
-后续发布新版本不会改变已有会话。缺失、跨资源、重复、building、failed 或未发布绑定都会被 runner 拒绝。
-
-## 6. 核对引用并读取精确来源
-
-回答中的引用精确标识被索引证据：
+在知识库卡片上点 **Ask**（只读知识工具的聚焦问答）或 **Agent**（完整的工具型任务）。
+两者都会创建绑定到某个具体已发布版本的会话；会话上下文面板的**当前资源版本**里能看到它。
 
 ```text
-(version_id, document_revision_id, doc_id, page_no, chunk_id)
+POST /api/knowledge-bases/{kb_id}/sessions
+{"mode": "ask", "knowledge_base_version_id": null}
 ```
 
-没有页码元数据的来源允许 `page_no` 为空。打开引用时使用版本化来源接口：
+不传 `knowledge_base_version_id` 就绑定当前生效版本。Agent 用 `kb_search` 检索
+（版本有图谱能力时还有 `graph_search`），用 `get_document` 读原文。
+
+每条引用都精确指向证据：
+`(version_id, document_revision_id, doc_id, page_no, chunk_id)`；没有页码的来源
+`page_no` 为空。打开引用时读取的是固定的那一版修订：
 
 ```text
-GET /api/knowledge-bases/{kb_id}/versions/{version_id}/documents/{doc_id}/content
+GET /api/knowledge-bases/{kb_id}/versions/{version_id}/documents/{doc_id}/content?page=3
+GET /api/knowledge-bases/{kb_id}/versions/{version_id}/documents/{doc_id}/content?cursor=...
 ```
 
-可以使用页码过滤，也可以用响应中的 `next_cursor` 继续。响应还包含
-`document_revision_id`、有序内容项、`total` 和 `truncated`。游标不能跨知识库、版本、文档、修订或页码过滤条件复用。
+响应包含 `document_revision_id`、有序的 `items`、`total`、`truncated` 和
+`next_cursor`（`limit` 取 1–200，默认 30）。游标只对同一版本、同一文档、同一过滤条件有效。
 
-因此，即使新版本已发布，旧会话仍能打开当时引用的完全相同来源。
+## 6. 浏览图谱（开启后）
 
-## 7. 浏览知识图
-
-对 `graph_search=true` 的已发布版本，打开图面板，或调用：
+版本 `graph_search=true` 时，打开**图谱**页签，或调用：
 
 ```text
-GET /api/knowledge-bases/{kb_id}/versions/{version_id}/graph?q=term&limit=50
+GET /api/knowledge-bases/{kb_id}/versions/{version_id}/graph?q=deploy&limit=50
 ```
 
-将返回的 `next_cursor` 作为 `cursor` 参数即可继续翻页。节点是真实抽取实体，边连接返回集合中的真实实体端点，边证据可回到精确来源分块。若
-`capability=false`，应改用关键词/向量检索，不能把空图解释成“没有关系”。
+节点是抽取出的实体；每条边的 `evidence` 引用回原始分块。分页时把 `next_cursor`
+作为 `cursor` 传入。返回 `capability=false` 且列表为空，表示该版本不提供图检索，
+而不是"没有关系"。
 
-图处理受分块数、LLM 调用数、Token、并发度和截止时间预算约束。超出预算会降级图能力，但不阻塞关键词发布。
+## 7. 不停服更新
 
-## 8. 更新、重建或移除内容
+每次变更都基于生效清单的副本构建新候选版本：
 
-所有变更都创建候选：
+| 操作 | 界面 | API |
+| ---- | ---- | --- |
+| 添加文档 | **添加文档** | `POST .../{kb_id}/documents` |
+| 删除文档 | 文档行上的删除 | `DELETE .../{kb_id}/documents/{doc_id}` |
+| 按当前策略重建 | **重新索引** | `POST .../{kb_id}/builds` |
+| 重试失败的候选 | **重试** | `POST .../{kb_id}/builds/{build_id}/retry` |
+| 取消运行中的候选 | **取消** | `POST .../{kb_id}/builds/{build_id}/cancel` |
 
-- **新增**：在 copy-on-write 清单中加入新修订。
-- **重建**：从 active 清单重建，不清空 active 数据。
-- **移除**：从下一个清单排除文档，不同步擦除历史证据。
+候选版本校验通过并原子发布之前，读者一直用旧的生效版本。每个知识库同一时间只能有一个
+活跃的候选构建；并发的重复请求会落到已有那个构建上。重新索引会复用已提取的文本，
+所以给已有知识库开向量或 GraphRAG，保存策略后点**重新索引**即可。删除文档只是把它从
+下一个清单里去掉，历史版本里仍然有它。
 
-旧 active 会一直可查询，直到候选验证通过并原子发布。如果候选失败，已有 Ask/Agent 会话和继续使用旧 active 的新会话都不受影响。
+## 8. 主动升级会话
 
-同一知识库只能有一个 active 候选；完全相同的重复命令具备幂等性。
-
-## 9. 重试、取消与恢复
-
-对于失败构建，选择 **重试** 或调用：
+发布新版本不会改变已有会话。在会话上下文面板选**升级上下文**并确认目标版本，或调用：
 
 ```text
-POST /api/knowledge-bases/{kb_id}/builds/{build_id}/retry
+GET  /api/sessions/{session_id}/resource-bindings/knowledge_base/available-versions
+POST /api/sessions/{session_id}/resource-bindings/knowledge_base/upgrade
+     {"target_version_id": "..."}
 ```
 
-重试会从失败候选的不可变清单创建新候选，失败版本仍保留在审计历史中。
+旧绑定保留在历史中，之前的回答和引用仍然可以复现。排查或审计类流程里，继续用旧版本
+往往才是对的。
 
-对于 active queued/running 构建，选择 **取消** 或调用：
+## 9. 保留策略
 
-```text
-POST /api/knowledge-bases/{kb_id}/builds/{build_id}/cancel
-```
+旧版本会一直保留，直到在运维策略**资源留存**分组中开启版本 GC
+（`resource_gc.knowledge_base.enabled`，默认 `false`；`retention_count` 10、
+`retention_min_days` 30、`batch_size` 50）。GC 永远不会删除生效版本、运行中的候选版本，
+以及仍被当前或历史会话绑定引用的版本。删除整个知识库会把它移入**回收站**，可恢复或彻底清除。
 
-该请求在 Run 中记录取消，并在 Activity 边界停止。请继续观察构建状态直到进入终态。如果 Activity Claim 过期，执行内核会安全继续持久构建，或将其标记失败，且不会改变 Active 版本。
+## 检查清单
 
-## 10. 显式升级会话
+- 构建前在策略里开好可选能力，或开启后重新索引。
+- 只查询已发布的 `ready`/`degraded` 版本；看 `capabilities` 和 `degraded_reasons`，
+  不要只看知识库状态。
+- 使用带版本的引用路由；会话显式升级。
+- 保留要求没定之前不要开 GC。
 
-新版本发布后，已有会话仍保持原绑定。使用会话上下文中的升级操作创建新的 current 绑定；旧绑定以
-`is_current=false` 作为历史保留，使过去事件和引用仍可复现。
+## 下一步
 
-只有在希望后续轮次使用新快照时才升级。对于调查或合规工作流，继续固定旧版本可能才是正确选择。
-
-## 11. 保留策略
-
-版本垃圾回收默认关闭。启用后按保留数量、最短年龄和批量大小运行。active 版本、非终态构建候选，以及被当前或**历史**会话绑定引用的所有版本都会受到保护。
-
-启用 GC 前：
-
-1. 明确审计保留策略。
-2. 确认旧引用和来源翻页仍工作。
-3. 观察构建恢复和 GC 指标。
-4. 使用保守的数量和年龄配置启用有界回收。
-
-因此，从当前版本移除文档不等于立即物理删除。只有满足保留与绑定安全规则后，未引用数据才会被回收。
-
-## 运维检查清单
-
-- 只从已发布的 `ready` 或 `degraded` 版本开始问答。
-- 以 capabilities 与降级原因为准，不能只看知识库顶层状态。
-- 使用版本化引用和来源接口。
-- 重建和移除在发布前都必须保留 active 版本。
-- 通过持久构建标识执行重试或取消。
-- 显式升级会话。
-- 未明确保留和审计要求前保持 GC 关闭。
+- [教程 3：MCP 集成](03-mcp-integrations.zh-CN.md)
+- [知识库架构](../architecture/knowledge-base.zh-CN.md)

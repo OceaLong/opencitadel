@@ -1,31 +1,58 @@
-# OpsConsole — Demo Internal Ticket Backend
+# OpsConsole demo ticket backend
 
-[简体中文](README.zh-CN.md)
+[中文](README.zh-CN.md)
 
-Form-first internal ticket and settlement console for **OpenCitadel Web Operator** demos and e2e tests. Day-to-day operations are browser-driven; a **read-only REST API** is available for reconciliation skills.
+OpsConsole is a small FastAPI + Jinja2 + SQLite app that stands in for an internal ticket and settlement console. It is a target, not part of the platform: the governed Web Operator drives its forms ([tutorial 04](../../docs/tutorials/04-governed-web-operator.md)), the refund reconciliation scenario reads its JSON API ([tutorial 05](../../docs/tutorials/05-refund-reconciliation-compliance.md)), and the Compose Ops Collector probes it as `demo-console` / `demo-console-tcp` ([tutorial 06](../../docs/tutorials/06-ops-patrol.md)).
 
-## Features
+It has no real security. Use it only on a trusted local network with demo data.
 
-- Cookie-based login (`agent` / `agent123`)
-- Ticket list with status/assignee filters
-- Settlement ledger and reconciliation expected-values views
-- Normal operations: update status, assign, add notes (form POST only)
-- High-risk operations (separate confirmation pages):
-  - **Close ticket** — type `close` to confirm
-  - **Process refund** — type `refund` to confirm
+## Data and accounts
 
-## Read-only REST API
+`seed.py` creates `data/ops_console.db` with demo tickets and a settlement ledger whose expected reconciliation result has four discrepancies: `MISSING_SETTLEMENT`, `AMOUNT_MISMATCH`, `DUPLICATE_REFUND` and `ORPHAN_SETTLEMENT` (`compute_expected_reconciliation`). Seeded users:
 
-| Method | Path                           | Description                    |
-| ------ | ------------------------------ | ------------------------------ |
-| GET    | `/api/tickets`                 | Ticket list (JSON)             |
-| GET    | `/api/settlements`             | Settlement ledger              |
-| GET    | `/api/reconciliation/expected` | Expected reconciliation values |
-| GET    | `/health`                      | Health check                   |
+| Username | Password |
+| --- | --- |
+| `agent` | `agent123` |
+| `supervisor` | `super123` |
 
-Business writes use authenticated HTML form POSTs. The extra `POST /api/_seed/reset` write endpoint recreates SQLite demo data; it and the JSON read endpoints require no login and have no environment gate. Use this service only for trusted local demos/tests with demo data.
+Login sets an in-memory session cookie `ops_console_session`; sessions are lost on restart.
 
-## Run locally
+## Pages (login required)
+
+| Path | Purpose |
+| --- | --- |
+| `/login`, `/logout` | Form login |
+| `/tickets` | List with `status`, `assignee`, `refund_status` filters |
+| `/tickets/{id}` | Detail; `POST /tickets/{id}/update` changes status, assignee, notes |
+| `/tickets/{id}/close` | High-risk confirmation page; `POST` requires typing `close` |
+| `/tickets/{id}/refund` | High-risk confirmation page; `POST` requires typing `refund` |
+| `/settlements` | Settlement ledger |
+
+Pages carry stable element ids for browser automation, for example `#login-form`, `#username`, `#password`, `#btn-login`, `#btn-close-ticket`, `#btn-refund-ticket`, `#btn-confirm-close`, `#btn-confirm-refund`, `#settlement-table`.
+
+## JSON endpoints (no login)
+
+| Method | Path | Returns |
+| --- | --- | --- |
+| GET | `/api/tickets` | All tickets |
+| GET | `/api/settlements` | Settlement records |
+| GET | `/api/reconciliation/expected` | Expected discrepancies (for test assertions) |
+| GET | `/health` | `{"status": "ok", "service": "ops-console"}` |
+| POST | `/api/_seed/reset` | Recreate the database from the seed |
+
+`/api/_seed/reset` is an unauthenticated write with no environment gate.
+
+## Run
+
+With the stack (Compose profile `demo`, also enabled by `bash scripts/quickstart.sh --demo`):
+
+```bash
+docker compose --profile local --profile demo up -d --build ops-console
+```
+
+Inside Compose the service is `ops-console:9099` on the application and sandbox networks; the host port is `${OPS_CONSOLE_PORT:-9099}`. The image seeds the database at build time and runs as UID 10001; there is no persistent volume.
+
+Standalone:
 
 ```bash
 cd demo/ops-console
@@ -34,18 +61,12 @@ python seed.py
 uvicorn app:app --host 0.0.0.0 --port 9099
 ```
 
-Open http://localhost:9099
+## Tests
 
-## Docker (with OpenCitadel)
+`tests/test_reconciliation.py` asserts the seeded discrepancies:
 
 ```bash
-docker compose --profile local --profile demo up -d --build ops-console
+cd demo/ops-console
+pip install -r requirements.txt pytest
+python -m pytest -q tests
 ```
-
-Service hostname inside Docker network: `ops-console:9099`
-
-Compose joins the application and sandbox networks and publishes host `${OPS_CONSOLE_PORT:-9099}` to container 9099. Sessions live in process memory and require login again after restart. SQLite data lives in the container working directory; the shipped Compose service has no persistent volume.
-
-## Stable element IDs
-
-Pages use stable `id` attributes for browser automation (`#login-form`, `#btn-confirm-close`, `#btn-confirm-refund`, etc.).

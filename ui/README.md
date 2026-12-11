@@ -1,81 +1,86 @@
 # OpenCitadel UI
 
-[简体中文](README.zh-CN.md)
+[中文](README.zh-CN.md)
 
-Next.js 16 / React 19 frontend for event-sourced Agent sessions, immutable
-knowledge versions, automation, patrol, execution workbenches, analysis/comparisons/exports, evaluation, governance, and platform
-administration.
+Next.js 16 / React 19 web UI for OpenCitadel: Agent sessions and the execution
+workbench, approvals, knowledge bases, automation, Ops Patrol, analysis,
+evaluation, teams, settings and platform administration. The UI is a
+projection client — it submits commands to the API and renders the views the
+API returns; it never decides workflow state itself.
 
-## Contract boundary
+Architecture: [Frontend](../docs/architecture/frontend.md) ·
+[Architecture overview](../docs/architecture/overview.md).
 
-The UI is a projection client. It submits API commands and renders formal
-Run, Activity, approval, resource-build, and public-event views. It never
-infers workflow completion from connection state or local timers.
+![Frontend routes and data flow](../docs/assets/diagrams/frontend-route-data-flow.png)
 
-- Session live delivery and replay use the same public execution-event model.
-- Durable cursors are opaque to components.
-- Approval actions target persisted approval batches; chat text is not an
-  approval protocol.
-- Internal Activity payloads, provider secrets, and event hashes are not part
-  of the browser contract.
-- Resource sessions pin an immutable published version.
+## Layout
 
-## Source map
+| Path | Contents |
+| --- | --- |
+| `src/app/` | App Router routes, root `layout.tsx`, `healthz/route.ts` |
+| `src/providers/` | `ClientDataProvider`, `AuthProvider`, `ThemeProvider`, sessions / patrol packs / settings dialog / login prompt / page title providers |
+| `src/hooks/` | Domain hooks (session detail and streams, execution workbench, pagination, capabilities) |
+| `src/lib/api/` | `fetch.ts` transport and SSE helpers, per-domain clients, `generated/schema.d.ts` |
+| `src/lib/session-events/`, `src/lib/execution-view/` | Event normalization and store, workbench state and event subscription |
+| `src/components/` | Components by domain; `components/ui/` holds Radix-based primitives |
+| `src/i18n/`, `messages/` | next-intl config and the `en` / `zh` catalogs |
+| `scripts/` | OpenAPI type generation (`generate-api-contract.mjs`, `export-openapi.py`) and i18n checkers |
 
-![Frontend module map](../docs/assets/diagrams/frontend-module-map.png)
+## Running locally
 
-Important routes include `/sessions/[id]`, `/knowledge`, `/automation`,
-`/patrols`, `/patrol-runs/[id]`, `/teams`, and `/admin/*`.
-Settings contains General, Agent, Inference, Skills, Memory, Integrations, and an
-administrator-only Runtime section.
+Full stack (recommended): run `make quickstart` at the repository root and
+open `http://localhost:8088` — nginx serves the UI and proxies `/api`.
 
-Knowledge creation inherits the current server Execution Policy. New installs
-start with text extraction and keyword search; the Runtime form only shows
-enhancement tuning when its corresponding capability is enabled. Optional
-models are configured under Inference before enabling vector search, reranking,
-GraphRAG, or vision OCR. Existing policy values remain authoritative.
-
-## Execution and evaluation surfaces
-
-- `/runs/[id]`: Live/Playback workbench and bounded bodies; historical views cannot dispatch current actions.
-- `/analysis`, `/analysis/comparisons/[id]`: captured analysis, comparison revisions, diff jobs and exports.
-- `/evaluations`: dataset, configuration, rubric, suite, recording, environment, batch and review pages.
-- The provider caches `inference`/`skills` resources and supplies scope; execution, analysis and body responses belong to their domain hooks. Identity/workspace changes invalidate prior generations, preventing late cross-scope responses.
-- SSE triggers formal view refresh. Feed cursors, page cursors and historical `at` are not interchangeable. Generated OpenAPI types live in `src/lib/api/generated/schema.d.ts`; `npm run api:check` verifies synchronization.
-
-## Development
+UI dev server against that stack:
 
 ```bash
+cd ui
 npm ci
-npm run format:check
-npm run api:check
-npm run i18n:check
-npm run typecheck
-npm run lint
-npm run test
-npm run build
+npm run dev            # http://localhost:3000
 ```
 
-`messages/en.json` and `messages/zh.json` are the only translation sources.
-Update both catalogs directly; `npm run i18n:check` rejects mismatched,
-missing, unused, unregistered dynamic, or hardcoded user-facing text.
+`next dev` rewrites `/api/*` to `NEXT_PUBLIC_API_PROXY_TARGET` (default
+`http://localhost:8088`, the Compose nginx). When you sign in or follow
+invitations/OAuth from `:3000`, set the backend's `FRONTEND_BASE_URL` to
+`http://localhost:3000` so links and redirects return to the dev server.
 
-Use `src/lib/api/fetch.ts` for API access, preserve strict TypeScript, keep
-domain components in their domain directory, and avoid hard-coded API routes
-outside `src/lib/api/`.
+## Scripts
 
-The development server runs on `http://localhost:3000`. The browser API base
-is `/api` by default. Next.js rewrites proxy it to `NEXT_PUBLIC_API_PROXY_TARGET`
-(default `http://localhost:8088`). `NEXT_PUBLIC_API_BASE_URL` explicitly overrides
-the browser base URL. Nginx handles production traffic through the same `/api` path.
+| Script | Purpose |
+| --- | --- |
+| `npm run dev` / `build` / `start` | Next.js dev server, production build (`output: "standalone"`), production server |
+| `npm run test` | Vitest (`src/**/*.test.ts(x)`, setup in `src/test-utils/setup.ts`) |
+| `npm run typecheck` | `tsc --noEmit` |
+| `npm run lint` / `lint:fix` | ESLint with `--max-warnings=0` |
+| `npm run format` / `format:check` | Prettier (with the Tailwind plugin) |
+| `npm run i18n:check` | Catalog checker tests + `scripts/check-i18n-keys.mjs` (missing, unused, mismatched and dynamic keys) |
+| `npm run api:generate` / `api:check` | Regenerate / verify `src/lib/api/generated/schema.d.ts` from the FastAPI OpenAPI schema (needs `uv` and the `api/` project) |
 
-For the complete stack, run `make quickstart` at the root and use
-`http://localhost:8088`. When developing the UI at `http://localhost:3000`, set
-that origin as the backend's `FRONTEND_BASE_URL` so invitations and OAuth return
-to the development UI. Optional deployment overrides are grouped in
-[`deploy/config/.env.reference`](../deploy/config/.env.reference).
+CI ("UI tests") and `make quality-check` run `format:check`, `i18n:check`,
+`api:check`, `typecheck`, `lint` and `test`; CI also runs `build`. `make test-ui` runs the Vitest suite.
 
-See [frontend architecture](../docs/architecture/frontend-ui.md) and
-[execution kernel](../docs/architecture/execution-kernel.md).
+## Environment variables
 
-[Execution analysis](../docs/architecture/execution-analysis.md) · [Evaluation control plane](../docs/architecture/evaluation-control-plane.md)
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `NEXT_PUBLIC_API_BASE_URL` | `/api` | Browser API base; also a build arg in `Dockerfile` |
+| `NEXT_PUBLIC_API_PROXY_TARGET` | `http://localhost:8088` | Target of the `/api/*` rewrite in `next.config.ts` |
+| `PORT`, `HOSTNAME` | `3000`, `0.0.0.0` | Standalone server bind in the container image |
+
+## Conventions
+
+- Call the API only through `src/lib/api/` (`fetch.ts` adds credentials,
+  CSRF, `X-Workspace-Id` and one-shot token refresh). Do not hard-code API
+  paths in components.
+- Use types from `generated/schema.d.ts`; after backend schema changes run
+  `npm run api:generate`.
+- `messages/en.json` and `messages/zh.json` are the only translation sources;
+  update both. User-facing strings in components go through `useTranslations`.
+- Authenticated shared data is scoped by `userId + workspaceId` through
+  `ClientDataProvider`; do not cache it in module globals.
+
+## Container image
+
+`Dockerfile` builds on `node:22-alpine` in three stages (deps, builder, runner)
+and runs `node server.js` on port 3000. The Compose service is
+`opencitadel-ui`; its health check is `GET /healthz`.

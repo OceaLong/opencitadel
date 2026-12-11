@@ -46,7 +46,7 @@ The authoritative translation sources are `ui/messages/en.json` and
 step.
 
 PostgreSQL/Redis integration suites require fresh schema roles and real services; `make test-api-strict` requires those dependencies. Ordinary runs can skip unconfigured integration cases. See [E2E acceptance](../e2e/README.md) for the isolated stack and capacity gate.
-The API job and both Make targets exclude only the six current-invocation consumers in `test_execution_visualization_closed_loop.py`; the acceptance runner executes them with zero skips after validating their native strict report and restoration receipt.
+The API job and both Make targets exclude only `test_execution_visualization_closed_loop.py`, whose consumers need native artifacts from a local acceptance run (`make acceptance-e2e`). The full-stack acceptance plane and the kind-cluster patrol fixtures (`make test-patrol-fixtures`) are local-only checks and are not part of CI.
 
 ### Full stack (local)
 
@@ -66,7 +66,7 @@ without starting containers. Advanced overrides are grouped in
 2. Keep changes focused; one logical change per PR.
 3. Add or update tests for API changes (`api/tests/`).
 4. Run `make quality-check`, API/UI tests, and the UI production build before submitting.
-5. Update documentation if behavior or configuration changes — see [Documentation maintenance checklist](../docs/MAINTENANCE_CHECKLIST.md) and run `./scripts/check-docs.sh`.
+5. Update documentation if behavior or configuration changes — keep the English/Chinese pair in sync, link new docs from [docs/README.md](../docs/README.md), and run `./scripts/check-docs.sh`.
 6. Write clear commit messages (Conventional Commits preferred).
 
 ## Code Style

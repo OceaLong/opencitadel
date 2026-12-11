@@ -1,9 +1,13 @@
 version: 2
+# Version-update PRs are disabled (limit 0): grouped bulk bumps kept failing CI.
+# Fixable HIGH/CRITICAL vulnerabilities are gated by security.yml (Trivy repo +
+# image scans, dependency review); upgrade dependencies deliberately instead.
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
     groups:
       github-actions:
         patterns: ["*"]
@@ -11,6 +15,7 @@ updates:
     directory: /api
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
     groups:
       python-security:
         patterns: ["*"]
@@ -18,6 +23,7 @@ updates:
     directory: /sandbox
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
     groups:
       python-security:
         patterns: ["*"]
@@ -25,6 +31,7 @@ updates:
     directory: /ops-collector
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
     groups:
       python-security:
         patterns: ["*"]
@@ -32,6 +39,7 @@ updates:
     directory: /ops-actuator
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
     groups:
       python-security:
         patterns: ["*"]
@@ -41,6 +49,7 @@ updates:
     directory: /demo/ops-console
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
     groups:
       python-security:
         patterns: ["*"]
@@ -48,6 +57,7 @@ updates:
     directory: /ui
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
     groups:
       ui-security:
         patterns: ["*"]
@@ -55,6 +65,7 @@ updates:
     directory: /e2e
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
     groups:
       ui-security:
         patterns: ["*"]
@@ -62,3 +73,4 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0

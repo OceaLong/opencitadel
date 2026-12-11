@@ -1,196 +1,139 @@
-[English](README.md) · [简体中文](README.zh-CN.md)
+# Full-Stack Acceptance (E2E)
 
-# Deterministic Full-Stack Acceptance
+[中文](README.zh-CN.md)
 
-OpenCitadel's end-to-end product suite drives
-the real public API and UI through PostgreSQL command admission, the execution
-kernel, provider adapters, projections, approvals, SSE, dynamic Sandboxes,
-Ops Collector, and shutdown cleanup. It does not require external model keys,
-pre-provisioned product data, or an application-side test mode. The full release
-gate additionally requires AC21 reference-capacity evidence; see its current
-limitations below.
+`e2e/` holds the Playwright product suite that drives a real OpenCitadel stack
+through its public UI and API: identity, inference control plane, Runtime
+Policy, knowledge bases, Agent/Ask execution with SSE, approvals, dynamic
+sandboxes, evaluations, analysis, exports, Ops Patrol and cleanup. It needs no
+external model key: inference comes from a deterministic fixture provider
+registered through the normal control plane.
 
-## Canonical command
+The suite is **local-only**. It is not part of CI; run it before releases or
+when changing execution, sandbox or deployment behavior.
+
+## Running
 
 From the repository root:
 
 ```bash
-./scripts/run-acceptance-e2e.sh --disposable
-```
-
-The runner allocates a unique Compose project, loopback ports, product resource
-namespace, and Sandbox prefix. It builds the production services and Sandbox image plus the
-acceptance-only inference provider, starts the required profiles, runs every
-dependency-ordered Playwright project, writes evidence, and drains only resources
-with its exact ownership identity.
-Retained scratch scenarios under `e2e/tmp/` are excluded from canonical collection.
-
-Execution and resource cases retire only sessions created by their exact browser
-page, after all history, artifact, citation and comparison reads finish. Public
-session soft deletion releases the associated Sandbox; successful retirement
-completes its durable cleanup entry, while failures remain pending for final
-cleanup. Bootstrap strict sources and shared patrol sessions stay available until
-their consumers finish. This keeps production Sandbox quota and memory thresholds
-unchanged. Retry evidence observers bind `ACCEPTANCE_PROJECT_ID` to this run's
-lifecycle and exact container labels, supporting both default and explicit
-Compose project names.
-
-For runs that were not cancelled, full and `execution` runs validate the current native
-strict report and restoration receipt, including when browser checks failed.
-Only a valid producer and proved restoration allow the six assertions in
-`api/tests/app/integration/test_execution_visualization_closed_loop.py` to run.
-The runner passes this invocation's evidence directory and identity, retains
-`strict-pytest.xml`, and requires six passes with zero skips. Browser, strict and
-capacity failures remain in the manifest and keep the complete command nonzero;
-passing consumers cannot erase an earlier failure.
-CI's API job and `make test-api` / `make test-api-strict` exclude only this
-consumer file; it requires the acceptance producer and cannot run against an
-ordinary API-test database or historical evidence.
-
-SIGINT/SIGTERM interrupts the runner's currently owned command process group,
-including its CLI descendants. After a five-second cancellation grace period,
-the runner sends SIGKILL to that same group if it remains active. It records an
-interrupted failure and disables cancellation probing during cleanup so owned
-cleanup commands can run. Sandbox event recording continues to capture lifecycle
-evidence, and cleanup uses exact ownership labels. Cancellation never becomes a pass; missing
-or unexecuted strict consumers remain unproved. This does not promise a fixed
-deadline for an arbitrary external process that ignores interruption.
-
-Use a partial project only while debugging; partial runs are marked as such in
-the manifest and do not satisfy the release gate:
-
-```bash
+make acceptance-e2e                                   # ./scripts/run-acceptance-e2e.sh
+./scripts/run-acceptance-e2e.sh --disposable          # also remove this run's volumes
 ./scripts/run-acceptance-e2e.sh --playwright-project patrol-admin --disposable
+./scripts/run-acceptance-e2e.sh --phase1-browser --disposable
+./scripts/run-acceptance-e2e.sh --phase2-context --disposable
 ```
 
-## Focused Phase 1 gate
+`scripts/run-acceptance-e2e.sh` runs `python -m scripts.acceptance.runner`
+with the API virtualenv (or `uv run --project api`). The runner
+(`scripts/acceptance/runner.py`):
 
-The focused Phase 1 gate runs the physical lost-receipt/query scenario and the
-contract-drift/renewed-approval scenario, plus bootstrap and cleanup:
+1. Allocates a unique Compose project, run id, product namespace and sandbox
+   name prefix (`--compose-project-name` / `--run-id` override).
+2. Starts `docker-compose.yml` plus `scripts/acceptance/compose.loopback.yml`
+   (host ports bound to `127.0.0.1` only) with `.env.e2e` and the profiles
+   `local`, `demo`, `patrol` and `acceptance`, then waits for readiness
+   (`--readiness-timeout-seconds`, default 300).
+3. Runs the dependency-ordered Playwright projects from
+   `playwright.config.ts`.
+4. Writes evidence under `tmp/acceptance/<run-id>/` (`--evidence-root` must stay
+   under `tmp/acceptance`).
+5. Drains only resources carrying this run's ownership labels
+   (`--shutdown-timeout-seconds`, default 45).
 
-```bash
-./scripts/run-acceptance-e2e.sh --disposable --phase1-browser
-```
+`--playwright-project` (repeatable) selects projects for debugging; such runs
+are marked partial and are not a release result. `--phase1-browser` and
+`--phase2-context` run focused execution evidence sets
+(`phase1-manifest.json`, `phase2-context-manifest.json`) and cannot be combined
+with other selections. `--fault playwright|readiness` exists only to test the
+runner's own failure handling.
 
-It writes `phase1-manifest.json` and requires all four browser nodes and the six
-strict consumers to pass without skips or retries. Its acceptance-only shell
-resolver checks the original physical receipt and target; production shell
-operations retain their manual reconciliation contract. This profile omits
-AC21 capacity preparation and does not satisfy the complete release gate.
+SIGINT/SIGTERM interrupts the owned command process group; after a five-second
+grace it is killed. The run is recorded as interrupted, never as a pass, and
+cleanup still runs.
 
-## Product coverage
+## Projects
 
-| Project         | Product boundary                                                                                                                                                            |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `identity`      | Login/logout, teams, invitations, workspace isolation, anonymous denial                                                                                                     |
-| `control-plane` | Inference endpoint/model/probe/bindings/capabilities and Runtime Policy CAS/history/restore                                                                                 |
-| `resources`     | Keyword-only knowledge-base build, READY publication and pinning; malformed PDF yields DOCUMENT_PARTIAL while valid content remains retrievable                             |
-| `execution`     | Agent/Ask, SSE, approvals, rejection, cancellation, Sandbox drain, execution workbench, evaluation batches/governance, analysis, comparison, exports, and capacity evidence |
-| `patrol-admin`  | Formal Patrol validation/execution/evidence/admission, administration, compliance, mobile and keyboard access                                                               |
+| Project | Depends on | Specs |
+| --- | --- | --- |
+| `bootstrap` | none | `bootstrap.setup.ts`: admin login, fixture inference endpoint, models and bindings |
+| `identity` | bootstrap | `identity.spec.ts`: login/logout, teams, invitations, workspace isolation, anonymous denial |
+| `control-plane` | bootstrap | `control-plane.spec.ts`: inference endpoint/model/probe/bindings/capabilities, Runtime Policy edit/history/restore |
+| `resources` | control-plane | `resources.spec.ts`: keyword-only knowledge base build, publication, pinning, partial documents |
+| `patrol-admin` | control-plane | `patrol-admin.spec.ts`, `web-operator.spec.ts` |
+| `execution` | bootstrap, control-plane, resources, patrol-admin | `execution.spec.ts`, `execution-workbench.spec.ts`, `evaluations.spec.ts`, `execution-analysis.spec.ts`, `evaluation-governance.spec.ts`, `long-running-context.spec.ts` (one worker) |
+| `cleanup` | teardown of bootstrap | `cleanup.setup.ts` |
 
-`contracts/acceptance-evidence.schema.json` is the source of truth for required
-acceptance IDs. The zero-skip reporter fails on a missing, duplicated, skipped,
-interrupted, or failed required ID.
+Required acceptance ids per project are listed in
+`scripts/acceptance/manifest.py` and validated against
+`contracts/acceptance-evidence.schema.json`. The zero-skip reporter
+(`reporters/`) fails on any missing, duplicated, skipped, interrupted or failed
+required id.
 
-Bootstrap probes and binds both chat and embedding models. Only chat becomes
-available under the new installation policy; embeddings and reranking remain
-disabled until their consumers are explicitly enabled. Resource scenarios keep
-that basic policy throughout, without modifying global enhancement settings.
+Separate configs cover narrower checks: `artifact-preview.config.ts`,
+`analysis-native.config.ts`, `phase1.config.ts`, `phase2-context.config.ts`,
+and `meta/playwright.config.ts` (tests of the suite's own helpers, run with
+`npm run test:meta`).
 
-## AC21 capacity prerequisite and current status
+## Strict consumers and capacity
 
-AC21 validates retained reference-machine measurements, not the deterministic
-provider smoke tests. Full or `execution` runs require both
-`ACCEPTANCE_CAPACITY_REPORT` and `ACCEPTANCE_CAPACITY_FIXTURE_MANIFEST`. The
-consumer accepts report version 4, role schema 3 and fixture manifest version 1;
-its validation receipt is version 2. Successful validation also requires the
-runner-owned concrete `OfflineProofContext`, including retained original ledgers,
-trusted image locations and the original memory-only signing materials. A public
-report or paths alone cannot supply that authority.
+For full and `execution` runs that were not cancelled, the runner validates the
+native strict report and restoration receipt produced by the run and then runs
+the six tests in
+`api/tests/app/integration/test_execution_visualization_closed_loop.py`,
+retaining `strict-pytest.xml` and requiring six passes with zero skips. This
+file needs that producer, which is why `make test-api` and CI's API job exclude
+it.
 
-The current shell/CLI entrypoint does not construct this private context. The
-reference coordinator also rejects a second physical round until the actual C2c
-cleanup/reuse gate is connected. The full Linux reference-machine native
-scheduler/collector and bounded offline consumer have not been completed.
-Consequently the canonical command runs product checks and cleanup while
-retaining the real AC21 failure and a nonzero exit; it does not currently establish
-a passing full AC21 release gate. Assess functional projects and the six strict
-consumers from this invocation's real producer, validated restoration and retained
-artifacts. Test collection (`--list`), mocks, helper/unit tests, partial runs,
-retained screenshots and zero owned residue do not establish full-stack success
-or substitute for the reference measurement. Keep the failed capacity receipt and
-manifest intact. See [capacity tooling](../scripts/execution_capacity/README.md)
-and [reference protocol](../scripts/execution_capacity/REFERENCE.md).
+Full and `execution` runs also check AC21 reference-capacity evidence and
+require `ACCEPTANCE_CAPACITY_REPORT` and `ACCEPTANCE_CAPACITY_FIXTURE_MANIFEST`.
+The CLI does not construct the private offline proof context the validator
+needs, so AC21 currently fails and keeps the command's exit status nonzero even
+when every product project passes. Judge product coverage from the project
+results and strict consumers; do not substitute a smaller report. Capacity
+tooling lives in `scripts/execution_capacity/` (`make test-capacity`).
 
-## Deterministic inference boundary
+## Deterministic inference
 
-`fixtures/inference-provider/` implements the narrow OpenAI-compatible protocol
-used by production adapters. Its responses are deterministic functions of the
-request. The provider is reachable only on the internal Compose network, runs
-non-root with a read-only filesystem and dropped capabilities, and receives no
-database, storage, OAuth, Docker, or production-provider credential.
-
-The service exists only in the Compose `acceptance` profile. It is not part of
-Helm, Kustomize, quickstart, production settings, or the release image matrix.
-External-provider checks, if run separately, are compatibility canaries and do
-not contribute required acceptance coverage.
+`fixtures/inference-provider/` is a small OpenAI-compatible server whose
+responses are deterministic functions of the request. It runs only in the
+Compose `acceptance` profile as `acceptance-inference`: internal network only,
+non-root, read-only filesystem, all capabilities dropped, no database, storage,
+OAuth or Docker credentials. It is never part of Helm, quickstart or the
+release images.
 
 ## Evidence and cleanup
 
-Each invocation writes `tmp/acceptance/<run-id>/manifest.json` plus logs, JUnit,
-Playwright JSON, traces/screenshots on failure, image digests, migration head,
-service health/restarts, Sandbox lifecycle, and residue counts. The manifest is
-validated against `contracts/acceptance-evidence.schema.json` before success.
+Each run writes `manifest.json` plus logs (`logs/stack.log`), JUnit, Playwright
+JSON, traces and screenshots on failure, image digests, migration head, service
+health and restarts, the sandbox lifecycle and residue counts. On failure read
+`failure_reason` in the manifest first.
 
-Public cleanup preserves immutable published history. AC18 binds its owned team's
-creator, owner, recording job, source run and fixed result metadata when the
-recording is published. Only an exact `409 resource_pinned` response followed by
-current team/owner membership checks and scoped recording status/result reads can
-complete that journal entry as `retained-published-history`. The result endpoint
-validates the recording's current fixed pins. Evidence states
-`physically_deleted=false` and the permanent obligation to retain the team scope
-and owner access; it does not claim the team was deleted or archived. An unbound
-conflict, changed identity/owner/version, unavailable recording, server error or
-rejected batch archive remains a pending cleanup obligation and fails cleanup.
-An explicitly bound team's unexpected deletion or disappearance also remains
-pending because its promised permanent history cannot be verified.
-Docker residue counts describe invocation-owned infrastructure, separately from
-this retained product history. `--disposable` removes the invocation's volumes
-after these public dispositions have been recorded.
-
-Ownership requires all applicable labels to agree:
-
-- `com.docker.compose.project=<project-id>`;
-- `com.opencitadel.acceptance.project=<project-id>`;
-- `com.opencitadel.acceptance.run=<run-id>`;
-- dynamic Sandboxes also carry `opencitadel.io/sandbox=true` and the run-scoped
-  name prefix.
-
-Without `--disposable`, product history and project volumes are retained for
-local investigation and are reported in the manifest; containers, networks,
-and dynamic Sandboxes are still drained. With `--disposable`, volumes created
-by that invocation must also reach zero. The runner never uses a broad Docker
-cleanup and must not touch unrelated projects or `voc-*` resources.
-
-On failure, inspect `failure_reason`, `logs/stack.log`, and Playwright artifacts
-under the run directory. Cleanup and evidence capture still execute. For runner
-fault-path development, see the guarded options in `scripts/acceptance/runner.py`.
+Ownership requires all applicable labels to match:
+`com.docker.compose.project=<project>`, `com.opencitadel.acceptance.project=<project>`,
+`com.opencitadel.acceptance.run=<run-id>`, and for dynamic sandboxes also
+`opencitadel.io/sandbox=true` with the run's name prefix. Containers, networks
+and sandboxes are always drained. Without `--disposable`, volumes and product
+history are kept for investigation and reported; with it, the run's volumes
+must reach zero. Published history that the product keeps by design (for
+example a published evaluation recording pinned to a team) is recorded as
+retained rather than deleted. The runner never uses a broad Docker prune; do not
+replace it with one.
 
 ## Direct Playwright use
 
-`npm test` is useful only when debugging against an already prepared acceptance
-stack. It is not the release gate because it does not own stack isolation,
-bootstrap, evidence validation, or cleanup.
+Only for debugging against a stack the runner already prepared; it provides no
+isolation, bootstrap, evidence validation or cleanup:
 
 ```bash
 cd e2e
 npm ci
 npx playwright install chromium
-npm run test:meta
+npm test                # or: npm run test:list, npm run test:meta
 ```
 
-## Related documentation
+## Related
 
 - [Repository scripts](../scripts/README.md)
-- [Production deployment](../docs/operations/deployment.md)
+- [Deployment](../docs/operations/deployment.md)
 - [Ops Patrol operations](../docs/operations/ops-patrol.md)

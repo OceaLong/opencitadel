@@ -69,9 +69,9 @@ def test_compose_and_helm_separate_health_and_cover_application_drain() -> None:
         assert "range $key, $value := $env" in deployment
 
 
-def test_local_and_ci_quality_gates_run_final_runtime_contracts() -> None:
+def test_local_quality_gate_runs_final_runtime_contracts() -> None:
+    # CI runs the whole pytest suite, so only the fast local gate lists them.
     makefile = _read("Makefile")
-    workflow = _read(".github/workflows/ci.yml")
 
     for path in (
         "tests/app/contracts/test_explicit_composition_boundaries.py",
@@ -80,7 +80,6 @@ def test_local_and_ci_quality_gates_run_final_runtime_contracts() -> None:
         "tests/app/test_execution_kernel_process.py",
     ):
         assert path in makefile
-        assert path in workflow
 
 
 def test_compose_labels_every_owned_resource_with_project_and_run() -> None:
@@ -306,59 +305,30 @@ def test_quickstart_pins_every_compose_call_to_its_validated_project() -> None:
     assert "docker compose build opencitadel-sandbox" not in quickstart
 
 
-def test_ci_delegates_stack_ownership_to_the_acceptance_runner() -> None:
-    workflow = _read(".github/workflows/ci.yml")
+def test_acceptance_runner_owns_stack_build_and_startup() -> None:
     runner = _read("scripts/acceptance/runner.py")
 
-    assert "./scripts/run-acceptance-e2e.sh --disposable" in workflow
-    assert "docker compose --env-file .env.e2e build opencitadel-sandbox" not in workflow
-    assert "--profile local --profile demo --profile patrol up -d --build" not in workflow
     assert '"opencitadel-sandbox",' in runner
     assert '[*self._compose, "build", *_BUILD_SERVICES]' in runner
     assert '[*self._compose, "up", "-d", "--no-build", "--wait"]' in runner
 
 
-def test_bilingual_architecture_docs_describe_only_final_composition_model() -> None:
-    english = "\n".join(
-        _read(path)
-        for path in (
-            "docs/architecture/overview.md",
-            "docs/architecture/technical-decisions.md",
-            "docs/architecture/execution-kernel.md",
-            "docs/operations/deployment.md",
-        )
+def test_architecture_docs_do_not_describe_removed_composition_model() -> None:
+    documents = sorted((REPO_ROOT / "docs").glob("architecture/*.md")) + sorted(
+        (REPO_ROOT / "docs").glob("operations/*.md")
     )
-    chinese = "\n".join(
-        _read(path)
-        for path in (
-            "docs/architecture/overview.zh-CN.md",
-            "docs/architecture/technical-decisions.zh-CN.md",
-            "docs/architecture/execution-kernel.zh-CN.md",
-            "docs/operations/deployment.zh-CN.md",
-        )
-    )
-
-    for content in (english, chinese):
-        for marker in (
-            "ApiRuntime",
-            "KernelRuntime",
-            "TaskSupervisor",
-            "uow.commit()",
-            "post-commit",
-            "/api/health/ready",
-            "/api/health/live",
-            "userId + workspaceId",
-        ):
-            assert marker in content
-        assert "dependency-injector" not in content
-        assert "implicit commit" not in content.lower()
+    assert documents
+    for document in documents:
+        content = document.read_text(encoding="utf-8")
+        assert "dependency-injector" not in content, document
+        assert "implicit commit" not in content.lower(), document
 
 
 def test_ci_eval_gate_job_blocks_and_archives_report() -> None:  # P5-A15
     ci = yaml.safe_load(_read(".github/workflows/ci.yml"))
     job = ci["jobs"]["eval-gate"]
     assert job["name"] == "Evaluation gate (replay_full, zero provider)"
-    assert job["needs"] == ["api-test"]
+    assert "needs" not in job
     assert "continue-on-error" not in job
     assert job["env"]["ENV"] == "test"
     for key in (

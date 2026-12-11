@@ -49,7 +49,7 @@ class Skill(BaseModel):
     recommended_model_id: str | None = None
     agent_params: SkillAgentParams = Field(default_factory=SkillAgentParams)
     examples: list[str] = Field(default_factory=list)
-    # 保留字段：执行路径不消费（只有评测侧读取），见 docs/architecture/skills.md。
+    # 保留字段：执行路径不消费（只有评测侧读取），见 docs/architecture/agent-capabilities.md。
     override_base_rules: bool = False
     # agentskills.io SKILL.md 互操作（P3-11）：frontmatter ``metadata`` 原样往返；
     # ``license`` 可选。二者都不影响执行，只随导入/导出保存。

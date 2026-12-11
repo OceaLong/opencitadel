@@ -16,35 +16,20 @@ RUNTIME_SURFACES = (
     "deploy/helm/opencitadel/templates/secret.yaml",
 )
 
-DOCUMENTATION_SURFACES = (
-    "README.md",
-    "README.zh-CN.md",
-    "api/README.md",
-    "api/README.zh-CN.md",
-    "ui/README.md",
-    "ui/README.zh-CN.md",
-    "docs/README.md",
-    "docs/README.zh-CN.md",
-    "docs/DOCUMENTATION_INVENTORY.md",
-    "docs/DOCUMENTATION_INVENTORY.zh-CN.md",
-    "docs/MAINTENANCE_CHECKLIST.md",
-    "docs/MAINTENANCE_CHECKLIST.zh-CN.md",
-    "docs/architecture/config-source-governance.md",
-    "docs/architecture/config-source-governance.zh-CN.md",
-    "docs/architecture/security-model.md",
-    "docs/architecture/security-model.zh-CN.md",
-    "docs/operations/ops-patrol.md",
-    "docs/operations/ops-patrol.zh-CN.md",
-    "docs/operations/deployment.md",
-    "docs/operations/deployment.zh-CN.md",
-    "docs/tutorials/01-self-host-10-minutes.md",
-    "docs/tutorials/01-self-host-10-minutes.zh-CN.md",
-    "docs/tutorials/06-ops-patrol.md",
-    "docs/tutorials/06-ops-patrol.zh-CN.md",
-    "docs/tutorials/07-approved-remediation.md",
-    "docs/tutorials/07-approved-remediation.zh-CN.md",
-    "docs/tutorials/08-ten-minute-governance-demo.md",
-    "docs/tutorials/08-ten-minute-governance-demo.zh-CN.md",
+DOCUMENTATION_SURFACES = tuple(
+    sorted(
+        path.relative_to(REPOSITORY_ROOT).as_posix()
+        for pattern in (
+            "README*.md",
+            "api/README*.md",
+            "ui/README*.md",
+            "docs/README*.md",
+            "docs/architecture/*.md",
+            "docs/operations/*.md",
+            "docs/tutorials/*.md",
+        )
+        for path in REPOSITORY_ROOT.glob(pattern)
+    )
 )
 
 

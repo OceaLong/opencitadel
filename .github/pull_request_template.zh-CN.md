@@ -13,7 +13,7 @@
 
 ## 测试
 
-- [ ] `make test-api`（API 测试；六项当次验收消费者在验收 Runner 中执行）
+- [ ] `make test-api`（API 测试，与 CI 一致）
 - [ ] `npm run test`（ui）
 - [ ] 手动冒烟测试（说明）：
 
@@ -23,6 +23,6 @@
 - [ ] diff 中无密钥或凭证
 - [ ] 遵循现有代码风格
 
-- [ ] 双语文档与索引同步；架构图使用 skill 重绘并检查 SVG/PNG
+- [ ] 双语文档与索引同步；架构图使用 skill 重绘并检查 PNG
 - [ ] `./scripts/check-docs.sh`
 - [ ] `make quality-check`
