@@ -13,16 +13,16 @@ OpenCitadel 的 Next.js 16 / React 19 Web UI：Agent 会话与执行工作台、
 
 ## 目录结构
 
-| 路径 | 内容 |
-| --- | --- |
-| `src/app/` | App Router 路由、根 `layout.tsx`、`healthz/route.ts` |
-| `src/providers/` | `ClientDataProvider`、`AuthProvider`、`ThemeProvider`，以及会话 / 巡检包 / 设置对话框 / 登录提示 / 页面标题 Provider |
-| `src/hooks/` | 领域 hook（会话详情与流、执行工作台、分页、能力） |
-| `src/lib/api/` | `fetch.ts` 传输层与 SSE 辅助函数、各领域客户端、`generated/schema.d.ts` |
-| `src/lib/session-events/`、`src/lib/execution-view/` | 事件归一化与 store、工作台状态与事件订阅 |
-| `src/components/` | 按领域划分的组件；`components/ui/` 是基于 Radix 的基础组件 |
-| `src/i18n/`、`messages/` | next-intl 配置与 `en` / `zh` 文案目录 |
-| `scripts/` | OpenAPI 类型生成（`generate-api-contract.mjs`、`export-openapi.py`）和 i18n 检查脚本 |
+| 路径                                                 | 内容                                                                                                                 |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `src/app/`                                           | App Router 路由、根 `layout.tsx`、`healthz/route.ts`                                                                 |
+| `src/providers/`                                     | `ClientDataProvider`、`AuthProvider`、`ThemeProvider`，以及会话 / 巡检包 / 设置对话框 / 登录提示 / 页面标题 Provider |
+| `src/hooks/`                                         | 领域 hook（会话详情与流、执行工作台、分页、能力）                                                                    |
+| `src/lib/api/`                                       | `fetch.ts` 传输层与 SSE 辅助函数、各领域客户端、`generated/schema.d.ts`                                              |
+| `src/lib/session-events/`、`src/lib/execution-view/` | 事件归一化与 store、工作台状态与事件订阅                                                                             |
+| `src/components/`                                    | 按领域划分的组件；`components/ui/` 是基于 Radix 的基础组件                                                           |
+| `src/i18n/`、`messages/`                             | next-intl 配置与 `en` / `zh` 文案目录                                                                                |
+| `scripts/`                                           | OpenAPI 类型生成（`generate-api-contract.mjs`、`export-openapi.py`）和 i18n 检查脚本                                 |
 
 ## 本地运行
 
@@ -44,26 +44,26 @@ npm run dev            # http://localhost:3000
 
 ## 脚本
 
-| 脚本 | 用途 |
-| --- | --- |
-| `npm run dev` / `build` / `start` | Next.js 开发服务器、生产构建（`output: "standalone"`）、生产服务器 |
-| `npm run test` | Vitest（`src/**/*.test.ts(x)`，初始化文件 `src/test-utils/setup.ts`） |
-| `npm run typecheck` | `tsc --noEmit` |
-| `npm run lint` / `lint:fix` | ESLint，`--max-warnings=0` |
-| `npm run format` / `format:check` | Prettier（含 Tailwind 插件） |
-| `npm run i18n:check` | 目录检查器测试 + `scripts/check-i18n-keys.mjs`（缺失、未使用、不一致和动态键） |
+| 脚本                                 | 用途                                                                                                      |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `npm run dev` / `build` / `start`    | Next.js 开发服务器、生产构建（`output: "standalone"`）、生产服务器                                        |
+| `npm run test`                       | Vitest（`src/**/*.test.ts(x)`，初始化文件 `src/test-utils/setup.ts`）                                     |
+| `npm run typecheck`                  | `tsc --noEmit`                                                                                            |
+| `npm run lint` / `lint:fix`          | ESLint，`--max-warnings=0`                                                                                |
+| `npm run format` / `format:check`    | Prettier（含 Tailwind 插件）                                                                              |
+| `npm run i18n:check`                 | 目录检查器测试 + `scripts/check-i18n-keys.mjs`（缺失、未使用、不一致和动态键）                            |
 | `npm run api:generate` / `api:check` | 从 FastAPI OpenAPI schema 重新生成 / 校验 `src/lib/api/generated/schema.d.ts`（需要 `uv` 和 `api/` 工程） |
 
-CI 的 "UI tests" job 和 `make quality-check` 会跑 `format:check`、`i18n:check`、
-`api:check`、`typecheck`、`lint` 和 `test`，CI 还会跑 `build`。`make test-ui` 只跑 Vitest。
+`make quality-check` 会跑 `format:check`、`i18n:check`、`api:check`、`typecheck`
+和 `lint`；CI 的 "UI tests" job 在此之外还跑 `test` 和 `build`。`make test-ui` 只跑 Vitest。
 
 ## 环境变量
 
-| 变量 | 默认值 | 用途 |
-| --- | --- | --- |
-| `NEXT_PUBLIC_API_BASE_URL` | `/api` | 浏览器侧 API 基础地址；也是 `Dockerfile` 的构建参数 |
-| `NEXT_PUBLIC_API_PROXY_TARGET` | `http://localhost:8088` | `next.config.ts` 中 `/api/*` 重写的目标 |
-| `PORT`、`HOSTNAME` | `3000`、`0.0.0.0` | 容器镜像里 standalone 服务的监听地址 |
+| 变量                           | 默认值                  | 用途                                                |
+| ------------------------------ | ----------------------- | --------------------------------------------------- |
+| `NEXT_PUBLIC_API_BASE_URL`     | `/api`                  | 浏览器侧 API 基础地址；也是 `Dockerfile` 的构建参数 |
+| `NEXT_PUBLIC_API_PROXY_TARGET` | `http://localhost:8088` | `next.config.ts` 中 `/api/*` 重写的目标             |
+| `PORT`、`HOSTNAME`             | `3000`、`0.0.0.0`       | 容器镜像里 standalone 服务的监听地址                |
 
 ## 约定
 

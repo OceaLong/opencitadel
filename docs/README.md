@@ -52,8 +52,8 @@ change and run `./scripts/check-docs.sh`.
 | [UI](../ui/README.md) | Frontend layout, scripts, conventions |
 | [Sandbox](../sandbox/README.md) | Isolated browser/shell/file runtime |
 | [mcp-runner](../mcp-runner/README.md) | Isolated stdio MCP runtime |
-| [Ops Collector](../ops-collector/README.md) | Read-only Kubernetes MCP probe |
-| [Ops Actuator](../ops-actuator/README.md) | Approved-write Kubernetes MCP probe |
+| [Ops Collector](../ops-collector/README.md) | Read-only Patrol MCP service (Kubernetes, registered Prometheus queries and HTTP probes) |
+| [Ops Actuator](../ops-actuator/README.md) | Approved-write MCP service: restart, scale or roll back registered workloads |
 | [Nginx gateway](../deploy/nginx/README.md) | Edge proxy, SSE/WebSocket, TLS |
 | [Deployment scripts](../deploy/scripts/README.md) | Host tuning and health checks |
 | [Repository scripts](../scripts/README.md) | Quickstart, backup/restore, docs check, local acceptance and patrol fixtures |

@@ -42,14 +42,19 @@
 
 **来源。** `POST /documents` 接受 `file_ids`（来源类型 `upload`，`.zip` 归档为 `zip`），或
 带 `web`、`confluence`、`feishu` 来源类型的 `urls`。URL 必须是公网地址
-（`validate_public_url`），并通过 Operations Policy 中 `source_access` 的允许/拒绝列表，然后
-由 `KnowledgeWebConnector`（`api/app/infrastructure/external/knowledge/web_connector.py`）抓取。
+（`validate_public_url`）。`HttpWebDocumentGateway`
+（`api/app/infrastructure/external/knowledge/web_connector.py`）在请求时按 Operations Policy
+中 `source_access` 的允许/拒绝列表抓取（安全跟随重定向，只允许 80/443 端口），抓到内容的摘要
+即修订的 `source_digest`。
 
 **执行。** `KnowledgeBuildActivityHandler`
 （`api/app/application/execution/activities/resource_build.py`）在
 `KBIngestionRunner.run_build`（`api/app/domain/services/knowledge_base/ingestion_runner.py`）
-中运行流水线，以带栅栏的旁路进度上报 `parse`、`chunk`、`keyword_index`、`vector_index`、
-`graph`、`validate`、`publish` 阶段。GraphRAG 与 OCR 使用调用方的 Chat 绑定；解析不到时降级
+中运行流水线，以带栅栏的旁路进度上报。Runner 会为 `parse`、`chunk`（同时写向量）、
+`keyword_index` 以及开启时的 `graph` 发出步骤事件；百分比按 Handler 固定的阶段表（`parse`、
+`chunk`、`keyword_index`、`vector_index`、`graph`、`validate`、`publish`）计算。运行前
+Runner 会核对版本冻结的 Embedding 空间与 Activity 输入一致，否则以
+`EMBEDDING_SPACE_MISMATCH` 失败。GraphRAG 与 OCR 使用调用方的 Chat 绑定；解析不到时降级
 而不是让整次构建失败，OCR 还要求模型 `capabilities.vision` 为真。
 
 1. **解析。** 已有 `parsed_blocks` 的修订直接复用；其余由
@@ -79,6 +84,7 @@
 | 所有文档解析失败 | `failed`（`DOCUMENT_PARSE_FAILED`） | 不变 |
 | 部分文档解析失败 | 发布为 `degraded`，`DOCUMENT_PARTIAL` | 前进 |
 | 分块、关键词索引、闭包校验或 CAS 失败 | `failed` | 不变 |
+| 冻结的 Embedding 空间不一致，或修订策略为 `verified_only` | `failed`（`EMBEDDING_SPACE_MISMATCH` / `EMBEDDING_REVISION_UNVERIFIED`） | 不变 |
 | 开启向量但并非所有子块都有向量 | 发布为 `degraded`，`EMBEDDING_UNAVAILABLE`，`vector_search=false` | 前进 |
 | 图谱触达预算、截止时间或上限 | 发布为 `degraded`，`GRAPH_PARTIAL` | 前进 |
 | 图谱抽取或持久化失败，或没有 Chat 模型 | 发布为 `degraded`，`GRAPH_UNAVAILABLE` | 前进 |
@@ -107,13 +113,15 @@
    `plainto_tsquery('simple', …)` 对子块排序，命中不同关键词越多越靠前（`bm25_top_k`，
    默认 20）。
 2. **向量。** 仅当策略开启向量且版本具备 `vector_search` 时：查询在版本冻结的空间内向量化，
-   按余弦距离匹配（`vector_top_k`，默认 20）。任何失败都退回纯关键词。
+   按余弦距离匹配（`vector_top_k`，默认 20）。向量化或 SQL 出错时退回纯关键词，并记
+   `EMBEDDING_UNAVAILABLE`；与当前 Embedding 绑定的空间不一致则直接抛出
+   `EMBEDDING_SPACE_MISMATCH`。
 3. **融合。** 使用 `rrf_k`（默认 60）做倒数排名融合。
 4. **图谱扩展。** 开启且版本具备 `graph_search` 时，以命中结果的父块为种子，沿关系扩展
-   相关分块。
-5. **重排。** `rerank.enabled` 时由 Chat 模型在 `rerank.timeout_seconds`（默认 30）内重排；
-   出错则保留融合顺序。
-6. 挂上父块后返回 `final_top_k`（默认 8）条结果。
+   相关分块；扩展失败时本次查询关闭图谱检索（`GRAPH_UNAVAILABLE`）。
+5. **父块。** 为候选挂上父块。
+6. **重排。** `rerank.enabled` 且有可用 Chat 模型时，在 `rerank.timeout_seconds`（默认 30）
+   内重排；出错则保留融合顺序。最多返回 `min(limit, final_top_k)`（默认 8）条结果。
 
 每条结果和图谱证据都带 `KnowledgeCitation`（`knowledge_base_id`、`version_id`、
 `document_revision_id`、`doc_id`、`page_no`、`chunk_id`）。展开原文使用
@@ -123,7 +131,8 @@
 ## 会话绑定与保留钉
 
 `POST /api/knowledge-bases/{kb_id}/sessions`（模式 `ask` 或 `agent`，可选
-`knowledge_base_version_id`）以及定时 Agent 任务都通过 `ResourceGuardService` 校验版本，并在
+`knowledge_base_version_id`）、带 `knowledge_base_id` 的 `POST /api/sessions`（模式默认
+`ask`）以及定时 Agent 任务都通过 `ResourceGuardService` 校验版本，并在
 创建会话的同一事务中写入 `session_resource_bindings`。执行时再次授权该绑定，把同一个
 `version_id` 传给检索；绑定缺失、跨租户、指向 building/failed 或未发布版本时一律失败关闭。
 `POST /api/sessions/{id}/resource-bindings/knowledge_base/upgrade` 新建当前绑定，旧绑定作为
@@ -157,7 +166,8 @@ resource_gc:
 
 `MemoryService`（`api/app/application/services/memory_service.py`）把条目写入
 `memory_entries`，带 `scope`（`global` / `session`）、`source`（`manual`、`auto_extracted`、
-`tool_save`）、标签和使用计数。Execution Policy 中 `memory.vector_enabled` 为真时，条目和
+`tool_save`）、标签和使用计数。Execution Policy 中 `memory.vector_enabled` 为真（默认
+`false`）时，条目和
 查询通过 `embedding` 绑定向量化并保存 `embedding_space_digest`；召回把时间衰减排序与同一空间
 内的向量检索结合起来。`memory.recall_mode` 取 `always`、`on_demand`（仅当 Run 请求时）或
 `off`；`recall_limit` 默认 20。

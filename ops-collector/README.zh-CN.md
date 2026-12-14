@@ -108,7 +108,7 @@ opsCollector:
 docker compose --profile patrol up -d --build opencitadel-ops-collector
 ```
 
-Compose 服务只传 target ref、命名空间、token、HTTP 探针和依赖，不挂载 kubeconfig，因此其中的 Kubernetes 工具会返回错误。真实集群请用 Helm（`opsCollector.enabled=true`）或 `deploy/kustomize/ops-collector`（token Secret 为空，必须填写）。部署、RBAC 和 NetworkPolicy 详见 [Ops Patrol 运维手册](../docs/operations/ops-patrol.zh-CN.md)。
+Compose 服务只传 target ref、命名空间、token、HTTP 探针和依赖，不挂载 kubeconfig，因此其中的 Kubernetes 工具会返回错误。默认登记了探针 `primary-endpoint`、`demo-console` 和依赖 `primary-dependencies`、`demo-console-tcp`，正好是内置模板 `compose-services-baseline-v1` 检查的对象。HTTP 进程需要 `OPS_COLLECTOR_TOKEN`（至少 32 个字符）；`make configure` / `make quickstart` 新建 `.env` 时会自动生成。真实集群请用 Helm（`opsCollector.enabled=true`）或 `deploy/kustomize/ops-collector`（token Secret 为空，必须填写）。部署、RBAC 和 NetworkPolicy 详见 [Ops Patrol 运维手册](../docs/operations/ops-patrol.zh-CN.md)。
 
 通过 stdio 开发：
 
@@ -125,7 +125,7 @@ cd ops-collector
 uv run pytest -q
 ```
 
-CI 的 "Ops Collector tests" job 执行这条命令。`tests/integration/test_golden_fixtures.py` 在 CI 中只校验夹具结构；它的实时用例只在本地 kind 实验室中运行（`make test-patrol-fixtures`，见 [demo/patrol](../demo/patrol/README.zh-CN.md)）。
+CI 的 "Ops Collector tests" job 执行这条命令；`make test-patrol` 会再加上 API 侧的 Pack、断言引擎和 Patrol Run 测试。`tests/integration/test_golden_fixtures.py` 在 CI 中只校验夹具结构；它的实时用例只在本地 kind 实验室中运行（`make test-patrol-fixtures`，见 [demo/patrol](../demo/patrol/README.zh-CN.md)）。
 
 ## 相关文档
 

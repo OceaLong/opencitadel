@@ -103,7 +103,8 @@ interrupted，绝不算通过，清理仍会执行。
 cd e2e
 npm ci
 npx playwright install chromium
-npm test                # 或：npm run test:list、npm run test:meta
+npm test                # 或：npm run test:headed、test:list、test:meta、
+                        #     test:artifact-preview、test:analysis-native
 ```
 
 ## 相关文档

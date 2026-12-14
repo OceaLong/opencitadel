@@ -2,9 +2,10 @@
 
 [中文](README.zh-CN.md)
 
-`opencitadel-nginx` is the Compose edge gateway. It is the only service that
-publishes host ports for the application: it serves the UI and the API under
-one origin, terminates TLS when HTTPS is enabled, and adds security headers.
+`opencitadel-nginx` is the Compose edge gateway and the only base-stack service
+that publishes host ports (the optional `demo` and `observability` profiles add
+`ops-console` on `OPS_CONSOLE_PORT` and the OTel collector on `127.0.0.1:4317`).
+It serves the UI and the API under one origin, terminates TLS when HTTPS is enabled, and adds security headers.
 Kubernetes deployments use an Ingress instead (see the
 [Helm chart](../helm/opencitadel/README.md)).
 

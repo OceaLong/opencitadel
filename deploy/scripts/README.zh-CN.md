@@ -19,7 +19,7 @@
 | 范围 | 变更 |
 | --- | --- |
 | `/etc/sysctl.conf` | `net.core.somaxconn = 65535`、`net.ipv4.tcp_max_syn_backlog = 65535`、`vm.swappiness = 10`，随后 `sysctl -p` |
-| Swap | 创建并启用大小为 `SWAP_SIZE_GB`（默认 `4`）GiB 的 `SWAP_FILE`（默认 `/swapfile`），写入 `/etc/fstab`；已启用则跳过 |
+| Swap | 创建并启用大小为 `SWAP_SIZE_GB`（默认 `4`）GiB 的 `SWAP_FILE`（默认 `/swapfile`），写入 `/etc/fstab`；已启用则跳过。文件已存在但未启用时会重新 mkswap 并启用，但不写入 `/etc/fstab` |
 | `/etc/docker/daemon.json` | 合并 `log-driver: json-file`（未设置时）与 `log-opts` 的 `max-size: 100m`、`max-file: 3`；文件不存在则创建 |
 | Docker | daemon 处于运行状态时重启它，运行中的容器也会随之重启 |
 

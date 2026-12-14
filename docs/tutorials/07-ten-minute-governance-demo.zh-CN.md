@@ -85,7 +85,7 @@ Finding 上可以 **确认**、标记 **已处理** 或 **误报**；运行详�
 
 | 内容 | 位置 |
 |---|---|
-| 治理趋势 | **管理后台 → 治理概览**（`/admin/governance`）：按天的治理事件、审批结果、Ops 巡检趋势、修复结果 |
+| 治理趋势 | **管理后台 → 治理概览**（`/admin/governance`）：待审批数、审计链状态、按天的治理事件、审批结果、Ops 巡检趋势、修复结果 |
 | 审计哈希链 | **管理后台 → 审计日志**（`/admin/audit`）→ **验证链** |
 | 会话时间线 | **管理后台 → 证据中心**（`/admin/compliance`）→ 打开 Web Operator 会话 → Run、审批、Activity 时间线；**验证链** 校验执行链 |
 | 签名证据包 | 证据中心 → **下载证据包**；`manifest.json` 列出每个成员的 SHA-256，签名在 `signatures.json` 和 `chain-signature.txt` |

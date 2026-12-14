@@ -17,22 +17,24 @@ OpenCitadel 把模型输出、上传文件、检索到的文本、远程集成�
 | API、UI | 内网，位于代理之后 |
 | 执行内核 | 内网；指标走私有抓取端口 |
 | PostgreSQL、Redis、对象存储 | 仅内网 |
-| 沙箱 broker、沙箱、mcp-runner | 私有沙箱网络，只有 API/内核能访问 |
-| Ops Collector / Actuator | 仅 API/内核，需 bearer token；Actuator 默认关闭 |
+| 沙箱 broker | 内网；只有 API/内核持有其 bearer token |
+| 沙箱 | 纯内部的沙箱网络，只与 API、内核和出站代理共享 |
+| mcp-runner | 独立的内部网络，只与内核和出站代理共享 |
+| Ops Collector / Actuator | 专用 ops 网络，只有 API 和内核加入，需 bearer token；Actuator 默认关闭（Compose profile `actuator`） |
 | LLM、远程 MCP/A2A、公网 | 只出不进，经 SSRF 防护或出站代理 |
 
 - API 只接收身份和命令，不执行工作流步骤；Activity 由执行内核以独立数据库角色执行。
 - Agent 的 shell、文件、代码和 Chromium 都在沙箱里跑；Compose 下只有沙箱 broker 拿到
   Docker socket。
-- 代理统一加 `Strict-Transport-Security`（HTTPS）、`X-Content-Type-Options: nosniff`、
+- 代理统一加 `X-Content-Type-Options: nosniff`、
   `Referrer-Policy: strict-origin-when-cross-origin`，以及含 `frame-ancestors 'none'`、
-  `object-src 'none'` 的 `Content-Security-Policy`，并关闭 `server_tokens`
-  （`deploy/nginx/nginx.conf`）。
+  `object-src 'none'` 的 `Content-Security-Policy`（`deploy/nginx/templates/`，HTTPS 模板
+  另加 `Strict-Transport-Security`），并关闭 `server_tokens`（`deploy/nginx/nginx.conf`）。
 - 无会话可访问的只有：CORS 预检、`/api/health/live`、`/api/health/ready`、
   `/api/status`、`/api/auth/*`、公开的邀请预览/注册、入站 webhook、共享产物链接、
   `/.well-known/agent-card.json`、服务 Key 路由（`/api/a2a`、`/api/service/...`），以及
-  `/api/metrics`（`METRICS_TOKEN` 为空时关闭，否则要 bearer token）
-  （`api/app/interfaces/endpoints/routes.py`）。
+  `/api/metrics`（`METRICS_TOKEN` 为空时返回 404，否则要 bearer token）
+  （`api/app/interfaces/endpoints/routes.py`、`api/app/main.py`）。
 
 ## 认证
 
@@ -153,10 +155,12 @@ HMAC-SHA256 得到的 `app.auth_signature`
 | 执行根表 | `execution_events`、`execution_outbox`、`execution_activity_tasks`、`execution_approval_projection`、`execution_delegated_grants` 等 | 所有者谓词，且若带 run grant 信封则信封必须有效 |
 | 执行视图 | `execution_view_*`、`artifact_version_provenance`、`execution_usage_facts` | 所有者谓词 |
 | 策略控制面 | 策略修订、Cedar 修订、`runtime_policy_heads`、`execution_recovery_requests` | system/admin |
-| 身份 | `users`、`teams`、`team_members`、`invitations`、`oauth_identities`、`refresh_tokens`、`service_api_keys` | 本人、团队成员或 system/admin |
+| 本人数据 | `service_api_keys`、`oauth_identities`、`refresh_tokens`、`notifications`、`user_quotas` | 所有者列 = `app.user_id`，或 system/admin |
+| 偏好 | `inference_bindings` | `global` 可读；`user`/`team` 行限所有者或当前团队 |
+| 身份 | `users`、`team_members`（仅本人）；`teams`、`team_quotas`、团队 `invitations`（该团队成员） | 读取如前；写入限 system/admin（团队邀请：团队成员） |
 | 审计 | `audit_logs` | 写入 system/admin；读取 admin/auditor |
 
-`audit_logs`、`execution_events` 和策略修订表另有不可变触发器
+`audit_logs`、`execution_events`、`execution_stream_owners` 和策略修订表另有不可变触发器
 （`opencitadel_reject_audit_log_mutation`、`opencitadel_reject_execution_event_mutation`、
 `opencitadel_reject_runtime_policy_revision_mutation`），无论什么角色都拒绝 `UPDATE` 和
 `DELETE`。
@@ -169,7 +173,7 @@ HMAC-SHA256 得到的 `app.auth_signature`
 的、未撤销、未过期，且请求人仍是活跃用户、仍在 Run 所属团队。执行根表的写策略会拒绝
 “带了信封但信封无效”的事务；不带信封的非发送写入方仍按普通所有者谓词处理。信封把事务
 绑定到某个 Run 的授权，而不是逐行校验；只有 run-grant 模块能设置它。与进行中发送冲突的
-写入（撤销、移出团队、删除用户）最多等 5 秒，之后以 409 失败
+写入（撤销、移出或删除团队、删除用户）最多等 5 秒，之后以 409 失败
 （`api/app/infrastructure/security/run_grant_authorization.py`）。
 
 ## 服务 API Key 与 A2A
@@ -210,7 +214,8 @@ Key 发起的任务需要 `legacy_full` Key（`SERVICE_KEY_TASK_NOT_STARTED`）�
 **集成凭据。** MCP 的 `url`/`headers`/`env` 值存在 `integration_secrets`，用
 `SECRETS_KEK` 做 Fernet 加密（`api/app/infrastructure/security/kek_cipher.py`）；记录里只
 保留 `secret://<uuid>` 引用，读接口显示 `secret://****`，回传掩码表示保留原值。每个 KEK id
-都存有一个 key check value（对固定标签做 HMAC），同一 id 配错密钥会直接拒绝。
+都存有一个 key check value（对固定标签做 HMAC，表 `integration_secret_keks`），同一 id
+配错密钥会直接拒绝。
 
 **CredentialProxy。** 只有 `api/app/application/services/credential_proxy.py`（以及
 mcp-runner 启动）能解析引用；`api/pyproject.toml` 里的 import-linter 契约禁止其他模块
@@ -224,7 +229,7 @@ mcp-runner 启动）能解析引用；`api/pyproject.toml` 里的 import-linter 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/admin/secrets/kek` | 各旧 kek id 下还剩多少行 |
-| POST | `/api/admin/secrets/kek/rotate` | 请求体写明期望的当前 kek id；全集群 advisory lock（`KEK_ROTATION_IN_PROGRESS`）；分批、可续跑；重加密集成凭据和已存的证据签名私钥；写审计 |
+| POST | `/api/admin/secrets/kek/rotate` | `confirm_kek_id` 必须等于本副本的 `SECRETS_KEK_ID`；全集群 advisory lock（409 `KEK_ROTATION_IN_PROGRESS`）；分批、可续跑（每次 `max_rows`，重复调用直到 `complete`）；重加密集成凭据和已存的证据签名私钥；审计动作 `admin.kek_rotation` |
 
 用量清零后再删旧 KEK。
 
@@ -241,9 +246,12 @@ mcp-runner 启动）能解析引用；`api/pyproject.toml` 里的 import-linter 
 | `SANDBOX_BROKER_TOKEN`、`OPS_COLLECTOR_TOKEN` | broker 与 Ops MCP 的 bearer token |
 | `EVIDENCE_SIGNING_PRIVATE_KEY_B64`、`EVIDENCE_SIGNING_KEY_ID` | 可选，预置 Ed25519 私钥（仅 API） |
 
-生产环境启动时会拒绝占位值，要求 `API_KEY_SECRET`、`AUDIT_SIGNING_KEY`、`JWT_SECRET`、
-`SESSION_SECRET` 互不相同，必须配置 `SECRETS_KEK`、≥ 32 字符的 `SANDBOX_TOKEN_SEED`、足够
-强的 PostgreSQL 与 Redis 密码，以及 `COOKIE_SECURE=true`。密钥在 API 响应中掩码，绝不进入
+生产环境启动时会拒绝占位值；要求 `API_KEY_SECRET`、`AUDIT_SIGNING_KEY`、`JWT_SECRET`、
+`SESSION_SECRET` 各 ≥ 32 字符且互不相同，`API_KEY_SECRET_ID`、`AUDIT_SIGNING_KEY_ID`、
+`SECRETS_KEK_ID` 必须设置，`SECRETS_KEK` 必须配置且与上述密钥不同；还要求 ≥ 32 字符的
+`SANDBOX_TOKEN_SEED`（配置了 broker URL 时 `SANDBOX_BROKER_TOKEN` 同样要求）、≥ 16 字符的
+PostgreSQL 与 Redis 密码、`STORAGE_PROVIDER=minio` 时不用默认 MinIO 凭据，以及
+`COOKIE_SECURE=true`。密钥在 API 响应中掩码，绝不进入
 日志、指标标签、公开事件、Runtime Policy 修订或证据包。
 
 ## 出站
@@ -256,8 +264,9 @@ mcp-runner 启动）能解析引用；`api/pyproject.toml` 里的 import-linter 
 
 **沙箱出站**只能走 Squid 代理（`deploy/squid/squid.conf`）。基础配置先拒绝非安全端口、
 SSL 端口以外的 CONNECT、本地与元数据域名以及私网/元数据地址段（按解析结果判断，DNS
-rebinding 也会被拒），然后 include `/etc/squid/opencitadel.d/*.conf`。剩下的由 Operations
-的 `egress_proxy.mode` 决定：
+rebinding 也会被拒），然后 include 已发布的模式文件：API 把它写到
+`/etc/squid/opencitadel.d`，代理入口脚本（`deploy/squid/entrypoint.sh`）校验后安装成实际
+被 include 的副本。剩下的由 Operations 的 `egress_proxy.mode` 决定：
 
 - `denylist`（默认）：其余目的地放行。
 - `allowlist`：只放行 `source_access.url_allowlist` 中的主机及其子域；列表为空即禁止一切
@@ -276,13 +285,13 @@ Docker 沙箱（`api/app/infrastructure/external/sandbox/sandbox_container_polic
 为 `noexec` tmpfs，内存、CPU、PID、TTL 限额来自当前 Operations 修订（每次创建请求都带修订
 id，容器也打上该标签）。Kubernetes Pod 使用 `RuntimeDefault` seccomp，可选
 `sandbox.runtime_class_name`（gVisor、Kata）；RuntimeClass 不存在时创建失败，不会回退。
-`SANDBOX_RUNTIME` 选择 Docker 运行时（`runsc`、`sysbox-runc`）。除非
-`sandbox.chromium_sandbox` 与 `sandbox.runtime_class_user_namespaces` 允许，Chromium 保持
-`--no-sandbox`。
+`SANDBOX_RUNTIME` 选择 Docker 运行时（`runsc`、`sysbox-runc`）。`sandbox.chromium_sandbox`
+决定 Chromium 自身沙箱：`auto`（默认）只在 `sandbox.runtime_class_user_namespaces` 为 true
+时去掉 `--no-sandbox`，`enabled` 从不加，`disabled` 总是加。
 
 数据面 bearer token 为 `HMAC-SHA256(SANDBOX_TOKEN_SEED, sandbox_id)`（`token.py`）：任何
 API/内核副本都能算出同一个值，种子从不进入沙箱，沙箱侧常量时间比较。stdio MCP server
-跑在每个集成独立的 `mcp-runner` 容器或 Pod 里（非 root、只读根、出站走代理）；
+跑在每个集成独立的 `mcp-runner` 容器或 Pod 里（uid 10001、只读根、出站走代理）；
 `MCP_STDIO_IN_PROCESS=true` 仅限开发。见 [Agent 能力](agent-capabilities.zh-CN.md) 和
 `sandbox/README.md`。
 

@@ -24,7 +24,7 @@ Only a few event types close a span:
 | --- | --- | --- |
 | `RunCompleted` / `RunFailed` / `RunCancelled` | `invoke_agent <family>` | `gen_ai.operation.name=invoke_agent`, `gen_ai.agent.id` (manifest digest), `gen_ai.agent.name`, `gen_ai.conversation.id`, `opencitadel.run.id`, `opencitadel.run.parent_id`, `opencitadel.run.purpose` |
 | `ActivityCompleted` / `ActivityFailed` / `ActivityOutcomeUnknown` / `ActivityCancelled` (tool and child-run activities) | `execute_tool <tool>` | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type` (`mcp`, `a2a`, `code` for `code.execute`, otherwise native), `opencitadel.effect`, `opencitadel.effect.state` |
-| `ModelUsageRecorded` with `phase=settlement` | `chat <model>`, or `compact` for context compaction | `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.response.finish_reasons`, `gen_ai.usage.input_tokens` / `output_tokens` / `cache_read_input_tokens`, `opencitadel.stream.ttft_ms`, `opencitadel.context.manifest_digest`, `opencitadel.budget.reserved` |
+| `ModelUsageRecorded` with `phase=settlement` | `chat <model>`, or `compact` for context compaction | `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.response.finish_reasons`, `gen_ai.usage.input_tokens` / `output_tokens` / `cache_read_input_tokens`, `opencitadel.stream.ttft_ms`, `opencitadel.context.manifest_digest`, `opencitadel.budget.reserved`; `compact` also `opencitadel.compaction.ordinal` |
 | `ApprovalDecided` / `ApprovalExpired` | `approval.wait` | `opencitadel.approval.batch_id`, `opencitadel.approval.decision`, `opencitadel.approval.wait_ms`, `opencitadel.approval.tier`, `opencitadel.policy.decision` |
 
 Rules the deriver follows:
@@ -116,7 +116,7 @@ credentials (`api/app/rebuild_execution_projection.py`).
 | --- | --- | --- |
 | `OTEL_ENABLED` | `false` | Install the OTel providers; without it no span, log or OTLP metric leaves any process. |
 | `OTEL_SERVICE_NAME` | `opencitadel-api` | `service.name` resource attribute (the kernel uses the same value unless overridden). |
-| `OTEL_EXPORTER_ENDPOINT` | empty | OTLP/gRPC endpoint, e.g. `http://opencitadel-otel-collector:4317`. Empty: no span or log exporter is attached. |
+| `OTEL_EXPORTER_ENDPOINT` | empty | OTLP/gRPC endpoint, e.g. `http://opencitadel-otel-collector:4317`. Empty: no span or log exporter is attached; the OTLP metric reader then uses the SDK default endpoint. |
 | `OTEL_CAPTURE_CONTENT` | `none` | `none` or `redacted_preview` (see above). |
 | `OTEL_REEXPORT_ON_REBUILD` | `false` | Default for `--reexport-spans` of the rebuild CLI. |
 | `OTEL_TRACE_URL_TEMPLATE` | empty | Trace viewer URL with `{trace_id}`. |
@@ -175,7 +175,7 @@ for the kernel Service.
 | --- | --- | --- |
 | HTTP | `api/app/interfaces/observability/http_metrics.py` | `http_requests_total{method,route,status}`, `http_request_duration_seconds{method,route}`; `route` is the templated path or `<unmatched>`, never the raw path. |
 | Auth / security | `api/app/interfaces/observability/security_metrics.py` | `auth_login_failures_total`, `auth_token_rejected_total`, `csrf_failures_total`, `rate_limit_rejected_total`, `service_key_auth_failures_total` |
-| Kernel health | `api/app/infrastructure/observability/execution_metrics.py` | `execution_inbox_rows`, `execution_outbox_lag_seconds`, `execution_outbox_redelivery_rows`, `execution_timer_lag_seconds`, `execution_activity_rows`, `execution_effect_*`, `execution_projector_cursor_lag`, `execution_activity_lease_events_total`, `execution_replay_failures_total`, `execution_poisoned_runs_total`, `execution_lane_duration_seconds`, `execution_approval_audit_parked_rows` |
+| Kernel health | `api/app/infrastructure/observability/execution_metrics.py` | `execution_inbox_rows`, `execution_inbox_oldest_age_seconds`, `execution_activity_oldest_age_seconds`, `execution_outbox_lag_seconds`, `execution_outbox_redelivery_rows`, `execution_timer_lag_seconds`, `execution_activity_rows`, `execution_effect_*`, `execution_projector_cursor_lag`, `execution_activity_lease_events_total`, `execution_replay_failures_total`, `execution_poisoned_runs_total`, `execution_poisoned_scopes_total`, `execution_optimistic_conflicts_total`, `execution_projection_credential_redactions_total`, `execution_lane_duration_seconds`, `execution_approval_audit_parked_rows` |
 | Model latency | same | `execution_model_ttft_seconds{provider}`, `execution_stream_result_mismatch_total{provider}`, `execution_round_parallelism`, `execution_policy_decisions_total{decision,tier}` |
 | Tokens | `api/app/infrastructure/observability/llm_metrics.py` | `llm_tokens_total{model,type}` with `type` in `input`, `output`, `cache_read`, `cache_write`; `model` is the configured model, never the provider revision. |
 | OTel export | `api/app/infrastructure/observability/genai_exporter.py` | `execution_otel_spans_exported_total`, `execution_otel_export_errors_total` |

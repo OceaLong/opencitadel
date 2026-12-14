@@ -25,7 +25,7 @@ Prerequisites: Docker, kind, kubectl, jq and uv, plus the locked Python environm
 
 ## Safety guards
 
-- Every script refuses a context that is empty, does not start with `kind-opencitadel-patrol-`, or contains `prod`.
+- Every script refuses a context that is empty or does not start with `kind-opencitadel-patrol-`; `apply-fixture.sh`, `reset-fixture.sh` and the runner's cluster name also reject anything containing `prod`.
 - `apply-fixture.sh` also requires the namespace `opencitadel-patrol-demo` to carry the label `opencitadel.io/disposable-patrol-demo=true`.
 - Setup manifests create failing workloads and synthetic Warning events. Never point them at a shared cluster.
 

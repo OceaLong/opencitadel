@@ -66,7 +66,7 @@ OpsConsole 的只读接口（`/api/tickets`、`/api/settlements`、
 
 ## 2. 跟进执行并做审批
 
-在这个 Run 的会话里，只读调用（`browser_view`、`browser_screenshot`）直接执行。默认基线策略下，
+在这个 Run 的会话里，只读调用（`browser_view`、`browser_screenshot`、`browser_console_view`）直接执行。默认基线策略下，
 每个交互型浏览器调用（`browser_navigate`、`browser_click`、`browser_input` 等）和每个工作区写操作
 （`write_file`、`artifact_write`、`artifact_finalize`）都要一次审批。待审批项以卡片形式出现在会话里，
 也出现在 **待我审批**（`/approvals`）。
@@ -131,7 +131,9 @@ echo $?   # 0 通过，1 失败，2 用法错误，3 未完全可信
 ## 5. 测试演示应用
 
 ```bash
-cd demo/ops-console && python -m pytest tests/
+cd demo/ops-console
+pip install -r requirements.txt pytest
+python -m pytest -q tests
 ```
 
 ## 延伸阅读

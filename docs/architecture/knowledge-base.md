@@ -48,17 +48,22 @@ space (`EMBEDDING_SPACE_MISMATCH`).
 
 **Sources.** `POST /documents` accepts `file_ids` (source type `upload`, or `zip` for
 `.zip` archives) or `urls` with source type `web`, `confluence` or `feishu`. URLs must be
-public (`validate_public_url`) and pass the Operations Policy `source_access`
-allow/deny lists before `KnowledgeWebConnector`
-(`api/app/infrastructure/external/knowledge/web_connector.py`) fetches them.
+public (`validate_public_url`). `HttpWebDocumentGateway`
+(`api/app/infrastructure/external/knowledge/web_connector.py`) fetches them at request
+time with safe redirects (ports 80/443 only) under the Operations Policy `source_access`
+allow/deny lists; the fetched content digest becomes the revision's `source_digest`.
 
 **Execution.** `KnowledgeBuildActivityHandler`
 (`api/app/application/execution/activities/resource_build.py`) runs the pipeline in
 `KBIngestionRunner.run_build` (`api/app/domain/services/knowledge_base/ingestion_runner.py`)
-and reports the phases `parse`, `chunk`, `keyword_index`, `vector_index`, `graph`,
-`validate`, `publish` as fenced off-stream progress. GraphRAG and OCR use the caller's
-chat binding; if it cannot be resolved they degrade instead of failing the build, and
-OCR additionally requires `capabilities.vision`.
+and reports fenced off-stream progress. The runner emits step events for `parse`,
+`chunk` (which also embeds), `keyword_index` and, when enabled, `graph`; the percentage is
+computed against the handler's fixed phase list (`parse`, `chunk`, `keyword_index`,
+`vector_index`, `graph`, `validate`, `publish`). Before running, the runner checks that
+the version's frozen embedding space matches the Activity input, otherwise the build
+fails with `EMBEDDING_SPACE_MISMATCH`. GraphRAG and OCR use the caller's chat binding; if
+it cannot be resolved they degrade instead of failing the build, and OCR additionally
+requires `capabilities.vision`.
 
 1. **Parse.** Revisions that already hold `parsed_blocks` are reused. Others are parsed
    by `api/app/domain/services/knowledge_base/parsers.py` (PDF via PyMuPDF with pypdf
@@ -92,6 +97,7 @@ OCR additionally requires `capabilities.vision`.
 | Every document fails to parse | `failed` (`DOCUMENT_PARSE_FAILED`) | unchanged |
 | Some documents fail to parse | published `degraded`, `DOCUMENT_PARTIAL` | advances |
 | Chunking, keyword index, closure validation or CAS fails | `failed` | unchanged |
+| Frozen embedding space mismatch, or `verified_only` revision policy | `failed` (`EMBEDDING_SPACE_MISMATCH` / `EMBEDDING_REVISION_UNVERIFIED`) | unchanged |
 | Vectors enabled but not all children embedded | published `degraded`, `EMBEDDING_UNAVAILABLE`, `vector_search=false` | advances |
 | Graph budget, deadline or cap reached | published `degraded`, `GRAPH_PARTIAL` | advances |
 | Graph extraction or persistence fails, or no chat model | published `degraded`, `GRAPH_UNAVAILABLE` | advances |
@@ -123,13 +129,17 @@ receives an explicit `version_id`:
    match more distinct terms (`bm25_top_k`, default 20).
 2. **Vector.** Only when the policy enables vectors and the version has
    `vector_search`: the query is embedded in the version's frozen space and matched by
-   cosine distance (`vector_top_k`, default 20). Any failure falls back to keyword-only.
+   cosine distance (`vector_top_k`, default 20). Embedding or SQL errors fall back to
+   keyword-only with reason `EMBEDDING_UNAVAILABLE`; a space mismatch with the current
+   embedding binding raises `EMBEDDING_SPACE_MISMATCH` instead.
 3. **Fusion.** Reciprocal rank fusion with `rrf_k` (default 60).
 4. **Graph expansion.** When enabled and the version has `graph_search`, parent chunks
-   of the hits seed related chunks through relations.
-5. **Rerank.** When `rerank.enabled`, the chat model reorders candidates within
-   `rerank.timeout_seconds` (default 30); errors keep the fused order.
-6. Parents are attached and `final_top_k` (default 8) results return.
+   of the hits seed related chunks through relations; a failure drops graph search for
+   this query (`GRAPH_UNAVAILABLE`).
+5. **Parents.** Parent chunks are attached to the candidates.
+6. **Rerank.** When `rerank.enabled` and a chat model is available, the model reorders
+   candidates within `rerank.timeout_seconds` (default 30); errors keep the fused order.
+   At most `min(limit, final_top_k)` (default 8) results return.
 
 Each result and graph evidence carries a `KnowledgeCitation`
 (`knowledge_base_id`, `version_id`, `document_revision_id`, `doc_id`, `page_no`,
@@ -140,7 +150,8 @@ with `page`, `cursor` and `limit`; cursors are bound to that version and documen
 ## Session binding and pins
 
 `POST /api/knowledge-bases/{kb_id}/sessions` (mode `ask` or `agent`, optional
-`knowledge_base_version_id`) and scheduled Agent jobs validate the version through
+`knowledge_base_version_id`), `POST /api/sessions` with `knowledge_base_id` (mode defaults
+to `ask`) and scheduled Agent jobs validate the version through
 `ResourceGuardService` and write a `session_resource_bindings` row in the same
 transaction as the session. Runners re-authorize the binding and pass the same
 `version_id` to retrieval; missing, foreign, building, failed or unpublished bindings
@@ -178,7 +189,7 @@ manifest, unreferenced revisions and documents) is deleted
 `MemoryService` (`api/app/application/services/memory_service.py`) stores
 `memory_entries` with `scope` (`global` / `session`), `source` (`manual`,
 `auto_extracted`, `tool_save`), tags and usage counters. When the Execution Policy
-`memory.vector_enabled` is true, entries and queries are embedded through the
+`memory.vector_enabled` is true (default `false`), entries and queries are embedded through the
 `embedding` binding and stored with their `embedding_space_digest`; recall combines
 recency-decay ranking with vector search in the same space. `memory.recall_mode` is
 `always`, `on_demand` (only when the Run asks) or `off`; `recall_limit` defaults to 20.

@@ -51,8 +51,8 @@ OpenCitadel 文档导航入口。每份文档成对维护：`*.md`（英文）�
 | [UI](../ui/README.zh-CN.md) | 前端目录、脚本、约定 |
 | [Sandbox](../sandbox/README.zh-CN.md) | 隔离的浏览器/Shell/文件运行时 |
 | [mcp-runner](../mcp-runner/README.zh-CN.md) | 隔离的 stdio MCP 运行时 |
-| [Ops Collector](../ops-collector/README.zh-CN.md) | 只读 Kubernetes MCP 探针 |
-| [Ops Actuator](../ops-actuator/README.zh-CN.md) | 审批写入 Kubernetes MCP 探针 |
+| [Ops Collector](../ops-collector/README.zh-CN.md) | Patrol 只读 MCP 服务（Kubernetes、注册的 Prometheus 查询与 HTTP 探测） |
+| [Ops Actuator](../ops-actuator/README.zh-CN.md) | 审批写入 MCP 服务：重启、扩缩容或回滚已注册工作负载 |
 | [Nginx 网关](../deploy/nginx/README.zh-CN.md) | 边缘代理、SSE/WebSocket、TLS |
 | [部署脚本](../deploy/scripts/README.zh-CN.md) | 主机调优与健康检查 |
 | [仓库脚本](../scripts/README.zh-CN.md) | Quickstart、备份恢复、文档检查、本地验收与巡检夹具 |

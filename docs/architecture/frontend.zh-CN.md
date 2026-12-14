@@ -16,38 +16,40 @@ nginx：`/api/` 转给 API，其余转给 UI。浏览器因此只面对一个源
 
 | 路径 | 内容 |
 | --- | --- |
-| `ui/src/app/` | App Router 路由（`page.tsx`、`layout.tsx`）、`healthz/route.ts`、全局错误页与加载页 |
+| `ui/src/app/` | App Router 路由（`page.tsx`、`layout.tsx`）、`healthz/route.ts`、`error.tsx`、`global-error.tsx`、`loading.tsx`、`not-found.tsx` |
 | `ui/src/providers/` | 由根 layout 和 `AppShell` 挂载的 React Context Provider |
 | `ui/src/hooks/` | 领域 hook：会话详情与流、执行工作台、分页、能力、推理设置 |
 | `ui/src/lib/api/` | 唯一知道 API 路径的地方：`fetch.ts` 传输层、每个领域一个客户端模块、`generated/schema.d.ts`、`types/` |
 | `ui/src/lib/session-events/` | SSE 事件归一化、有序事件 store、时间线投影、流式文本 reducer |
 | `ui/src/lib/execution-view/` | 工作台状态：URL 选择、回放、trace 加载、动作可用性、事件订阅 |
+| `ui/src/lib/analysis-view/`、`ui/src/lib/evaluation-view/` | 分析页（基线、差异、图表契约）与评测页的视图辅助 |
 | `ui/src/lib/data/` | `ClientDataScope` 与 `ScopedResourceCache` |
-| `ui/src/components/` | 按领域划分的组件：`session/`、`execution/`、`admin/`、`settings/`、`knowledge/`、`patrol/`、`automation/`、`evaluation/`、`analysis/`、`ui/`（基于 Radix 的基础组件） |
+| `ui/src/components/` | 按领域划分的组件：`session/`、`execution/`、`admin/`、`settings/`、`knowledge/`、`patrol/`、`automation/`、`evaluation/`、`analysis/`、`resource/`（版本状态、候选构建）、`workspace/`（会话与知识上下文面板）、`tool-use/`（工具调用渲染）、`ui/`（基于 Radix 的基础组件） |
 | `ui/src/i18n/` | next-intl 请求配置、语言检测、供非 React 代码用的 `translate()` |
 | `ui/messages/` | `en.json`、`zh.json`，唯一的翻译目录 |
 
 ## 路由
 
-导航定义在 `ui/src/lib/nav-modules.ts`（图标栏模块）和 `ui/src/lib/admin-nav.ts`
-（管理端侧栏）。
+导航定义在 `ui/src/lib/nav-modules.ts`（图标栏模块：分析、评测、Chat、Ops 巡检、
+自动化、知识库，另加管理端）和 `ui/src/lib/admin-nav.ts`（管理端侧栏）。审批与团队
+没有图标栏入口，分别从顶栏指示器和账户菜单进入。
 
 | 模块 | 路由 | 说明 |
 | --- | --- | --- |
-| Chat | `/`、`/sessions`、`/sessions/[id]`、`/runs/[id]` | `/` 发起会话（模型、技能、知识 / 上下文、操作员范围选择器）；`/sessions/[id]` 是对话工作台；`/runs/[id]` 是 Live/Playback 执行工作台 |
+| Chat | `/`、`/sessions`、`/sessions/[id]`、`/runs/[id]` | `/` 发起会话（模型、技能、知识 / 上下文、操作员范围选择器）；`/sessions` 重定向到 `/`；`/sessions/[id]` 是对话工作台；`/runs/[id]` 是 Live/Playback 执行工作台 |
 | 审批 | `/approvals` | 跨会话的审批收件箱；顶栏指示器每 60 秒轮询一次 |
 | 知识库 | `/knowledge`、`/knowledge/[id]` | 知识库、候选构建、版本历史 |
 | 自动化 | `/automation` | 定时任务及其触发历史 |
 | Ops 巡检 | `/patrols`、`/patrols/new`、`/patrols/[id]`、`/patrols/[id]/edit`、`/patrol-runs`、`/patrol-runs/[id]` | 巡检包、运行、证据与修复 |
 | 分析 | `/analysis`、`/analysis/comparisons/[id]` | 捕获式分析、对比、导出 |
-| 评测 | `/evaluations` 及 `datasets`、`configs`、`rubrics`、`suites`、`recordings`、`environments`、`batches/[id]`、`reviews` | 评测控制面 |
+| 评测 | `/evaluations` 及 `datasets`、`datasets/[id]`、`configs`、`configs/[id]`、`rubrics`、`rubrics/[id]`、`suites`、`suites/[id]`、`recordings`、`environments`、`batches/[id]`、`reviews` | 评测控制面 |
 | 管理端 | `/admin`、`/admin/users`、`/admin/teams`、`/admin/invitations`、`/admin/execution-definitions`、`/admin/observability`、`/admin/audit`、`/admin/governance`、`/admin/compliance`、`/admin/compliance/report`、`/admin/compliance/sessions/[sessionId]` | `global_role` 为 admin 或 auditor 可见（`AdminGuard`）；标记 `adminOnly` 的条目对审计员隐藏 |
 | 团队 | `/teams`、`/teams/[id]` | 工作区、成员、审批组 |
 | 无外壳页面 | `/login`、`/register`、`/invitations/[token]`、`/share/artifact/[token]` | 不渲染应用外壳 |
 
 设置是对话框而不是路由（`ui/src/components/open-citadel-settings.tsx`）：
-通用、推理、技能、记忆、集成（MCP 服务、服务密钥），以及仅管理员可编辑、审计员
-可只读查看的运行时（Runtime Policy）分区。
+通用（语言、主题、密码）、推理、技能、记忆、集成（MCP 服务、A2A 智能体、
+服务密钥），以及仅管理员可编辑、审计员可只读查看的运行时（Runtime Policy）分区。
 
 ## Provider 栈
 
@@ -138,6 +140,12 @@ hook 保持一条流，断线后从最后的事件 id 续传，多次空重试�
   校验一次；结果不确定的写操作保持锁定（不自动重试），直到一次新的已授权读取完成
   对账。审批卡片位于 `ui/src/components/execution/approval-*.tsx` 和
   `ui/src/components/session/approval-*.tsx`。
+- 澄清使用 `ClarificationCard`（`ui/src/components/session/clarification-card.tsx`）。
+  Agent 提出的问题走同一个审批决策（所选选项为 `approved`，拒绝为 `rejected`）；MCP
+  elicitation（`source: "mcp_input"`）按其请求的 schema 渲染表单，以 `accept` 或
+  `decline` 提交到
+  `POST /execution-runs/{run_id}/input-requests/{request_id}/commands/answer`
+  （`ui/src/lib/api/input-requests.ts`）。
 
 ## 国际化
 

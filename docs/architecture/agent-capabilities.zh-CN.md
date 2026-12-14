@@ -49,6 +49,20 @@ MCP 与 A2A 集成、`code_execute`、沙箱，以及受治理的 Web Operator�
 | `code_execute` | `code_execute` | agent | 交互（`shell` 组） |
 | `skill_load` | `skill_load` | agent | 只读 |
 
+部分工具包除模式外还取决于 Run 本身：
+
+- `context_read_source`：仅当 Run 的定义含 `context.prepare` 处理器。
+- `search_web`：`SEARCH_PROVIDER=none` 时不存在。
+- `analyze_image`、`inspect_image_region`：仅当 Run 的对话模型声明
+  `capabilities.vision`。`generate_image` 在 `agent` 模式下总会列出，但模型未声明
+  `capabilities.image_generation` 时调用返回失败。
+- `knowledge_base`：会话绑定的每个知识库版本各一个工具包。
+- `agent_delegate`：仅当 pin 的定义路由 `child_run.start`，且 Run 的委派深度低于
+  `agent.delegation.max_depth`。
+- `plan_write` / `plan_update`、`code_execute`、`skill_load`：仅对 pin 到
+  `agent.v3`、`agent.v4` 或 `agent.v5` 的 Run；`code_execute` 还要求
+  `activity.tool_timeout_seconds` > 30，`skill_load` 还要求至少有一个被列出的技能。
+
 每个工具都声明 `ToolExecutionPolicy`：`capability`、`effect`（`read_only`、
 `workspace_write`、`external_write`、`interactive`、`irreversible`、
 `kernel_state`）、`idempotency`、`approval`（`never`、`policy`、`always`）、
@@ -93,13 +107,18 @@ MCP 与 A2A 集成、`code_execute`、沙箱，以及受治理的 Web Operator�
   `agent.v5`，并且延迟工具数达到 `tool_search_threshold`（默认 12）或 schema
   估算（`ceil(规范化 JSON 字节数 / 4)`）超过 `tool_schema_budget_tokens`（默认
   8,192）时才启用分层。否则全部工具都暴露，`tool_search` 本身隐藏（原因 `full`）。
-- `tool_search(query)` 是对延迟工具名称、描述和参数名的确定性词法检索（与上下文
-  查找相同的分词：NFKC casefold 单词加 CJK 双字），不涉及模型或向量。
+- `tool_search(query, limit)` 是对延迟工具名称、描述和参数名的确定性词法检索
+  （与上下文查找相同的分词：NFKC casefold 单词加 CJK 双字），不涉及模型或向量。
+  按命中词数排序，最多返回 8 个完整 schema（`limit` 1-8）。
 - 规划器把命中记录为 `RecordToolExposure` -> `ToolExposureChanged`，并投影到
   `execution_tool_exposure`，后续轮次即可暴露。系统提示列出尚未暴露的延迟工具
-  名称和一行描述（`deferred_catalog`）。
+  名称和一行描述（`deferred_catalog`）；超过 40 个时只按工具包计数。
 - 调用一个本 Run 尚未暴露的延迟工具会确定性失败（`not_exposed_message`），不会
   被冻结或发送。
+- 计划闸门：`agent.plan_required` 开启、Run 的轮数上限超过
+  `agent.plan_threshold_rounds`（默认 6）且尚未记录计划时，本轮只看到 `plan_write`
+  和只读工具（原因 `plan_required`），`tool_search` 也只返回只读工具。工具清单里
+  没有 `plan_write` 时，该轮闸门关闭。
 
 `GET /api/execution-runs/{run_id}/tools` 返回已暴露的工具和最新的暴露计划。
 
@@ -160,7 +179,8 @@ MCP 与 A2A 契约均为 `manual_only`。
   v3 规划器把已加载技能传给本 Run 之后的每个 `context.prepare`、`model.call` 和
   `tool.call`。从下一轮起，该技能成为受保护的上下文来源（句柄 `skill:<n>`），
   其允许列表收窄工具目录。
-- 限制：primary 与已加载技能渲染后的指令共享 262,144 字符预算
+- 限制：每个 Run 最多加载 16 个技能；primary 与已加载技能渲染后的指令共享
+  262,144 字符预算
   （`SKILL_TOO_LARGE`、`SKILL_BUDGET_EXCEEDED`）；允许工具模式最多 256 个
   （`SKILL_ALLOWED_TOOLS_TOO_LARGE`）；名称不存在或有歧义返回
   `SKILL_NOT_LISTED` / `SKILL_NAME_AMBIGUOUS`。
@@ -174,7 +194,7 @@ MCP 与 A2A 契约均为 `manual_only`。
 `POST /api/skills/import` 与 `GET /api/skills/{skill_id}/export`（`text/markdown`）
 遵循 agentskills.io frontmatter：`name`、`description`、`allowed-tools`、
 `metadata`（另含 `category`、`icon`、`examples`）、可选 `license`；正文成为
-`body`。导入限制：文档 512 KiB、frontmatter 16 KiB、`metadata` 8 KiB（深度 4）、
+`body`。导入限制：文档 524,288 字符、frontmatter 16,384 字符、`metadata` 8 KiB（深度 4）、
 `allowed-tools` 128 项，YAML 用禁止锚点、别名和隐式时间戳的安全加载器解析。导出
 用 `yaml.safe_dump` 写 frontmatter，并校验能原样解析回来。其他接口：
 `GET /api/skills`、`GET /api/skills/{skill_id}`、`POST /api/skills`、
@@ -188,7 +208,8 @@ MCP 服务器是集成记录（`mcp_servers` 表，`MCPServerRecord`）：`trans
 `env`、`transport_options`、`tool_policies`、归属范围与可见性。`headers`、`env`
 以及整个 `url` 都可以是指向 `integration_secrets` 的 `secret://` 引用；响应中会
 脱敏。接口：`GET|POST /api/integrations/mcp-servers`、
-`PUT|DELETE /api/integrations/mcp-servers/{server_id}`，以及用于启停的 `PATCH`。
+`PUT|DELETE /api/integrations/mcp-servers/{server_id}`，以及启停用的
+`PATCH /api/integrations/mcp-servers/{server_id}/enabled`。
 教程：[MCP 集成](../tutorials/03-mcp-integrations.zh-CN.md)。
 
 运行时行为（`mcp_client.py`、`domain/services/tools/mcp.py`）：
@@ -221,7 +242,7 @@ MCP 服务器是集成记录（`mcp_servers` 表，`MCPServerRecord`）：`trans
 
 A2A 服务器是集成记录（`a2a_servers`：`base_url`、`tool_policies`、归属范围、
 可见性；`GET|POST /api/integrations/a2a-servers`、`PUT|DELETE .../{server_id}`、
-`PATCH`）。`a2a` 工具包暴露两个工具：`get_remote_agent_cards`（已启用远程 Agent 的
+`PATCH .../{server_id}/enabled`）。`a2a` 工具包暴露两个工具：`get_remote_agent_cards`（已启用远程 Agent 的
 卡片；远端可控的文本视为不可信）和 `call_remote_agent(id, query)`。其策略取所有
 已启用服务器在 `tool_policies` 中一致的那一份；任何不一致或缺失都回退到
 `CONSERVATIVE_TOOL_POLICY`。调用经部署出站策略下的 SSRF 安全 HTTP 客户端发出
@@ -281,9 +302,9 @@ Web Operator 是带归属声明和精确主机白名单的 Agent 会话（或定
   去掉末尾点的主机名，接受裸主机名和路径为空或 `/` 的 URL，拒绝凭据、路径、查询、
   片段和通配符。端口不进入白名单。Operator 会话和任务至少需要一个域名；每个准入
   的 Run 把列表冻结在自己的输入里。
-- `PlaywrightBrowser` 让每个请求经过 `_guard_route()`：绝对 HTTP(S) URL（导航、
-  重定向、子资源）必须精确匹配允许的主机（`assert_operator_url_allowed`），否则
-  请求被中止；`about:`、`blob:`、`data:` 放行。这里不做 DNS/IP 或端口校验，网络
+- `PlaywrightBrowser` 让每个请求经过 `_guard_route()`：除 `about:`、`blob:`、
+  `data:` 外，每个请求（导航、重定向、子资源）都必须是绝对 HTTP(S) URL，且主机
+  精确匹配允许的主机（`assert_operator_url_allowed`），否则被中止。这里不做 DNS/IP 或端口校验，网络
   隔离由沙箱出口边界负责。
 - 返回给模型的页面内容按不可信文本包裹。`browser_view`、`browser_screenshot` 和
   `browser_console_view` 是读操作；其余浏览器工具都是 `interactive`，按策略需要
@@ -300,9 +321,11 @@ Web Operator 是带归属声明和精确主机白名单的 Agent 会话（或定
 | Execution Policy `agent.tool_schema_budget_tokens` | 8192 | 启用分层的 schema 估算值 |
 | Execution Policy `agent.code_tool_callbacks_max` | 50 | 每次 `code_execute` 的回调上限 |
 | Execution Policy `agent.parallel_tool_calls` / `max_tool_calls_per_round` | 4 / 16 | 轮次调度 |
+| Execution Policy `agent.plan_required` / `plan_threshold_rounds` | `false` / 6 | 计划闸门 |
 | Execution Policy `activity.tool_timeout_seconds` | 120 | `tool.call` 超时 |
 | Execution Policy `activity.mcp_connect_timeout_seconds` | 30 | MCP 连接超时 |
 | `SEARCH_PROVIDER` | `bing_html` | `searxng`、`tavily`、`bing_api`、`bing_html`、`none`（不注册 `search_web`） |
+| `SEARCH_ENDPOINT`、`SEARCH_API_KEY` | - | `searxng` 需要 endpoint，`tavily` / `bing_api` 需要 key；启动时校验 |
 | `SANDBOX_DRIVER`、`SANDBOX_IMAGE`、`SANDBOX_NETWORK`、`SANDBOX_ADDRESS` | `auto`、-、-、- | 沙箱驱动与位置；配置固定地址会关闭预热池 |
 | `SANDBOX_BROKER_URL`、`SANDBOX_BROKER_TOKEN` | - | 经 broker 访问 Docker |
 | `SANDBOX_TOKEN_SEED` | - | 数据面 token 种子（生产环境至少 32 字符） |

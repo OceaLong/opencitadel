@@ -79,9 +79,10 @@ evaluation error in any stage is `T3`/`POLICY_UNAVAILABLE` (fail closed).
 Request encoding (`schema.py`): the principal is `RunPrincipal::"agent:{run_id}"`
 (requester, team, scope type, purpose, depth); every tool is evaluated as
 `Tool::Action::"__any__"` with its metadata in `context.tool.*` (`name`,
-`effect`, `capability`, `idempotency`, `approval`, `approval_kind`,
+`family`, `effect`, `capability`, `idempotency`, `approval`, `approval_kind`,
 `exposure_tier`, `integration_kind`); remediations are
-`Remediation::Action::"restart"|"scale"|"rollback"`. Arguments a tool marks
+`Remediation::Action::"restart"|"scale"|"rollback"`. The context also carries
+`stage`, `is_child_run` and `batch_size` (always 1 for runtime requests). Arguments a tool marks
 `x-policy-visible` reach Cedar only through the closed `context.args_view`
 record (`amount: Long`, `currency`, `recipient_domain`, `namespace`,
 `target_host`, `path_prefix`); wrongly typed values are dropped, never coerced.
@@ -148,9 +149,9 @@ Administrators manage the workspace text under
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/admin/runtime-policy/cedar` | active text and effective set (admins and auditors; other readers are audited) |
-| POST | `/validate` | validate without publishing |
-| POST | `/simulate` | dry-run one subject; returns decision and matched ids |
+| GET | `/api/admin/runtime-policy/cedar` | active text and effective set (admins and auditors; anyone else gets 403 and an audit row `runtime_policy.cedar.read_denied`) |
+| POST | `/validate` | validate without publishing (admin) |
+| POST | `/simulate` | dry-run one subject; returns decision and matched ids (admin) |
 | POST | `/revisions` | publish (admin, `expected_head_version`) |
 
 `validate_cedar_text` (`api/app/domain/runtime_policy/cedar.py`) enforces a 256
@@ -176,8 +177,8 @@ into the approval subject (subject schema v2). `PreviewGate` in
 - Only Run definitions whose manifest has a `tool.preview` handler preview.
 - At send time the preview is recomputed. A different digest sends nothing and
   fails the send `TOOL_PREVIEW_CHANGED`; `ApprovalSuperseded` retires the old
-  approval and the call gets a fresh preview and a new approval whose card says
-  `preview_changed`. After `PREVIEW_CHANGE_LIMIT` (3) consecutive changes the
+  approval and the call gets a fresh preview and a new approval (inbox
+  `preview_changed=true`). After `PREVIEW_CHANGE_LIMIT` (3) consecutive changes the
   call fails `TOOL_PREVIEW_UNSTABLE`.
 
 ## Approvals
@@ -187,7 +188,8 @@ into the approval subject (subject schema v2). `PreviewGate` in
 Approval is a formal fact in the Run's event stream (`ApprovalRequested`,
 `ApprovalDecided`, `ApprovalQuorumProgress`, `ApprovalEscalated`,
 `ApprovalExtended`, `ApprovalExpired`, `ApprovalSuperseded`,
-`ApprovalBatchRequested`, `ApprovalBatchExpired`) projected into
+`ApprovalBatchRequested`, `ApprovalBatchExpired`, plus `ApprovalTimerDeferred`
+when a timer fires while the approval cannot be decided yet) projected into
 `execution_approval_projection`. Prompt text, chat messages and model output
 cannot approve anything; only the decision endpoints can.
 
@@ -197,7 +199,7 @@ cannot approve anything; only the decision endpoints can.
 | --- | --- | --- |
 | GET | `/api/approvals` | inbox of the active workspace; `status` (`pending`, `approved`, `rejected`, `declined_with_feedback`, `cancelled`, `expired`), `limit` 1–200 (default 50), `offset`, `group_by=root_run` |
 | POST | `/api/approval-batches/{approval_id}/commands/decide` | one approval; `decision` = `approved` / `rejected` / `declined_with_feedback`, `feedback` ≤ 2048 chars; non-auditor |
-| POST | `/api/approval-batches/{batch_id}/commands/decide-batch` | several invocations of one round, each with `expected_subject_digest` |
+| POST | `/api/approval-batches/{batch_id}/commands/decide-batch` | 1–16 distinct invocations of one round, each with `expected_subject_digest`; non-auditor |
 | POST | `/api/service/approval-batches/{approval_id}/commands/decide` | service key with declared `approvals:decide` |
 
 Inbox items carry the frozen `tier`, `matched_policy_ids`, `quorum_progress`
@@ -219,7 +221,9 @@ Always: auditors never decide (`AUDITOR_CANNOT_DECIDE`); a second vote by the
 same approver is refused (`QUORUM_DUPLICATE_APPROVER`); in a team the actor must
 still be a member, read under the team's approver lock; a `clarification` is the
 requester's to answer; a T2 is never self-approved;
-`governance.self_approval=deny` forbids every other self-approval.
+`governance.self_approval=deny` forbids every other self-approval
+(`SELF_APPROVAL_FORBIDDEN`). Refusals are 403 with the code in `data.code`;
+nothing is written.
 
 | Frozen `governance.tiers` | Eligible deciders | Requester self-approval |
 | --- | --- | --- |
@@ -288,10 +292,12 @@ At send time `PostgresRunGrantGuard`
 (`api/app/infrastructure/security/run_grant_authorization.py`) holds the grant
 row `FOR SHARE` and the requester's `users`/`team_members` rows `FOR KEY SHARE`
 until the physical send returns. Revocation
-(`POST /api/execution-runs/{run_id}/grant/revoke`), Run cancellation, team
-removal or user deactivation therefore either commits first (the call fails
-`TOOL_AUTHORIZATION_CHANGED`, nothing sent) or waits for the send. The database
-side of this check is described in [security](security.md#run-grant-envelope).
+(`POST /api/execution-runs/{run_id}/grant/revoke`, also done by Run
+cancellation), team removal, team deletion or user deletion therefore either
+commits first (the call fails `TOOL_AUTHORIZATION_CHANGED`, nothing sent) or
+waits for the send. A user status change committed mid-send stops only the next
+send. The database side of this check is described in
+[security](security.md#run-grant-envelope).
 
 Programmatic calls from `code_execute` are re-checked one by one under the
 parent invocation's frozen scope and grant; only tools whose frozen contract is
@@ -400,9 +406,13 @@ rejected approval never appears as a successful tool execution.
 Counters (labels are bounded kinds, never identifiers; most are recorded in the
 kernel): `policy_decisions_total{tier,outcome}`, `policy_drift_total`,
 `approval_escalations_total{level}`, `credential_leak_blocked_total{surface,kind}`,
-`secret_redactions_total`, `credential_redactions_total`,
+`secret_redactions_total{source_kind,kind}`, `credential_redactions_total{surface,kind}`,
 `injection_classifier_fallbacks_total{reason}`,
-`evidence_anchor_unavailable_total{kind}`. See
+`evidence_anchor_unavailable_total{kind}`, plus the `governance_*` series
+(`governance_policy_denials_total`, `governance_tool_executions_total`,
+`governance_approval_decision_seconds`, `governance_remediation_transitions_total`,
+`governance_audit_chain_verifications_total`;
+`api/app/infrastructure/observability/governance_metrics.py`). See
 [observability](../operations/observability.md).
 
 ## Operational notes

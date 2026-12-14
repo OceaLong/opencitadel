@@ -25,7 +25,7 @@
 `ocr.mode` 还接受 `rapidocr`，目前只是预留，尚未实现。关键词检索（BM25）始终开启。
 同一分组的其他参数：`chunk.parent_max_chars`（2000）、`chunk.child_max_chars`（400）、
 `chunk.overlap`（50）、`retrieval.final_top_k`（8）、`document.max_bytes`（50 MiB）、
-`document.max_pages`（1000），以及 GraphRAG 预算（`max_chunks`、`max_llm_calls`、
+`document.max_pages`（1000）、`ocr.max_pages`（50），以及 GraphRAG 预算（`max_chunks`、`max_llm_calls`、
 `max_tokens`、`deadline_seconds`、`concurrency`）。
 
 保存表单会激活一个新的策略修订。升级上来的实例保留原有修订；上表的基础模式取值

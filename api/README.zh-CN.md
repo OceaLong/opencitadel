@@ -20,7 +20,7 @@
 | `app/execution_kernel_main.py` | 内核进程：控制平面、Activity 平面、心跳、指标服务 |
 | `app/execution_kernel_health.py` | 内核的 `liveness` / `readiness` 探针 CLI |
 | `app/migrate.py` | 在 advisory lock 下执行 Alembic `upgrade head`，再写 Runtime Policy 与执行定义种子 |
-| `app/seed_demo.py` | 演示数据种子（`ProcessRole.SEED`） |
+| `app/seed_demo.py` | 幂等的 Ops 巡检演示数据种子（`docker compose exec opencitadel-api python -m app.seed_demo`） |
 | `app/eval_gate.py` | 离线评测门禁 CLI（见 [`evaluation_gate/README.md`](evaluation_gate/README.md)） |
 | `app/rebuild_execution_projection.py`、`app/rotate_db_signing_secret.py`、`app/migrate_storage.py` | 运维工具 |
 | `app/domain/` | 纯模型、执行命令 / 事件 / 决策、仓储抽象基类、端口 |
@@ -31,7 +31,7 @@
 | `core/config.py` | `DeploymentSettings`（全部环境变量） |
 | `alembic/versions/` | 单条线性迁移链，`0001greenfield_initial` … `0070delegated_usage_summary` |
 | `scripts/` | CI 数据库角色准备（`prepare_ci_database.py`）和策略生成脚本 |
-| `tests/` | `tests/app/{domain,application,infrastructure,interfaces,composition,contracts,alembic,integration,deploy}` |
+| `tests/` | `tests/app/{domain,application,infrastructure,interfaces,composition,contracts,alembic,integration,deploy}`、`tests/core`（配置）、`tests/scripts`（容量辅助） |
 | `evaluation_gate/` | `make eval-gate` 用的带版本回放 bundle 与阈值 |
 
 分层规则由 `pyproject.toml` 中的 import-linter 契约强制（`uv run lint-imports`），
@@ -105,7 +105,7 @@ extra `anchor` 用于 `EVIDENCE_ANCHOR=rfc3161`。
 | `SANDBOX_DRIVER` | `auto` | `docker`、`kubernetes` 或自动探测 |
 | `SANDBOX_BROKER_URL`、`SANDBOX_BROKER_TOKEN`、`SANDBOX_TOKEN_SEED` | — | Docker 驱动经 broker 访问 |
 | `MCP_STDIO_IN_PROCESS` | `false` | 仅开发用：stdio MCP 服务在内核进程内启动，而不是 mcp-runner 容器 |
-| `FRONTEND_BASE_URL`、`CORS_ORIGINS`、`COOKIE_SECURE` | — | 链接 / OAuth 回跳的浏览器源、CORS、cookie 标志 |
+| `FRONTEND_BASE_URL`、`CORS_ORIGINS`、`COOKIE_SECURE` | `http://localhost:8088`、空、自动 | 链接 / OAuth 回跳的浏览器源、CORS、cookie 标志 |
 | `EXECUTION_ACTIVITY_MAX_CONCURRENCY`、`EXECUTION_ACTIVITY_BATCH_SIZE`、`EXECUTION_IDLE_POLL_SECONDS` | `8`、`100`、`1.0` | 内核吞吐与空闲节奏 |
 | `OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS` | `90` | 两个进程的排水窗口 |
 | `METRICS_TOKEN`、`EXECUTION_KERNEL_METRICS_PORT` | 空、`9108` | `/api/metrics` 与内核指标端口的 Bearer token |
@@ -127,7 +127,7 @@ extra `anchor` 用于 `EVIDENCE_ANCHOR=rfc3161`。
 | `/evaluation/*` | 数据集、配置、录制、环境、批次、汇总、复核、归档 |
 | `/knowledge-bases`、`/memories`、`/skills`、`/files`、`/artifacts`、`/share` | 产品资源 |
 | `/inference`、`/integrations`、`/capabilities`、`/runtime-policies` | 推理端点 / 模型 / 绑定、MCP/A2A 集成、能力报告、策略修订 |
-| `/scheduled-jobs`、`/notifications`、`/patrol-packs`、`/patrol-runs` | 自动化、通知（SSE）、Ops 巡检 |
+| `/scheduled-jobs`、`/webhooks/{job_token}`、`/notifications`、`/patrol-packs`、`/patrol-runs` | 自动化及其入站 webhook 触发、通知（SSE）、Ops 巡检 |
 | `/admin/*`、`/compliance` | 用户、用量、审计、可观测性、执行定义、KEK 轮换、Cedar 策略、合规 |
 | `/health/live`、`/health/ready`、`/status`、`/metrics` | 探针、依赖诊断、Prometheus |
 | `/api/a2a` + 根路径 `/.well-known` | 入站 A2A JSON-RPC（`X-Api-Key`）与发现 |
@@ -149,7 +149,8 @@ CI 把测试拆成 6 个 "API tests (shard i/6)" job。每个分片各自带 Pos
 `uv run pytest --shard i/6`。`tests/sharding.py` 按 `tests/shard_durations.json`
 里的单文件耗时分配测试文件（分片耗时偏差变大时用一次 CI 运行刷新该文件；未记录的文件按中位数计）。
 另有 "API lint and import boundaries" job 负责 `make lint`、`lint-imports`、
-架构契约测试和 `../scripts/tests` 下的备份工具测试。
+`test_architecture_debt.py` / `test_explicit_composition_boundaries.py` 和 `../scripts/tests`
+下的备份工具测试；"Evaluation gate" job 在迁移好的数据库上跑 `app.eval_gate`，并验证规则不达标时门禁确实拦截。
 
 不在 CI 中运行：`test_execution_visualization_closed_loop.py` 依赖本地全栈验收
 （`make acceptance-e2e`）产出的工件；`tests/app/integration/test_long_session_context.py`

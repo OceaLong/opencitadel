@@ -34,7 +34,7 @@ make quickstart
    每次重跑都保留已存的密钥。
 2. **构建沙箱镜像**：`docker compose build opencitadel-sandbox`。内核每个任务
    用这个镜像起一个沙箱容器。
-3. **启动整个栈**：`docker compose up -d --build --wait`，最多等待
+3. **启动整个栈**：`docker compose up -d --build --wait --wait-timeout <秒数>`，最多等待
    `QUICKSTART_WAIT_TIMEOUT_SECONDS`（默认 `300`）秒，直到所有服务健康、迁移完成。
 4. **打印登录信息**。
 
@@ -50,7 +50,8 @@ Optional deployment settings: deploy/config/.env.reference
 ```
 
 生成的密码只在第一次成功启动时打印。之后再跑会显示
-`Password: stored BOOTSTRAP_ADMIN_PASSWORD in .env`，忘了就去 `.env` 里查。
+`Password: stored BOOTSTRAP_ADMIN_PASSWORD in <路径>/.env (or your configured identity provider).`，
+忘了就去 `.env` 里查。
 
 如果没有就绪，脚本会打印 `docker compose ps --all` 以及
 `opencitadel-migrate`、`opencitadel-api`、`opencitadel-execution-kernel`、

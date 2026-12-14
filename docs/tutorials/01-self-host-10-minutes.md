@@ -39,9 +39,10 @@ make quickstart
    stored secrets are preserved on every rerun.
 2. **Builds the sandbox image** with `docker compose build opencitadel-sandbox`.
    The kernel starts one sandbox container per task from this image.
-3. **Starts the stack** with `docker compose up -d --build --wait`, waiting up to
-   `QUICKSTART_WAIT_TIMEOUT_SECONDS` (default `300`) for every service to become
-   healthy and for migrations to finish.
+3. **Starts the stack** with `docker compose up -d --build --wait
+   --wait-timeout <seconds>`, waiting up to `QUICKSTART_WAIT_TIMEOUT_SECONDS`
+   (default `300`) for every service to become healthy and for migrations to
+   finish.
 4. **Prints the login** once the stack is ready.
 
 Expected tail of the output:
@@ -56,8 +57,8 @@ Optional deployment settings: deploy/config/.env.reference
 ```
 
 The generated password is printed only on the first successful start. Later
-runs print `Password: stored BOOTSTRAP_ADMIN_PASSWORD in .env` instead; read it
-from `.env` if you lose it.
+runs print `Password: stored BOOTSTRAP_ADMIN_PASSWORD in <path>/.env (or your
+configured identity provider).` instead; read it from `.env` if you lose it.
 
 If readiness fails, the script prints `docker compose ps --all` and the last 80
 log lines of `opencitadel-migrate`, `opencitadel-api`,

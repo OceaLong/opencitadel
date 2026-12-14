@@ -42,18 +42,23 @@ When a control-plane pass does no work the process blocks on the Redis stream
 it keeps polling PostgreSQL at the same cadence. Redis is a hint only;
 PostgreSQL is the source of truth.
 
-The same supervisor also runs critical maintenance loops: execution definition
-capabilities, the scheduler (leader tick, which also purges queues), evaluation
-workers, `execution-definitions`, `execution-export(-cleanup)`,
+The same supervisor also runs critical maintenance loops
+(`api/app/composition/kernel.py`): `execution-definition-capabilities`,
+`scheduler` (leader tick, which also purges queues),
+`evaluation-scheduler` / `-reconciler` / `-scoring` / `-cleanup`,
+`execution-definitions`, `execution-export(-cleanup)`,
 `comparison-artifact-diff`, `notification-delivery`, `patrol-recheck`,
 `execution-recovery`, `execution-effects`, `artifact-provenance`,
 `execution-usage`, `execution-object-retention`, `execution-view-cache`, and
 (when no fixed `SANDBOX_ADDRESS` is set) `sandbox-pool` and
 `sandbox-maintenance`. A critical task that keeps failing stops the process.
+With Redis available it also runs the auxiliary `runtime-policy-hints`
+listener, whose failure does not stop the process.
 
-Startup asserts that every planner's declared Activity types have a handler
-(`validate_decision_registry`) and that every published execution definition
-resolves to local code (`definitions.validate_handlers`). Shutdown is a drain:
+Startup asserts that every Run family has a planner and every planner's
+declared Activity types have a handler (`validate_decision_registry`), and that
+every published execution definition resolves to local code
+(`definitions.validate_handlers`). Shutdown is a drain:
 both planes stop claiming, in-flight handlers get
 `0.8 x OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS` before cancellation, and a handler
 that ignores cancellation makes the process exit with status 70.
@@ -61,8 +66,10 @@ that ignores cancellation makes the process exit with status 70.
 Health: the heartbeat lane rewrites `EXECUTION_KERNEL_HEALTH_FILE` (default
 `/tmp/opencitadel-execution-kernel.health`) every 5 s and refreshes the
 execution gauges. `python -m app.execution_kernel_health liveness` fails when
-the marker is older than 30 s; `readiness` checks the runtime-policy marker and
-database grants. Metrics are served on `EXECUTION_KERNEL_METRICS_PORT` (9108):
+the marker is older than `EXECUTION_KERNEL_HEALTH_MAX_AGE_SECONDS` (30);
+`readiness` additionally checks the runtime-policy marker, the database role,
+that the execution schema is migrated and that `execution_events` is
+append-only for that role. Metrics are served on `EXECUTION_KERNEL_METRICS_PORT` (9108):
 bearer-protected with `METRICS_TOKEN`, loopback-only without it.
 
 ## Run lifecycle
@@ -72,20 +79,31 @@ bearer-protected with `METRICS_TOKEN`, loopback-only without it.
 `RunStatus` is `new`, `queued`, `running`, `waiting`, `completed`, `failed`,
 `cancelled`. `decide(state, command)` validates the transition and returns a
 `Decision` (events, Activity requests, scheduled commands); `evolve(state, event)`
-is the only way state changes. Selected rules from `run.py`:
+is the only way state changes. A `waiting` Run carries a `wait_reason`:
+`approval`, `retry`, `activity_retry`, `external_outcome_unknown`,
+`result_material_missing`, `contract_changed`, `authorization_changed` or
+`tool_intent_refresh_failed`. Selected rules from `run.py`:
 
 | Transition | Rule |
 |------------|------|
-| `CreateRun` -> `RunCreated` | only from `new`; payload carries family, definition pin + manifest, policy snapshot, `semantic_payload` (input reference and digest) |
+| `CreateRun` -> `RunCreated` | only from `new`, lands in `queued`; payload carries family, definition pin + manifest, policy snapshot, `semantic_payload` (input reference and digest) |
 | `StartRun` -> `RunStarted` | only from `queued` |
 | `WaitRun` -> `RunWaiting` | only from `running`; `approval` requires a pending approval |
 | `ApprovalRequested` | parks the Run in `waiting(approval)` only when no Activity is in flight |
 | `ResumeRun` -> `RunResumed` | not allowed for `retry`, `external_outcome_unknown`, `result_material_missing` |
+| `RefreshToolIntent` -> `ToolIntentRefreshRequested` + `RunResumed` | agent only, from `waiting(contract_changed / authorization_changed / tool_intent_refresh_failed)` for a definitely unsent intent |
+| `FailRun` -> `RunFailed` | from `running` or `waiting` when not retryable |
 | `FailRun(retryable)` -> `RunAttemptFailed` | `waiting(retry)` plus a durable `RetryRun` timer after `min(5 s x 2^retry_generation, 300 s)`; refused while external effects are unknown |
-| `RetryRun` -> `RunRetried` | back to `queued`, `retry_generation + 1`, rounds and attempts reset |
+| `RetryRun` -> `RunRetried` | only from `waiting(retry)` with no active Activity; back to `queued`, `retry_generation + 1`, rounds and attempts reset |
 | `RetryActivity` -> `ActivityAttemptScheduled` | `waiting(activity_retry)` plus a `ResumeRun` timer; the generation is kept |
 | `CompleteRun` -> `RunCompleted` | only from `running` with no active Activity |
-| `CancelRun` -> `RunCancelled` | from any created state; also cancels active Activities |
+| `CancelRun` -> `RunCancelled` | from any non-terminal created state (repeat on a cancelled Run is a no-op); also cancels active Activities |
+
+On a terminal Run only the matching terminal command, late `ExpireApproval` /
+`EscalateApproval` and `RevokeGrant` are absorbed as no-ops; `RecordModelUsage`
+and `RecordArtifactVersionProduced` are still accepted. An effect operation in
+integrity conflict blocks every progress command (start, resume, retry,
+complete, new Activities or approvals).
 
 Terminal events mark the Run's open `execution_activity_tasks` rows `cancelled`
 (`RUN_CANCELLED` / `RUN_FAILED` / `RUN_COMPLETED`) and cancel matching timers in
@@ -110,6 +128,27 @@ Run commands (`_COMMAND_PAYLOADS` plus `EFFECT_COMMAND_MODELS`):
 `RecordModelUsage`, `RecordArtifactVersionProduced`, `PrepareEffectOperation`,
 `StartEffectDispatch`, `RecordEffectObservation`, `ResolveActivityOutcome`,
 `SupplyActivityResult`, `AbandonEffectResolution`.
+
+Run events (`_EVENT_SPECS` plus `EFFECT_EVENT_TYPES`):
+
+- Run: `RunCreated`, `RunStarted`, `RunWaiting`, `RunResumed`,
+  `RunAttemptFailed`, `RunRetried`, `RunCompleted`, `RunFailed`, `RunCancelled`.
+- Activity: `ActivityRequested`, `ActivityCallStarted`, `ActivityCompleted`,
+  `ActivityFailed`, `ActivityOutcomeUnknown`, `ActivityCancelled`,
+  `ActivityAttemptScheduled`.
+- Approval: `ApprovalRequested`, `ApprovalDecided`, `ApprovalExpired`,
+  `ApprovalBatchRequested`, `ApprovalBatchExpired`, `ApprovalSuperseded`,
+  `ApprovalQuorumProgress`, `ApprovalEscalated`, `ApprovalExtended`,
+  `ApprovalTimerDeferred`, `PolicyEvaluated`, `PreviewProduced`.
+- Rounds, tools and plans: `RoundBatchDeclared`, `ToolIntentRefreshRequested`,
+  `ToolExposureChanged`, `PlanVersionProduced`, `GrantRevoked`.
+- Delegation: `DelegationStarted`, `DelegationCompleted`, `DelegationFailed`.
+- Usage and artifacts: `ModelUsageRecorded`, `RunUsageAccrued`,
+  `ArtifactVersionProduced`.
+- Effects: `EffectOperationPrepared`, `EffectDispatchStarted`,
+  `EffectReceiptRecorded`, `EffectOutcomeObserved`,
+  `EffectManualResolutionAccepted`, `EffectResultAttached`,
+  `EffectResolutionAbandoned`, `EffectIntegrityConflict`.
 
 Every command, wherever it comes from, passes through
 `execution_command_inbox`:
@@ -147,8 +186,8 @@ command in one PostgreSQL transaction:
 3. Load verified state (`VerifiedAggregateLoader`): latest snapshot, anchor
    event hash check, tail replay with hash verification.
 4. `RunAggregate.decide()`; map domain errors to rejection codes.
-5. Append events (optimistic `expected_version`; up to 3 retries with
-   10/30/50 ms backoff on conflict).
+5. Append events (optimistic `expected_version`; up to 3 attempts with
+   10/30 ms backoff on conflict).
 6. In the same transaction: bind content events, project effect events, settle
    the operational Activity row (status, `decision_payload` off the event
    stream), insert one `execution_outbox` row per event, insert new
@@ -194,9 +233,10 @@ settled Activities, and calls `next_command()`
 (`api/app/application/execution/decisions/__init__.py`). With a definition pin
 the pinned planner is used; the legacy `DECISION_PLANNERS` table only serves
 unpinned Runs when no definition registry is configured. The resulting command
-is submitted through `RunService`. A planner exception records a failure on the
-projection; a projection row that cannot be decoded is quarantined in
-`execution_poisoned_runs` instead of failing the batch. `RequestApproval` and
+is submitted through `RunService`. A planner exception is retried after 5 s and
+10 s; the third failure parks the Run in `execution_poisoned_runs` (no further
+decisions) and notifies its owners (`execution_blocked`). A projection row that
+cannot be decoded is quarantined there too instead of failing the batch. `RequestApproval` and
 `DeclareRoundBatch` get the live Operations Policy approval TTL injected, and
 the TTL is part of the command id.
 
@@ -243,7 +283,7 @@ a registered handler (`api/app/application/execution/activity_types.py`):
 |------|---------|---------|
 | `model.call` | `activities/model_call.py` | agent, ask |
 | `retrieval.search` | `activities/retrieval.py` | agent, ask |
-| `context.prepare`, `context.compact` | context runtime handlers | contextual agent/ask definitions |
+| `context.prepare`, `context.compact` | `activities/context_prepare.py`, `activities/context_compact.py` | contextual agent/ask definitions |
 | `safety.classify` | `activities/safety_classify.py` | `agent.v5` |
 | `tool.call` | `activities/tool_call.py` | agent |
 | `tool.preview` | `activities/tool_preview.py` | `agent.v4`+ |
@@ -287,15 +327,20 @@ never queue behind handler transactions.
   `min(5 s x claim_generation, 60 s)`; other exceptions settle
   `ACTIVITY_HANDLER_ERROR`, or `NON_IDEMPOTENT_OUTCOME_UNKNOWN` for a
   non-idempotent handler. A row claimed more than
-  `EXECUTION_ACTIVITY_MAX_CLAIM_ATTEMPTS` (5) times is `dead_lettered`; the
-  timeout timer then converges the Run.
+  `EXECUTION_ACTIVITY_MAX_CLAIM_ATTEMPTS` (5) times before its call started is
+  `dead_lettered`, and the same transaction writes
+  `FailActivity(ACTIVITY_DEAD_LETTERED)` into the inbox so the Run converges on
+  the next pass (the timeout timer remains the backstop). A row whose call
+  already started is never dead-lettered by count.
 - A claim recovered after `call_started` on a non-idempotent handler is settled
   `ActivityOutcomeUnknown`, never re-executed.
 - Activity-level retry (`RetryActivity`) re-runs one logical Activity under a
   new attempt identity for `MODEL_PROVIDER_UNAVAILABLE`, `MODEL_CALL_TIMEOUT`,
   `ACTIVITY_TIMEOUT`, `ACTIVITY_DEFERRED_LIMIT`,
   `CONTEXT_PREPARATION_TRANSIENT`, with backoff `min(5 s x 2^attempt, 300 s)`
-  and the Agent policy's `max_attempts` (default 3).
+  and the Agent policy's `max_attempts` (default 3). A `tool.call` retries
+  only when its frozen call contract is recovery-safe; other failures fail the
+  Run without a Run-level retry.
 
 ## Outbox, inbox worker and timers
 
@@ -502,6 +547,9 @@ The richer execution view (`/api/execution-runs`, `/view`, `/steps`,
   from events, verify decision inputs (`recover_scope`), clear the mark, and
   audit the result. While a scope is rebuilding, Activity claims for it are
   deferred (`RunContextUnavailableError`) instead of failing.
+- Operators can rebuild one scope offline with the kernel's database
+  credentials: `python -m app.rebuild_execution_projection --scope user:<id>`
+  (or `team:<id>`; `--reexport-spans` re-sends GenAI spans).
 - Poisoned Runs and scopes stay excluded until recovered.
 
 ## Retention and garbage collection
@@ -573,8 +621,9 @@ loop (admin only, audited in `execution_definition_changes`):
 | `execution_delegations`, `execution_run_plans`, `execution_tool_exposure` | delegation, plan and exposure records |
 | `execution_mcp_input_requests` | MCP elicitation requests |
 | `execution_effect_operations`, `execution_effect_receipts`, `execution_effect_requests` | effect journal and reconciliation |
-| `execution_context_checkpoints`, `execution_context_checkpoint_heads`, `execution_context_summary_proposals` | context checkpoints |
-| `execution_definitions`, `execution_definition_heads`, `execution_worker_capabilities`, `execution_definition_changes`, `execution_definition_admissions` | execution definitions |
+| `execution_context_cuts`, `execution_context_checkpoints`, `execution_context_checkpoint_heads`, `execution_context_summary_proposals` | context source cuts and checkpoints |
+| `execution_objects`, `execution_object_runs` | private object intents and GC fences |
+| `execution_definitions`, `execution_definition_heads`, `execution_worker_capabilities`, `execution_definition_requests`, `execution_definition_changes`, `execution_definition_admissions` | execution definitions |
 
 Tables are created by `api/alembic/versions/` and protected by tenant RLS.
 
@@ -583,13 +632,14 @@ Tables are created by `api/alembic/versions/` and protected by tenant RLS.
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `EXECUTION_ACTIVITY_BATCH_SIZE` | 100 | batch size of each control-plane lane |
-| `EXECUTION_ACTIVITY_MAX_CONCURRENCY` | 8 | concurrent Activity claims per process; keep <= `POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW` |
+| `EXECUTION_ACTIVITY_MAX_CONCURRENCY` | 8 | concurrent Activity claims per process; the kernel refuses to start if it exceeds `POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW` |
 | `EXECUTION_IDLE_POLL_SECONDS` | 1.0 | idle wait / Redis block time |
 | `EXECUTION_ACTIVITY_MAX_CLAIM_ATTEMPTS` | 5 | Activity dead-letter threshold |
 | `EXECUTION_INBOX_MAX_CLAIM_ATTEMPTS` | 10 | inbox dead-letter threshold |
 | `EXECUTION_MAX_ACTIVE_RUNS_PER_SCOPE` | 200 | active root Runs per owner scope (0 = unlimited) |
 | `EXECUTION_KERNEL_METRICS_PORT` | 9108 | metrics port (0 = off) |
 | `EXECUTION_KERNEL_HEALTH_FILE` | `/tmp/opencitadel-execution-kernel.health` | liveness marker |
+| `EXECUTION_KERNEL_HEALTH_MAX_AGE_SECONDS` | 30 | marker age that fails liveness |
 | `OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS` | 90 | shutdown drain window |
 | retention settings | see above | queue and object GC |
 

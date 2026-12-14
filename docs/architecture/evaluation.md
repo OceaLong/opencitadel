@@ -183,6 +183,8 @@ or Judge, including retries and fallbacks) reserves against it before I/O
 (`evaluation_budget_reservations`) using the code-reviewed ceilings in the budget inventory
 ([budget-inventory.md](../../deploy/evaluation/budget-inventory.md)). Unknown usage stays
 unknown and keeps its hold; an uncertain outcome blocks unsafe retry, scoring and archival.
+A delegated child Run of a subject reserves against the same batch, and its sends count in
+the result's subject usage (migration `0070delegated_usage_summary`).
 
 ## Suite bundles
 
@@ -243,6 +245,10 @@ Reports (`tmp/eval-gate/summary.md`, `tmp/eval-gate/junit.xml`) contain rule ids
 names, scores, counts and reason codes only. The CI job "Evaluation gate" calls the CLI
 directly (make folds every failure into its own exit 2), runs the default thresholds, then
 runs `eval-gate.demo-fail.yaml` on a second database and requires exit 1. The built-in
+bundle is rebuilt with
+`ENV=test python -m app.eval_gate record --provider http://127.0.0.1:18080 --out <dir> [--judge]`
+(`api/app/eval_gate_record.py`): it records against the deterministic acceptance provider
+only (loopback URL), and `--judge` also records one judge cassette per subject output. The
 bundle, its cases and the re-record procedure are described in
 [`api/evaluation_gate/README.md`](../../api/evaluation_gate/README.md).
 
@@ -252,7 +258,7 @@ bundle, its cases and the re-record procedure are described in
 
 | Area | Routes | File |
 | --- | --- | --- |
-| Datasets | `GET/POST /datasets`, `GET /datasets/{id}`, `PATCH /datasets/{id}/cases/{case_key}`, `POST /datasets/{id}/imports/validate`, `POST /datasets/{id}/imports/{import_id}/apply`, `POST /datasets/{id}/from-run[/preview]`, `POST /datasets/{id}/publish`, `GET /datasets/{id}/versions`, `GET /dataset-versions/{id}` | `evaluation_dataset_routes.py` |
+| Datasets | `GET/POST /datasets`, `GET /datasets/{id}`, `PATCH /datasets/{id}/cases/{case_key}`, `POST /datasets/{id}/imports/validate`, `POST /datasets/{id}/imports/{import_id}/apply`, `POST /datasets/{id}/from-run[/preview]`, `POST /datasets/{id}/publish`, `GET /datasets/{id}/versions`, `GET /dataset-versions/{id}`, `POST /dataset-versions/{id}/analysis-certification` | `evaluation_dataset_routes.py` |
 | Configs, rubrics, suites | `GET/POST /{configs|rubrics|suites}`, `GET/PATCH/DELETE /{collection}/{id}`, `POST /{collection}/{id}/publish`, `GET /{collection}/versions[/{id}]`, `GET /config-options/tools`, `POST /batches/preflight`, bundle export/import | `evaluation_configuration_routes.py` |
 | Batches | `POST /batches`, `GET /batches`, `GET /batches/{id}`, `/results`, `/environments`, `/summary`, `/pairwise`, `/events/stream` (SSE), `POST /batches/{id}/commands/{cancel|retry-failed}` | `evaluation_batch_routes.py`, `evaluation_summary_routes.py` |
 | Recordings | `GET/POST /recordings`, `GET /recordings/sources/{run_id}`, `GET /recordings/{job_id}[/result]`, `POST /recordings/{job_id}/rerecord` | `evaluation_recording_routes.py` |
@@ -284,7 +290,8 @@ repair require a workspace administrator.
 
 ### Tables
 
-Migrations `api/alembic/versions/0005`–`0015`, `0030`, `0049`, `0052`. Main groups:
+Migrations `api/alembic/versions/0005`–`0015`, `0030`, `0049`, `0050` (replay marker on
+model dispatches and settlements), `0052` and `0070` (delegated child usage in summaries). Main groups:
 datasets (`evaluation_datasets`, `evaluation_case_revisions`, `evaluation_dataset_versions`),
 definitions (`evaluation_config_versions`, `evaluation_rubric_versions`,
 `evaluation_suite_versions`), batches (`evaluation_batches`, `evaluation_batch_results`,
@@ -295,8 +302,8 @@ definitions (`evaluation_config_versions`, `evaluation_rubric_versions`,
 `evaluation_environment_operations`), budgets and capacity (`evaluation_budget_namespaces`,
 `evaluation_budget_reservations`, `evaluation_execution_pools`,
 `evaluation_physical_policy_versions`), scoring (`evaluation_scores`,
-`evaluation_score_heads`, `evaluation_judge_intents`, `evaluation_pairwise_results`,
-`evaluation_review_*`), and `evaluation_summary_snapshots`, `evaluation_resource_archives`.
+`evaluation_score_heads`, `evaluation_judge_intents`, `evaluation_judge_invalidations`,
+`evaluation_pairwise_results`, `evaluation_review_*`), and `evaluation_summary_snapshots`, `evaluation_resource_archives`.
 
 ## Operational notes
 

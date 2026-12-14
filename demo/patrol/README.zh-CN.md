@@ -25,7 +25,7 @@ PATROL_RUN_REMEDIATION_FIXTURE=true ./scripts/run-patrol-fixtures.sh   # 追加�
 
 ## 安全护栏
 
-- 所有脚本都拒绝空 context、不以 `kind-opencitadel-patrol-` 开头的 context，以及含 `prod` 的 context。
+- 所有脚本都拒绝空 context 和不以 `kind-opencitadel-patrol-` 开头的 context；`apply-fixture.sh`、`reset-fixture.sh` 以及 runner 的集群名还会拒绝含 `prod` 的值。
 - `apply-fixture.sh` 还要求命名空间 `opencitadel-patrol-demo` 带有标签 `opencitadel.io/disposable-patrol-demo=true`。
 - 故障清单会创建失败的工作负载和人造 Warning 事件，绝不能用于共享集群。
 

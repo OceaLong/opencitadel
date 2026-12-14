@@ -9,9 +9,10 @@ these behaviors executes as a typed **Run** in one PostgreSQL-backed,
 event-sourced execution kernel, so approvals, audit, budgets, sandboxing and
 recovery are implemented once and apply everywhere.
 
-This page describes the processes, how the backend is layered, how a process
-composes its object graph, the transaction rules, the health model, the main
-technology choices, and how the Compose topology maps onto Kubernetes. The
+This page describes the processes, the end-to-end path of one chat turn, how
+the backend is layered, how a process composes its object graph, the
+transaction rules, the health model, the main technology choices, and how the
+Compose topology maps onto Kubernetes. The
 execution protocol itself is covered in [Execution kernel](execution-kernel.md).
 
 ## Runtime topology
@@ -42,13 +43,13 @@ is enabled.
 
 | Service | Image / command | Profile | Port | Role |
 | --- | --- | --- | --- | --- |
-| `opencitadel-nginx` | `nginx:alpine` | — | `${NGINX_PORT:-8088}`, 443 | Single entry: `/api/` to api:8000, `/` to ui:3000 (`deploy/nginx/templates/`) |
+| `opencitadel-nginx` | `nginx:alpine` | — | `${NGINX_PORT:-8088}`, `${NGINX_HTTPS_PORT:-443}` | Single entry: `/api/` to api:8000, `/` to ui:3000 (`deploy/nginx/templates/`) |
 | `opencitadel-ui` | `ui/Dockerfile`, `node server.js` | — | 3000 | Next.js standalone server; `/healthz` |
 | `opencitadel-api` | `api/Dockerfile` target `api`, `run.sh` | — | 8000 | HTTP process (`ProcessRole.API`) |
-| `opencitadel-execution-kernel` | `python -m app.execution_kernel_main` | — | 9108 (metrics) | Kernel process (`ProcessRole.EXECUTION_KERNEL`) |
-| `opencitadel-migrate` | `python -m app.migrate` | — | — | One-shot Alembic upgrade + seeds, runs with the migration DB role |
-| `opencitadel-sandbox-broker` | `python -m app.infrastructure.external.sandbox.broker` | — | 8090 | Only service with `/var/run/docker.sock`; token-authenticated lifecycle API for sandbox and mcp-runner containers |
-| `opencitadel-sandbox-egress` | `ubuntu/squid` | — | 3128 | Egress proxy for sandboxes and mcp-runners; reloads the allowlist include the API writes to the shared `squid-conf-d` volume |
+| `opencitadel-execution-kernel` | `api/Dockerfile` target `execution-kernel`, `python -m app.execution_kernel_main` | — | 9108 (metrics) | Kernel process (`ProcessRole.EXECUTION_KERNEL`) |
+| `opencitadel-migrate` | `api/Dockerfile` target `api`, `python -m app.migrate` | — | — | One-shot Alembic upgrade + seeds, runs with the migration DB role |
+| `opencitadel-sandbox-broker` | `api/Dockerfile` target `sandbox-broker`, `python -m app.infrastructure.external.sandbox.broker` | — | 8090 | Only service with `/var/run/docker.sock`; token-authenticated lifecycle API for sandbox and mcp-runner containers |
+| `opencitadel-sandbox-egress` | `ubuntu/squid` | — | 3128 | Egress proxy for sandboxes and mcp-runners. The API (`EGRESS_POLICY_PUBLISHER=file`) writes the egress include to the shared `squid-conf-d` volume; the entrypoint polls it every 5 s and reconfigures Squid. Empty-volume seed: `EGRESS_PROXY_MODE` (default `denylist`) |
 | `opencitadel-postgres` | `pgvector/pgvector:pg16` | — | 5432 | Authoritative state, vectors |
 | `opencitadel-redis` | `redis:7-alpine` | — | 6379 | Wake-up streams, hints, caches, rate-limit store |
 | `opencitadel-minio` | `minio/minio` | `local` | 9000 | S3-compatible object storage (`STORAGE_PROVIDER=minio`) |
@@ -57,13 +58,15 @@ is enabled.
 | `opencitadel-ops-collector` | `ops-collector/` | `patrol` | 8090 | Read-only Ops Patrol MCP server |
 | `opencitadel-ops-actuator` | `ops-actuator/` | `actuator` | 8091 | Approval-gated write MCP server (restart/scale/rollback) |
 | `opencitadel-otel-collector` | `otel/opentelemetry-collector-contrib` | `observability` | 127.0.0.1:4317 | Local OTLP sink (`deploy/config/otel-collector.yaml`) |
-| `ops-console` | `demo/ops-console` | `demo` | 9099 | Demo target for patrol tutorials |
-| `acceptance-inference` | — | `acceptance` | 8080 | Deterministic model endpoint for acceptance runs |
+| `ops-console` | `demo/ops-console` | `demo` | `${OPS_CONSOLE_PORT:-9099}` | Demo target for patrol tutorials |
+| `acceptance-inference` | `e2e/fixtures/inference-provider` | `acceptance` | 8080 | Deterministic model endpoint for acceptance runs |
 
 Networks enforce the trust boundaries: `opencitadel-sandbox-network` and
 `opencitadel-mcp-runner-network` are `internal: true` (their only way out is the
-Squid proxy on `opencitadel-egress-network`); `opencitadel-ops-network` is
-joined only by api, execution-kernel and the two ops services.
+Squid proxy on `opencitadel-egress-network`). api joins the sandbox network (VNC
+/ file / shell proxy); execution-kernel joins both the sandbox and mcp-runner
+networks. `opencitadel-ops-network` is joined only by api, execution-kernel and
+the two ops services.
 
 Database roles are separated per process: the API connects as
 `POSTGRES_USER` (default `opencitadel_app`), the kernel as
@@ -93,11 +96,17 @@ settings getter or service locator.
 `create_app()` (`api/app/main.py`) is side-effect free. Its lifespan:
 
 1. verifies that the database is at the Alembic head (skipped for
-   `ENV=test`; in `development` an unreachable database only logs a warning);
-2. enters `open_api_runtime()`, which opens the `ResourceBundle` (PostgreSQL,
-   Redis, object storage) and builds every service into a frozen `ApiRuntime`
-   stored on `app.state.runtime`;
-3. marks readiness only after the whole graph is built.
+   `ENV=test`; in `development` an unreachable database only logs a warning)
+   and sets up OpenTelemetry;
+2. enters `open_api_runtime()` (`api/app/composition/api.py`), which opens the
+   process resources (PostgreSQL, Redis, object storage), builds the shared
+   services, loads the runtime policy, verifies the physical budget policy,
+   loads or creates the evidence signing key (when configured), publishes the current egress
+   policy, and builds every service into a frozen `ApiRuntime` stored on
+   `app.state.runtime`;
+3. marks readiness only after the whole graph is built, then bootstraps the
+   admin account and, when `SECRETS_KEK` is set, verifies the KEK against its
+   registered id.
 
 Middleware order, outermost first: request logging + HTTP metrics,
 `ApiCachePolicyMiddleware` (no-store on API responses), rate limiting
@@ -107,8 +116,9 @@ well-known entry. HTTP dependencies in `api/app/interfaces/service_dependencies.
 only read services from `ApiRuntime`; they never construct infrastructure.
 
 The API supervises two auxiliary loops: `egress-policy-resync` (re-publishes
-the active egress allowlist) and `runtime-policy-hints` (listens for runtime
-policy changes over Redis).
+the active egress policy about every 5 minutes; only when an egress publisher
+is configured) and `runtime-policy-hints` (listens for runtime policy changes
+over Redis; only when Redis is reachable at startup).
 
 ### Execution kernel process
 
@@ -117,27 +127,30 @@ policy changes over Redis).
 gauges) and `execution-kernel`, which runs two planes concurrently:
 
 - **Control plane** — one loop over the lanes `projectors`, `inbox`,
-  `decisions`, `timers`, `outbox`, each wrapped in an OTEL span and a
+  `decisions`, `timers`, `outbox` (each pass handles at most
+  `EXECUTION_ACTIVITY_BATCH_SIZE`, default 100, items), each wrapped in an OTEL span and a
   per-lane duration histogram. A failing lane logs and counts as zero work;
   when every lane is idle the loop blocks on the Redis wake-up stream for at
   most `EXECUTION_IDLE_POLL_SECONDS` (default 1 s), or sleeps the same
   interval when Redis is down.
 - **Activity plane** — `serve_activities` claims durable Activity tasks up to
-  `EXECUTION_ACTIVITY_MAX_CONCURRENCY` and drains in-flight handlers on
+  `EXECUTION_ACTIVITY_MAX_CONCURRENCY` (default 8) and drains in-flight handlers on
   shutdown for `0.8 × OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS`. An Activity that
   ignores cancellation exits the process with code 70.
 
 `open_kernel_runtime()` (`api/app/composition/kernel.py`) also registers these
-supervised tasks: `execution-definition-capabilities`, `runtime-policy-hints`,
-four evaluation lanes (`evaluation-scheduler`, `-reconciler`, `-scoring`,
-`-cleanup`), `scheduler` (cron jobs, resource-version GC, patrol and recycle-bin
-retention), maintenance loops (`execution-definitions`, `execution-export`,
+supervised tasks: `execution-definition-capabilities`, `runtime-policy-hints`
+(only when Redis is reachable), four evaluation lanes (`evaluation-scheduler`,
+`-reconciler`, `-scoring`, `-cleanup`), `scheduler` (cron jobs, resource-version
+GC, patrol, recycle-bin and execution-queue retention), maintenance loops (`execution-definitions`, `execution-export`,
 `execution-export-cleanup`, `comparison-artifact-diff`, `notification-delivery`,
 `patrol-recheck`, `execution-recovery`, `execution-effects`,
 `artifact-provenance`, `execution-usage`, `execution-object-retention`,
 `execution-view-cache`) and, when no fixed `SANDBOX_ADDRESS` is configured,
 `sandbox-pool` and `sandbox-maintenance`. Before readiness, the kernel checks
-that every activity type declared by decisions has a registered handler.
+that every activity type declared by decisions has a registered handler,
+validates the execution definitions against the registry, and publishes the
+definition capabilities once (startup fails if a published artifact differs).
 
 Kernel metrics are served on `EXECUTION_KERNEL_METRICS_PORT` (default 9108):
 with `METRICS_TOKEN` set the port requires `Authorization: Bearer`; without it
@@ -151,8 +164,117 @@ process shutdown) or `AUXILIARY` (restarted with `RestartPolicy`: 0.25 s
 initial, ×2, capped at 5 s, 10 % jitter). Shutdown order is fixed: readiness
 is withdrawn, the stop event is set, tasks drain within
 `OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS` (default 90), then process-owned
-resources close. Compose gives the API a 120 s `stop_grace_period` so the drain
-can finish.
+resources close. Compose gives api and execution-kernel a
+`stop_grace_period` of `${OPENCITADEL_STOP_GRACE_PERIOD:-120s}` so the drain can
+finish.
+
+## Core request path
+
+![Core request path](../assets/diagrams/overview-core-request-path.png)
+
+One chat turn of an `agent`/`ask` Run, from the browser to the streamed reply.
+API and kernel never call each other: they meet only in PostgreSQL rows and the
+Redis stream `execution:wakeup`.
+
+**API: admit (`opencitadel-api`)**
+
+1. `useSessionStreams` (`ui/src/hooks/use-session-streams.ts`) calls
+   `sessionApi.chat` (`ui/src/lib/api/session.ts`), which opens
+   `POST /api/sessions/{session_id}/chat` with `createSSEStream`
+   (`ui/src/lib/api/fetch.ts`).
+2. The route `chat` (`api/app/interfaces/endpoints/session_routes.py`) checks
+   the session and returns an `EventSourceResponse` driven by
+   `AgentService.chat` (`api/app/application/services/agent_service.py`).
+3. In one UoW, `AgentService.chat` locks the `sessions` row and calls
+   `RunAdmissionService.admit` (`api/app/application/execution/admission.py`):
+   it pins the execution definition and the runtime policy snapshot, writes
+   the private input to object storage (`execution/inputs/{run_id}/…`),
+   issues the Run grant, and submits `CreateRun` through
+   `CommandIngress.submit` (`api/app/application/execution/command_ingress.py`)
+   into `uow.execution_commands` (`PostgresInbox`,
+   `api/app/infrastructure/execution/postgres_inbox.py`) — a row in
+   `execution_command_inbox`. The session gets `active_execution_run_id`, then
+   the UoW commits. The run id derives from the request idempotency key.
+
+**Kernel: decide and execute (`opencitadel-execution-kernel`)**
+
+4. The `inbox` lane (`InboxWorker.run_once`,
+   `api/app/application/execution/inbox_worker.py`, source
+   `PostgresInboxSource`) loads pending commands — on the next poll, at most
+   `EXECUTION_IDLE_POLL_SECONDS` later; the API publishes no hint for new
+   commands.
+5. `SqlAlchemyExecutionOrchestrator.handle`
+   (`api/app/infrastructure/execution/sqlalchemy_orchestrator.py`) claims the
+   inbox row, replays the stream with `VerifiedAggregateLoader` (snapshot from
+   `execution_snapshots` + `RunAggregate.evolve`), calls
+   `RunAggregate.decide` (`api/app/domain/execution/run.py`), appends the
+   events to `execution_events` (`PostgresEventStore`, optimistic version
+   check), and in the same transaction writes one `execution_outbox` row per
+   event (destination `execution.events`), any `execution_activity_tasks` and
+   `execution_scheduled_commands` rows, and a snapshot every 50 events and at
+   terminal events.
+6. The `projectors` lane (`PostgresFormalProjector`,
+   `api/app/infrastructure/execution/postgres_formal_projector.py`) folds new
+   events per owner scope into `execution_run_projection` (arming
+   `decision_due_at` while the Run is queued/running),
+   `execution_activity_projection`, `execution_approval_projection`,
+   `execution_public_events` and the `sessions` status.
+7. The `decisions` lane (`DecisionWorker`,
+   `api/app/application/execution/decision_worker.py`) loads armed Runs
+   (`PostgresRunDecisionSource`) and asks the pinned family planner
+   (`next_command`, `api/app/application/execution/decisions/`, e.g.
+   `agent_v3.py`) for the next command — `StartRun`, `RequestActivity`
+   (`model.call`, `tool.call`, …), `RequestApproval`/`WaitRun`, or
+   `CompleteRun`. `RunService.submit` hands it straight to the orchestrator
+   (step 5), which records it in the inbox as well.
+8. The Activity plane (`ActivityWorker.serve`,
+   `api/app/application/execution/activity_worker.py`) claims
+   `execution_activity_tasks` rows (`PostgresActivityStore`, `SKIP LOCKED`,
+   lease + heartbeat), submits `MarkActivityCallStarted`, and runs the
+   registered handler:
+   - `ModelCallActivityHandler`
+     (`api/app/application/execution/activities/model_call.py`) calls the
+     bound model (`invoke` / `stream_invoke`); streamed text goes through
+     `PostgresActivityProgressSink` straight into `execution_public_events`.
+     Proposed tool calls are normalized, scanned for credentials and frozen
+     with a Cedar verdict per call (`freeze_calls`,
+     `invocation_contracts.py` → `PolicyEvaluationService`).
+   - `ToolCallActivityHandler` (`activities/tool_call.py`) re-checks the
+     frozen verdict, then sends through `EffectService.invoke` (journaled
+     effects) or the tool catalog (sandbox, MCP, A2A, knowledge base).
+9. The worker reports the outcome as `CompleteActivity`, `FailActivity` or
+   `MarkActivityOutcomeUnknown` via `RunService.submit` (step 5, fenced by the
+   lease proof). The new events re-arm the Run and the planner continues.
+10. **Governance and approval.** For a call whose verdict needs approval the
+    planner (`approval_gate`, `decisions/tool_intent.py`) emits
+    `RequestApproval` (or a `DeclareRoundBatch` for a batch) and the Run waits.
+    The projector writes an `approval.notice` outbox row that the `outbox` lane
+    delivers as an in-app notification; the chat stream ends on the blocking
+    `approval` event. The approver calls
+    `POST /api/approval-batches/{approval_id}/commands/decide`
+    (`approval_routes.py`) → `AgentService.decide_approval`, which submits
+    `DecideApproval` into `execution_command_inbox` together with an
+    `execution_approval_audit_outbox` row; back to step 4. Approval TTLs fire
+    from `execution_scheduled_commands` in the `timers` lane.
+11. When the planner returns `CompleteRun`, `RunCompleted` is appended; the
+    projector clears the session's `active_execution_run_id` and publishes the
+    terminal public event.
+
+**Back to the browser**
+
+12. The `outbox` lane (`OutboxDispatcher`,
+    `api/app/application/execution/outbox_dispatcher.py`) claims
+    `execution.events` rows and `XADD`s a hint to `execution:wakeup`
+    (`RedisWakeupAdapter`, `api/app/infrastructure/adapters/redis_capabilities.py`).
+    Kernel replicas read the stream through the consumer group
+    `execution-kernel`; each SSE request reads it with plain `XREAD`.
+13. `AgentService.chat` re-queries `execution_public_events` through the public
+    projection (`list_events`) on every hint (at most every 0.2 s; fallback
+    poll every 30 s) and yields each event as an SSE frame (`id` = cursor,
+    `event` = public type). It stops on `done`/`error`, a blocking approval,
+    a `waiting`/`cancelled`/`failed` session status, or 120 s idle. The UI can
+    resume with the last cursor (`event_id`) or page
+    `GET /api/sessions/{session_id}/events`.
 
 ## Backend layering
 
@@ -160,12 +282,12 @@ can finish.
 
 | Package | Contents |
 | --- | --- |
-| `app/domain` | Pure models, `execution/` (commands, events, aggregates, family decisions), runtime-policy and Cedar types, repository ABCs and external ports (`IUnitOfWork`, `SandboxFactoryPort`) |
-| `app/application` | Services, execution orchestration and Activities, evaluation, security context, `ports/` protocols that infrastructure implements |
+| `app/domain` | Pure models, `execution/` (commands, events, `RunAggregate` decide/evolve, Run families, store ports), runtime-policy and Cedar types, repository ABCs and external ports (`IUnitOfWork`, `SandboxFactoryPort`) |
+| `app/application` | Services, execution workers (`execution/inbox_worker.py`, `decision_worker.py`, `activity_worker.py`, `outbox_dispatcher.py`), family planners (`execution/decisions/`) and Activities (`execution/activities/`), evaluation, security context, `ports/` protocols that infrastructure implements |
 | `app/infrastructure` | SQLAlchemy models and `db_*` repositories, PostgreSQL execution stores and projectors, LLM/sandbox/tool adapters, storage, security, migrations helpers |
 | `app/interfaces` | FastAPI endpoints, middleware, schemas, SSE streaming, auth dependencies |
-| `app/composition` | Manual typed dependency injection: `api.py`, `kernel.py`, `kernel_runtime.py`, `resources.py`, `shared.py`, `uow.py`, `tasks.py`, `types.py` |
-| `api/core` | `config.py` (`DeploymentSettings`) and `otel.py` |
+| `app/composition` | Manual typed dependency injection: roots `api.py`, `kernel.py`, `kernel_runtime.py`, `resources.py`, `shared.py`, `uow.py`, `tasks.py`, `types.py`, plus per-feature builders (`evaluation.py`, `execution_*.py`, `effects.py`, `integration_secrets.py`, …) |
+| `api/core` | `config.py` (`DeploymentSettings`) and `otel.py` (`app/observability/otel.py` is a re-export shim) |
 
 The direction is enforced by import-linter contracts in `api/pyproject.toml`
 (`uv run lint-imports`):
@@ -221,12 +343,12 @@ dependency.
 | Process | Liveness | Readiness |
 | --- | --- | --- |
 | API | `GET /api/health/live` → `{"status":"live"}` while the event loop serves | `GET /api/health/ready` → 200 only when `ApiRuntime.readiness.ready`, else 503; `Cache-Control: no-store` |
-| Execution kernel | `python -m app.execution_kernel_health liveness`: heartbeat marker (`EXECUTION_KERNEL_HEALTH_FILE`, default `/tmp/opencitadel-execution-kernel.health`) exists, PID alive, age ≤ 30 s | `... readiness`: liveness + runtime policy loaded + DB connects as the expected kernel role, execution tables exist, inbox/events are `SELECT,INSERT` and `execution_events` is not `UPDATE`/`DELETE`-able |
+| Execution kernel | `python -m app.execution_kernel_health liveness`: heartbeat marker (`EXECUTION_KERNEL_HEALTH_FILE`, default `/tmp/opencitadel-execution-kernel.health`) exists, PID alive, age ≤ `EXECUTION_KERNEL_HEALTH_MAX_AGE_SECONDS` (default 30 s) | `... readiness`: liveness + runtime policy loaded + DB connects as the expected kernel role, execution tables exist, inbox/events are `SELECT,INSERT` and `execution_events` is not `UPDATE`/`DELETE`-able |
 | Sandbox broker | `GET :8090/healthz` | same |
 | UI | `GET :3000/healthz` | same |
 
-`GET /api/status` is a dependency diagnostic (PostgreSQL, Redis, …) returning
-503 on error; it is not a lifecycle probe. `GET /api/metrics` returns 404 when
+`GET /api/status` is a dependency diagnostic (PostgreSQL, Redis, …); on error
+it answers HTTP 200 with envelope `code` 503. It is not a lifecycle probe. `GET /api/metrics` returns 404 when
 `METRICS_TOKEN` is unset and 401 without the matching bearer token.
 
 ## Key technology choices
@@ -242,10 +364,10 @@ dependency.
 | Cedar policies | `cedarpy`, `api/app/domain/runtime_policy/cedar.py` | Declarative, simulatable runtime policy |
 | Versioned secret envelopes | `api/app/infrastructure/security/api_key_cipher.py` (`v2` Fernet), `kek_cipher.py` (`SECRETS_KEK`) | Key rotation with previous-key rings; integration credentials are resolved only at send time |
 | Docker or Kubernetes sandbox drivers | `SANDBOX_DRIVER=auto|docker|kubernetes` (`driver_resolve.py`: `auto` picks kubernetes when `KUBERNETES_SERVICE_HOST` is set) | Same tool surface locally and in clusters; only the broker touches the Docker socket |
-| Egress via Squid allowlist | `deploy/squid/`, `opencitadel-sandbox-egress` | Sandboxes and MCP runners have no direct internet route |
+| Egress via Squid proxy | `deploy/squid/`, `opencitadel-sandbox-egress`, Operations Policy `egress_proxy.mode` (`denylist` default: private, link-local and metadata targets denied; `allowlist`: only `source_access.url_allowlist` hosts) | Sandboxes and MCP runners have no direct internet route |
 | FastAPI + Pydantic 2 + SQLAlchemy 2 async | `api/pyproject.toml` | Typed contracts end to end; the UI generates its types from the OpenAPI schema |
 | Next.js 16 / React 19 standalone | `ui/` | One server-rendered shell with next-intl; see [Frontend](frontend.md) |
-| OpenTelemetry + Prometheus | `api/app/observability/otel.py`, `/api/metrics`, kernel :9108 | Per-lane spans and histograms; export is opt-in (`OTEL_ENABLED`) |
+| OpenTelemetry + Prometheus | `api/core/otel.py`, `/api/metrics`, kernel :9108 | Per-lane spans and histograms; export is opt-in (`OTEL_ENABLED`) |
 
 ## From Compose to Kubernetes
 
@@ -261,7 +383,7 @@ credentials per trust domain; only the infrastructure around it changes.
 | `opencitadel-nginx` | `Ingress` (`ingress.enabled`): `/api` → api, `/` → ui |
 | `opencitadel-sandbox-broker` | Not deployed. `SANDBOX_DRIVER=kubernetes`; the kernel creates sandbox and mcp-runner Pods through its RBAC (`rbac-execution-kernel.yaml`, `rbac-mcp-runner.yaml`), optional `RuntimeClass` |
 | `opencitadel-sandbox-egress` | `Deployment` + `Service` + `ConfigMap` egress proxy; the API may manage the allowlist ConfigMap (`rbac-api.yaml`) |
-| postgres / redis / minio | In-chart `StatefulSet`s (`postgresql.enabled`, `redis.enabled`, `minio.enabled`); disable to use managed services |
+| postgres / redis / minio | In-chart `StatefulSet`s (`postgresql.enabled`, `redis.enabled`, `minio.enabled`); disable to use managed services. Optional PostgreSQL backup `CronJob` (`backup.enabled`) |
 | ops-collector / ops-actuator | `Deployment`s (`opsCollector.enabled`, `opsActuator.enabled`) or `deploy/kustomize/` |
 | networks | `NetworkPolicy` per component (`networkPolicy.enabled`), `ResourceQuota` |
 | otel-collector | `observability.otel.*` values point at your collector; `ServiceMonitor`, `PrometheusRule`, Grafana dashboards are opt-in under `monitoring` |

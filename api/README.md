@@ -21,7 +21,7 @@ Architecture background: [Architecture overview](../docs/architecture/overview.m
 | `app/execution_kernel_main.py` | Kernel process: control plane, activity plane, heartbeat, metrics server |
 | `app/execution_kernel_health.py` | `liveness` / `readiness` probe CLI for the kernel |
 | `app/migrate.py` | Alembic `upgrade head` under an advisory lock, then Runtime Policy and execution-definition seeds |
-| `app/seed_demo.py` | Demo data seed (`ProcessRole.SEED`) |
+| `app/seed_demo.py` | Idempotent Ops Patrol demo seed (`docker compose exec opencitadel-api python -m app.seed_demo`) |
 | `app/eval_gate.py` | Offline evaluation gate CLI (see [`evaluation_gate/README.md`](evaluation_gate/README.md)) |
 | `app/rebuild_execution_projection.py`, `app/rotate_db_signing_secret.py`, `app/migrate_storage.py` | Operator utilities |
 | `app/domain/` | Pure models, execution commands/events/decisions, repository ABCs, ports |
@@ -32,7 +32,7 @@ Architecture background: [Architecture overview](../docs/architecture/overview.m
 | `core/config.py` | `DeploymentSettings` (all environment variables) |
 | `alembic/versions/` | One linear lineage, `0001greenfield_initial` … `0070delegated_usage_summary` |
 | `scripts/` | CI database role provisioning (`prepare_ci_database.py`) and policy generators |
-| `tests/` | `tests/app/{domain,application,infrastructure,interfaces,composition,contracts,alembic,integration,deploy}` |
+| `tests/` | `tests/app/{domain,application,infrastructure,interfaces,composition,contracts,alembic,integration,deploy}`, `tests/core` (settings), `tests/scripts` (capacity helpers) |
 | `evaluation_gate/` | Versioned replay bundle and thresholds for `make eval-gate` |
 
 Layer rules are enforced by import-linter contracts in `pyproject.toml`
@@ -109,7 +109,7 @@ All fields live in `core/config.py`; Compose defaults are in
 | `SANDBOX_DRIVER` | `auto` | `docker`, `kubernetes`, or auto-detect |
 | `SANDBOX_BROKER_URL`, `SANDBOX_BROKER_TOKEN`, `SANDBOX_TOKEN_SEED` | — | Docker driver via the broker |
 | `MCP_STDIO_IN_PROCESS` | `false` | Dev only: spawn stdio MCP servers in the kernel instead of mcp-runner containers |
-| `FRONTEND_BASE_URL`, `CORS_ORIGINS`, `COOKIE_SECURE` | — | Browser origin for links/OAuth, CORS, cookie flags |
+| `FRONTEND_BASE_URL`, `CORS_ORIGINS`, `COOKIE_SECURE` | `http://localhost:8088`, empty, auto | Browser origin for links/OAuth, CORS, cookie flags |
 | `EXECUTION_ACTIVITY_MAX_CONCURRENCY`, `EXECUTION_ACTIVITY_BATCH_SIZE`, `EXECUTION_IDLE_POLL_SECONDS` | `8`, `100`, `1.0` | Kernel throughput and idle cadence |
 | `OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS` | `90` | Drain window for both processes |
 | `METRICS_TOKEN`, `EXECUTION_KERNEL_METRICS_PORT` | empty, `9108` | Bearer token for `/api/metrics` and the kernel metrics port |
@@ -131,7 +131,7 @@ All application routes are under `/api` (`app/interfaces/endpoints/routes.py`);
 | `/evaluation/*` | Datasets, configurations, recordings, environments, batches, summaries, reviews, archives |
 | `/knowledge-bases`, `/memories`, `/skills`, `/files`, `/artifacts`, `/share` | Product resources |
 | `/inference`, `/integrations`, `/capabilities`, `/runtime-policies` | Inference endpoints/models/bindings, MCP/A2A integrations, capability report, policy revisions |
-| `/scheduled-jobs`, `/notifications`, `/patrol-packs`, `/patrol-runs` | Automation, notifications (SSE), Ops Patrol |
+| `/scheduled-jobs`, `/webhooks/{job_token}`, `/notifications`, `/patrol-packs`, `/patrol-runs` | Automation and its inbound webhook trigger, notifications (SSE), Ops Patrol |
 | `/admin/*`, `/compliance` | Users, usage, audit, observability, execution definitions, KEK rotation, Cedar policy, compliance |
 | `/health/live`, `/health/ready`, `/status`, `/metrics` | Probes, dependency diagnostic, Prometheus |
 | `/api/a2a` + root `/.well-known` | Inbound A2A JSON-RPC (`X-Api-Key`) and discovery |
@@ -154,7 +154,9 @@ as the migration role, then runs `uv run pytest --shard i/6`. `tests/sharding.py
 partitions test files by the per-file timings in `tests/shard_durations.json`
 (refresh it from a CI run when shards drift apart; unknown files get the median).
 A separate "API lint and import boundaries" job runs `make lint`, `lint-imports`,
-the architecture contract tests and the backup tooling tests in `../scripts/tests`.
+`test_architecture_debt.py` / `test_explicit_composition_boundaries.py` and the
+backup tooling tests in `../scripts/tests`; "Evaluation gate" runs `app.eval_gate`
+against a migrated database and also proves the gate blocks a failing rule.
 
 Not part of CI: `test_execution_visualization_closed_loop.py` consumes artifacts
 from the local full-stack acceptance run (`make acceptance-e2e`), and the scale

@@ -190,8 +190,9 @@ Actuator。两者按 `allowedNamespaces` 中每个命名空间渲染 Role（Coll
 ## 数据库连接预算
 
 每个内核进程需预留：普通连接池（`POSTGRES_POOL_SIZE` 5 + `POSTGRES_MAX_OVERFLOW` 5）、
-`EXECUTION_ACTIVITY_MAX_CONCURRENCY + 1` 个连接的租约池（默认并发 8 时为 9），以及最多
-2 个制品上传意图连接。API 进程使用普通连接池加 2 个上传意图连接。
+两个各 `EXECUTION_ACTIVITY_MAX_CONCURRENCY + 1` 个连接的专用池（活动租约池与运行授权守卫池，
+默认并发 8 时各 9 个），以及最多 2 个制品上传意图连接。`EXECUTION_ACTIVITY_MAX_CONCURRENCY`
+超过 `POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW` 时内核拒绝启动。API 进程使用普通连接池加 2 个上传意图连接。
 
 ## 验证
 

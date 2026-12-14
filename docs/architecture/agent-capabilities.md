@@ -52,6 +52,22 @@ session modes, optional retrieval entry point) with a builder.
 | `code_execute` | `code_execute` | agent | interactive (`shell` group) |
 | `skill_load` | `skill_load` | agent | read-only |
 
+Some packs are conditional on the Run, not only on the mode:
+
+- `context_read_source`: only when the Run's definition has a `context.prepare`
+  handler.
+- `search_web`: absent when `SEARCH_PROVIDER=none`.
+- `analyze_image`, `inspect_image_region`: only when the Run's chat model declares
+  `capabilities.vision`. `generate_image` is always listed in `agent` mode but
+  returns a failure unless the model declares `capabilities.image_generation`.
+- `knowledge_base`: one pack per knowledge-base version bound to the session.
+- `agent_delegate`: only when the pinned definition routes `child_run.start` and
+  the Run's delegation depth is below `agent.delegation.max_depth`.
+- `plan_write` / `plan_update`, `code_execute` and `skill_load`: only for Runs
+  pinned to `agent.v3`, `agent.v4` or `agent.v5`; `code_execute` also needs
+  `activity.tool_timeout_seconds` > 30, and `skill_load` needs at least one listed
+  skill.
+
 Every tool declares a `ToolExecutionPolicy`: `capability`, `effect`
 (`read_only`, `workspace_write`, `external_write`, `interactive`,
 `irreversible`, `kernel_state`), `idempotency`, `approval` (`never`, `policy`,
@@ -104,15 +120,22 @@ Large catalogs are not sent to the model whole (`tool_exposure.py`):
   (`ceil(canonical JSON bytes / 4)`) exceeds `tool_schema_budget_tokens`
   (default 8,192). Otherwise every tool is exposed and `tool_search` itself is
   hidden (reason `full`).
-- `tool_search(query)` is a deterministic lexical search over deferred tool
-  names, descriptions and parameter names (same tokenizer as context lookup:
-  NFKC casefold words plus CJK bigrams); no model or embedding is involved.
+- `tool_search(query, limit)` is a deterministic lexical search over deferred
+  tool names, descriptions and parameter names (same tokenizer as context lookup:
+  NFKC casefold words plus CJK bigrams); no model or embedding is involved. It
+  returns at most 8 full schemas (`limit` 1-8), ranked by matched terms.
 - Hits are recorded by the planner as `RecordToolExposure` ->
   `ToolExposureChanged` and projected into `execution_tool_exposure`; later
   rounds expose them. The system prompt lists the not-yet-exposed deferred
-  tools by name and one-line description (`deferred_catalog`).
+  tools by name and one-line description (`deferred_catalog`); above 40 entries
+  it only counts them by pack.
 - A call to a deferred tool the Run has not exposed fails deterministically
   (`not_exposed_message`) without being frozen or sent.
+- Plan gate: when `agent.plan_required` is on, the Run's round limit exceeds
+  `agent.plan_threshold_rounds` (default 6) and no plan is recorded yet, the
+  round sees only `plan_write` and read-only tools (reason `plan_required`), and
+  `tool_search` finds read-only tools only. Without `plan_write` in the roster
+  the gate is off for that round.
 
 `GET /api/execution-runs/{run_id}/tools` returns the exposed tools and the
 latest exposure plan.
@@ -188,8 +211,8 @@ compatibility field).
   loaded skills to every later `context.prepare`, `model.call` and `tool.call`
   of the Run. From the next round the skill is a protected context source
   (`skill:<n>` handle) and its allow-list narrows the catalog.
-- Limits: rendered instructions of the primary plus loaded skills share
-  262,144 characters (`SKILL_TOO_LARGE`, `SKILL_BUDGET_EXCEEDED`); at most 256
+- Limits: at most 16 loaded skills per Run; rendered instructions of the
+  primary plus loaded skills share 262,144 characters (`SKILL_TOO_LARGE`, `SKILL_BUDGET_EXCEEDED`); at most 256
   allowed-tool patterns (`SKILL_ALLOWED_TOOLS_TOO_LARGE`); unknown or ambiguous
   names fail with `SKILL_NOT_LISTED` / `SKILL_NAME_AMBIGUOUS`.
 - A loaded skill whose content changes, or that is disabled or revoked, fails
@@ -204,8 +227,8 @@ compatibility field).
 `POST /api/skills/import` and `GET /api/skills/{skill_id}/export`
 (`text/markdown`) follow agentskills.io frontmatter: `name`, `description`,
 `allowed-tools`, `metadata` (plus `category`, `icon`, `examples`), optional
-`license`; the body becomes `body`. Import caps the document at 512 KiB, the
-frontmatter at 16 KiB, `metadata` at 8 KiB (depth 4) and `allowed-tools` at 128
+`license`; the body becomes `body`. Import caps the document at 524,288 characters,
+the frontmatter at 16,384 characters, `metadata` at 8 KiB (depth 4) and `allowed-tools` at 128
 entries, and parses YAML with a safe loader without anchors, aliases or
 implicit timestamps. Export writes the frontmatter with `yaml.safe_dump` and
 checks that it parses back unchanged. Other endpoints: `GET /api/skills`,
@@ -221,8 +244,8 @@ MCP servers are integration records (`mcp_servers` table,
 scope and visibility. `headers`, `env` and a whole `url` may be `secret://`
 references to `integration_secrets`; responses mask them. Endpoints:
 `GET|POST /api/integrations/mcp-servers`,
-`PUT|DELETE /api/integrations/mcp-servers/{server_id}`, plus a `PATCH` to
-enable or disable. Tutorial: [MCP integrations](../tutorials/03-mcp-integrations.md).
+`PUT|DELETE /api/integrations/mcp-servers/{server_id}` and
+`PATCH /api/integrations/mcp-servers/{server_id}/enabled`. Tutorial: [MCP integrations](../tutorials/03-mcp-integrations.md).
 
 Runtime behaviour (`mcp_client.py`, `domain/services/tools/mcp.py`):
 
@@ -258,7 +281,8 @@ Runtime behaviour (`mcp_client.py`, `domain/services/tools/mcp.py`):
 
 A2A servers are integration records (`a2a_servers`: `base_url`,
 `tool_policies`, owner scope, visibility;
-`GET|POST /api/integrations/a2a-servers`, `PUT|DELETE .../{server_id}`, `PATCH`).
+`GET|POST /api/integrations/a2a-servers`, `PUT|DELETE .../{server_id}`,
+`PATCH .../{server_id}/enabled`).
 The `a2a` pack exposes two tools: `get_remote_agent_cards` (cards of the enabled
 remote agents; remote-controlled text is treated as untrusted) and
 `call_remote_agent(id, query)`. Their policy is the one all enabled servers
@@ -334,10 +358,10 @@ approvals and evidence, not a separate workflow
   fragments and wildcards. Ports are not part of the allowlist. Operator
   sessions and jobs require at least one domain; each admitted Run freezes the
   list in its input.
-- `PlaywrightBrowser` routes every request through `_guard_route()`: absolute
-  HTTP(S) URLs (navigations, redirects, subresources) must match an allowed
-  host exactly (`assert_operator_url_allowed`), otherwise the request is
-  aborted; `about:`, `blob:` and `data:` pass. There is no DNS/IP or port
+- `PlaywrightBrowser` routes every request through `_guard_route()`: apart from
+  `about:`, `blob:` and `data:`, every request (navigations, redirects,
+  subresources) must be an absolute HTTP(S) URL whose host matches an allowed
+  host exactly (`assert_operator_url_allowed`), otherwise it is aborted. There is no DNS/IP or port
   check; network isolation is the sandbox egress boundary.
 - Page content returned to the model is wrapped as untrusted text.
   `browser_view`, `browser_screenshot` and `browser_console_view` are reads;
@@ -355,9 +379,11 @@ approvals and evidence, not a separate workflow
 | Execution Policy `agent.tool_schema_budget_tokens` | 8192 | schema estimate that enables tiering |
 | Execution Policy `agent.code_tool_callbacks_max` | 50 | callbacks per `code_execute` call |
 | Execution Policy `agent.parallel_tool_calls` / `max_tool_calls_per_round` | 4 / 16 | round scheduling |
+| Execution Policy `agent.plan_required` / `plan_threshold_rounds` | `false` / 6 | plan gate |
 | Execution Policy `activity.tool_timeout_seconds` | 120 | `tool.call` timeout |
 | Execution Policy `activity.mcp_connect_timeout_seconds` | 30 | MCP connect timeout |
 | `SEARCH_PROVIDER` | `bing_html` | `searxng`, `tavily`, `bing_api`, `bing_html`, `none` (`search_web` not registered) |
+| `SEARCH_ENDPOINT`, `SEARCH_API_KEY` | - | required by `searxng` (endpoint) and `tavily` / `bing_api` (key); checked at startup |
 | `SANDBOX_DRIVER`, `SANDBOX_IMAGE`, `SANDBOX_NETWORK`, `SANDBOX_ADDRESS` | `auto`, -, -, - | sandbox driver and placement; a fixed address disables the pool |
 | `SANDBOX_BROKER_URL`, `SANDBOX_BROKER_TOKEN` | - | Docker access through the broker |
 | `SANDBOX_TOKEN_SEED` | - | data-plane token seed (>= 32 chars in production) |

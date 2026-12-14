@@ -222,9 +222,11 @@ integrations in **Settings → Integrations**. Details:
 ## Database connection budget
 
 Per kernel process, plan for the ordinary pool (`POSTGRES_POOL_SIZE` 5 +
-`POSTGRES_MAX_OVERFLOW` 5), a lease pool of
-`EXECUTION_ACTIVITY_MAX_CONCURRENCY + 1` connections (9 at the default 8) and up
-to two connections for artifact upload intents. API processes use the ordinary
+`POSTGRES_MAX_OVERFLOW` 5), two dedicated pools (activity leases and run-grant
+guards) of `EXECUTION_ACTIVITY_MAX_CONCURRENCY + 1` connections each (9 each at
+the default 8) and up to two connections for artifact upload intents. The
+kernel refuses to start when `EXECUTION_ACTIVITY_MAX_CONCURRENCY` exceeds
+`POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW`. API processes use the ordinary
 pool plus the two upload-intent connections.
 
 ## Verification

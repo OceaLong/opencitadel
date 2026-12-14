@@ -15,16 +15,16 @@ Architecture: [Frontend](../docs/architecture/frontend.md) ·
 
 ## Layout
 
-| Path | Contents |
-| --- | --- |
-| `src/app/` | App Router routes, root `layout.tsx`, `healthz/route.ts` |
-| `src/providers/` | `ClientDataProvider`, `AuthProvider`, `ThemeProvider`, sessions / patrol packs / settings dialog / login prompt / page title providers |
-| `src/hooks/` | Domain hooks (session detail and streams, execution workbench, pagination, capabilities) |
-| `src/lib/api/` | `fetch.ts` transport and SSE helpers, per-domain clients, `generated/schema.d.ts` |
-| `src/lib/session-events/`, `src/lib/execution-view/` | Event normalization and store, workbench state and event subscription |
-| `src/components/` | Components by domain; `components/ui/` holds Radix-based primitives |
-| `src/i18n/`, `messages/` | next-intl config and the `en` / `zh` catalogs |
-| `scripts/` | OpenAPI type generation (`generate-api-contract.mjs`, `export-openapi.py`) and i18n checkers |
+| Path                                                 | Contents                                                                                                                               |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/app/`                                           | App Router routes, root `layout.tsx`, `healthz/route.ts`                                                                               |
+| `src/providers/`                                     | `ClientDataProvider`, `AuthProvider`, `ThemeProvider`, sessions / patrol packs / settings dialog / login prompt / page title providers |
+| `src/hooks/`                                         | Domain hooks (session detail and streams, execution workbench, pagination, capabilities)                                               |
+| `src/lib/api/`                                       | `fetch.ts` transport and SSE helpers, per-domain clients, `generated/schema.d.ts`                                                      |
+| `src/lib/session-events/`, `src/lib/execution-view/` | Event normalization and store, workbench state and event subscription                                                                  |
+| `src/components/`                                    | Components by domain; `components/ui/` holds Radix-based primitives                                                                    |
+| `src/i18n/`, `messages/`                             | next-intl config and the `en` / `zh` catalogs                                                                                          |
+| `scripts/`                                           | OpenAPI type generation (`generate-api-contract.mjs`, `export-openapi.py`) and i18n checkers                                           |
 
 ## Running locally
 
@@ -46,26 +46,27 @@ invitations/OAuth from `:3000`, set the backend's `FRONTEND_BASE_URL` to
 
 ## Scripts
 
-| Script | Purpose |
-| --- | --- |
-| `npm run dev` / `build` / `start` | Next.js dev server, production build (`output: "standalone"`), production server |
-| `npm run test` | Vitest (`src/**/*.test.ts(x)`, setup in `src/test-utils/setup.ts`) |
-| `npm run typecheck` | `tsc --noEmit` |
-| `npm run lint` / `lint:fix` | ESLint with `--max-warnings=0` |
-| `npm run format` / `format:check` | Prettier (with the Tailwind plugin) |
-| `npm run i18n:check` | Catalog checker tests + `scripts/check-i18n-keys.mjs` (missing, unused, mismatched and dynamic keys) |
+| Script                               | Purpose                                                                                                                     |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `npm run dev` / `build` / `start`    | Next.js dev server, production build (`output: "standalone"`), production server                                            |
+| `npm run test`                       | Vitest (`src/**/*.test.ts(x)`, setup in `src/test-utils/setup.ts`)                                                          |
+| `npm run typecheck`                  | `tsc --noEmit`                                                                                                              |
+| `npm run lint` / `lint:fix`          | ESLint with `--max-warnings=0`                                                                                              |
+| `npm run format` / `format:check`    | Prettier (with the Tailwind plugin)                                                                                         |
+| `npm run i18n:check`                 | Catalog checker tests + `scripts/check-i18n-keys.mjs` (missing, unused, mismatched and dynamic keys)                        |
 | `npm run api:generate` / `api:check` | Regenerate / verify `src/lib/api/generated/schema.d.ts` from the FastAPI OpenAPI schema (needs `uv` and the `api/` project) |
 
-CI ("UI tests") and `make quality-check` run `format:check`, `i18n:check`,
-`api:check`, `typecheck`, `lint` and `test`; CI also runs `build`. `make test-ui` runs the Vitest suite.
+`make quality-check` runs `format:check`, `i18n:check`, `api:check`, `typecheck`
+and `lint`; CI ("UI tests") runs the same plus `test` and `build`. `make test-ui`
+runs the Vitest suite.
 
 ## Environment variables
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `NEXT_PUBLIC_API_BASE_URL` | `/api` | Browser API base; also a build arg in `Dockerfile` |
+| Variable                       | Default                 | Purpose                                            |
+| ------------------------------ | ----------------------- | -------------------------------------------------- |
+| `NEXT_PUBLIC_API_BASE_URL`     | `/api`                  | Browser API base; also a build arg in `Dockerfile` |
 | `NEXT_PUBLIC_API_PROXY_TARGET` | `http://localhost:8088` | Target of the `/api/*` rewrite in `next.config.ts` |
-| `PORT`, `HOSTNAME` | `3000`, `0.0.0.0` | Standalone server bind in the container image |
+| `PORT`, `HOSTNAME`             | `3000`, `0.0.0.0`       | Standalone server bind in the container image      |
 
 ## Conventions
 

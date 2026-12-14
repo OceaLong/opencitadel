@@ -2,8 +2,9 @@
 
 [English](README.md)
 
-`opencitadel-nginx` 是 Compose 的边缘网关，也是应用唯一对宿主暴露端口的服务：
-它在同一个 Origin 下提供 UI 与 API，启用 HTTPS 时终止 TLS，并添加安全响应头。
+`opencitadel-nginx` 是 Compose 的边缘网关，也是基础栈里唯一对宿主暴露端口的服务
+（可选 profile `demo` 和 `observability` 另会暴露 `ops-console` 的 `OPS_CONSOLE_PORT`
+和 OTel collector 的 `127.0.0.1:4317`）。它在同一个 Origin 下提供 UI 与 API，启用 HTTPS 时终止 TLS，并添加安全响应头。
 Kubernetes 部署改用 Ingress（见 [Helm Chart](../helm/opencitadel/README.zh-CN.md)）。
 
 ![Compose 拓扑](../../docs/assets/diagrams/deploy-compose-topology.png)

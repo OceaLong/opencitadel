@@ -60,7 +60,7 @@ If validation fails, the summary lists the reason. `Collector unavailable` usual
 docker compose stop ops-console
 ```
 
-Select **Run now** again. `demo-console-health` now fails: the TCP dial is refused, the Collector still returns `status=ok` with `data.healthy=false`, and the server assertion `$.healthy eq true` turns that into `fail` with `critical` severity. The Run ends `completed_with_findings` and an open Finding appears.
+Select **Run now** again. `demo-console-health` now fails: the TCP dial is refused, the Collector still returns `status=ok` with `data.healthy=false`, and the server assertion `$.healthy eq true` turns that into `fail` with the check's `severity_on_fail` (`warning` in the seed). The Run ends `completed_with_findings` and an open Finding appears.
 
 Decide the Finding with **Acknowledge**, **Resolved** or **False positive** (a reason is mandatory for false positive). Running again while it is still failing refreshes the same Finding (`occurrence_count` grows) instead of opening a new one.
 
@@ -68,7 +68,7 @@ Decide the Finding with **Acknowledge**, **Resolved** or **False positive** (a r
 docker compose start ops-console
 ```
 
-A check against a stopped HTTP endpoint behaves differently: the probe returns `unavailable`, assertions are skipped, and the check becomes `error` with the Collector's error code. Both produce Findings; only `fail` reflects the Pack's own threshold and severity.
+A check against a stopped HTTP endpoint behaves differently: the probe returns `unavailable`, assertions are skipped, and the check becomes `error` with the Collector's error code and a fixed `warning` severity. Both produce Findings; only `fail` reflects the Pack's own threshold and severity.
 
 ### 6. Build your own Pack and schedule it
 
@@ -122,11 +122,11 @@ Create, validate and activate a Pack from `kubernetes-baseline-v1` with namespac
 3. Enter the workload name (`opencitadel-ui`); the baseline probes do not name one.
 4. Review the impact summary and rollback plan, confirm, and submit.
 
-The API checks the Actuator capability manifest, resolves the target UID with `get_target`, asks `plan_operation` for a read-only plan, evaluates the policy tier, and admits a `remediation` Run. The remediation is `proposed`.
+The API checks the Actuator capability manifest, resolves the target UID with `get_target`, checks `patrol.remediation`, evaluates the policy tier, asks `plan_operation` for a read-only plan, and admits a `remediation` Run. The remediation is `proposed`.
 
 ### 4. Approve
 
-Select **View approval session**, or open the approval inbox (`/approvals`). T1/T2 approvals show the plan card: plan digest, target and UID, impact and patch. Approve it. (A T0 tier runs without approval; T3 is denied; a rejected approval ends the Run without any Actuator call.)
+Select **View approval session**, or open the approval inbox (`/approvals`). T1/T2 approvals show the plan card: plan digest, target and UID, impact and patch. Approve it. (A T0 tier runs without approval; T3 is denied; a rejected or expired approval ends the Run without any Actuator call and the remediation becomes `cancelled`.)
 
 Before sending, the Activity re-checks the remediation mode, the kill switch and the policy verdict, and recomputes the plan; if the workload changed since approval you are asked to approve the new plan. Then exactly one `restart_workload` call is sent with `rem:{id}`, the operation id, payload digest and target UID.
 
@@ -143,11 +143,11 @@ Download the evidence ZIP of both the original and the recheck Run; the remediat
 
 ## Part 3: rehearse on a disposable kind cluster
 
-`scripts/run-patrol-fixtures.sh` (also `make test-patrol-fixtures`) is a local-only check, not part of CI. It needs Docker, kind, kubectl, jq and uv, creates its own `kind-opencitadel-patrol-*` cluster, applies each fault in `demo/patrol/fixtures/`, observes the Kubernetes cases through the real Collector adapter, resets the baseline after every case and writes a score to `tmp/patrol-fixture-score.json`.
+`scripts/run-patrol-fixtures.sh` (also `make test-patrol-fixtures`) is a local-only check, not part of CI. It needs Docker, kind, kubectl, jq and uv, creates its own `kind-opencitadel-patrol-*` cluster (or reuses one named by `PATROL_DEMO_CONTEXT`), asserts the Collector is read-only and the Actuator's write scope, applies each fault in `demo/patrol/fixtures/`, observes the Kubernetes cases (01–09, 20) through the real Collector adapter, resets the baseline after every case, then runs the Collector golden-fixture tests and the API Patrol integration tests and writes a score to `tmp/patrol-fixture-score.json`. The cluster is deleted at the end unless `PATROL_KEEP_DEMO_CLUSTER=true`.
 
 ```bash
 make test-patrol-fixtures
 PATROL_RUN_REMEDIATION_FIXTURE=true ./scripts/run-patrol-fixtures.sh   # adds fixture 21: restart via the real Actuator
 ```
 
-Fixture 21 deploys the Kustomize Actuator into the kind cluster, restarts a crash-looping Deployment through the authenticated Actuator, checks idempotent replay, heals the workload and checks recovery. It exercises the adapters and permission boundaries, not the platform approval chain. See [demo/patrol](../../demo/patrol/README.md).
+Fixture 21 builds and deploys the Kustomize Actuator into the kind cluster, restarts a crash-looping Deployment through the authenticated Actuator (`scripts/drive_remediation_fixture.py`), checks idempotent replay, heals the workload and checks recovery; the script then also runs the Actuator operation-recovery integration tests. It exercises the adapters and permission boundaries, not the platform approval chain. See [demo/patrol](../../demo/patrol/README.md).

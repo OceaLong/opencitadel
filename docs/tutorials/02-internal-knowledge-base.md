@@ -31,7 +31,7 @@ basic mode:
 Keyword search (BM25) is always on. Other knobs in the same group:
 `chunk.parent_max_chars` (2000), `chunk.child_max_chars` (400), `chunk.overlap`
 (50), `retrieval.final_top_k` (8), `document.max_bytes` (50 MiB),
-`document.max_pages` (1000), and GraphRAG budgets (`max_chunks`,
+`document.max_pages` (1000), `ocr.max_pages` (50), and GraphRAG budgets (`max_chunks`,
 `max_llm_calls`, `max_tokens`, `deadline_seconds`, `concurrency`).
 
 Saving the form activates a new policy revision. Upgraded installations keep

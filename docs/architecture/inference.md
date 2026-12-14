@@ -23,8 +23,8 @@ Three explicit resources, defined in `api/app/domain/models/inference.py` and st
 
 | Resource | Owns | Notes |
 | --- | --- | --- |
-| `InferenceEndpoint` | `provider`, `base_url`, encrypted `credential`, `visibility` (`global` / `private`), owner scope | `base_url` must pass the outbound URL policy (`resolve_outbound_url`, allowed ports, private-host allowlist). Visibility cannot be changed after creation. |
-| `InferenceModel` | `endpoint_id`, `model_name`, `kind` (`chat` / `embedding`), typed `settings`, `capabilities`, `extra_params`, input/output price per million tokens | `settings.kind` must equal `kind`; embedding models cannot declare chat capabilities. |
+| `InferenceEndpoint` | `display_name`, `provider`, `base_url`, encrypted `credential`, `visibility` (`global` / `private`), owner scope | `base_url` must pass the outbound URL policy (`resolve_outbound_url`, allowed ports, private-host allowlist). Visibility cannot be changed after creation. |
+| `InferenceModel` | `endpoint_id`, `display_name`, `model_name`, `kind` (`chat` / `embedding`), typed `settings`, `capabilities`, `extra_params`, input/output price per million tokens | `settings.kind` must equal `kind`; embedding models cannot declare chat capabilities. |
 | `InferenceBinding` | `purpose` (`chat` / `embedding` / `rerank`) and `model_id` for one scope | Unique on `(scope_type, scope_key, purpose)`; `scope_type` is `global`, `user` or `team`. |
 
 Deletion is ordered: an endpoint that still has models returns
@@ -112,7 +112,8 @@ empty key id.
 
 API responses never contain the credential: they carry `credential_configured`. An
 update with a blank credential keeps the stored value. The same cipher protects
-scheduled-job webhook secrets. Integration secrets use the separate `SECRETS_KEK`
+scheduled-job webhook secrets and secret-looking inline values of MCP/A2A records
+(`url`, `headers`, `env`). Integration secrets referenced by `secret://` use the separate `SECRETS_KEK`
 scheme (see [security](security.md)).
 
 ## Capabilities and status
@@ -219,6 +220,12 @@ recovers. The settings API reports a `thinking_compatibility` warning when the
 effective form differs from the configured one. `fit_thinking_budget` drops thinking
 when an output override leaves no room for the budget.
 
+The table applies to `AnthropicLLM` only. `OpenAILLM` (openai, azure, ollama) has no
+thinking shape of its own: with thinking on it applies the model's `extra_params`
+keys `thinking_model_name` (model override for calls without tools), `thinking_request_params` and
+`thinking_extra_body`, and replays encrypted reasoning items only when the model
+declares `reasoning_passthrough`. `GeminiLLM` sends no thinking parameters.
+
 Because thinking replays signed reasoning blocks, Agent admission
 (`_require_reasoning_passthrough` in `api/app/application/services/agent_service.py`)
 resolves every candidate the Run might dispatch to (`ReasoningCandidates`) and rejects
@@ -276,10 +283,11 @@ All routes are under `/api/inference` and require an authenticated workspace con
 | `DELETE /bindings/{purpose}?binding_scope=` | Remove the scoped binding; inheritance resumes. |
 | `GET /status` | Capabilities, breaker states, multimodal and resilience metrics (`Cache-Control: no-store`). |
 
-Common error keys: `endpointNotFound`, `modelNotFound`, `bindingNotConfigured`,
-`bindingModelUnavailable`, `bindingKindMismatch`, `credentialRequired`,
-`baseUrlRejected`, `unsupportedProviderKind`, `endpointInUse`, `modelInUse`,
-`emptyProbeResponse`, `embeddingDimensionMismatch`, `probeFailed` (all prefixed
+Common error keys: `endpointNotFound`, `endpointNameRequired`, `modelNotFound`,
+`bindingNotConfigured`, `bindingModelUnavailable`, `bindingKindMismatch`,
+`credentialRequired`, `baseUrlRequired`, `baseUrlRejected`, `unsupportedProviderKind`,
+`endpointInUse`, `modelInUse`, `emptyProbeResponse`, `embeddingDimensionMismatch`,
+`embeddingRequestFailed`, `embeddingSpaceMismatch`, `probeFailed` (all prefixed
 `inference.errors.`).
 
 ## Operations

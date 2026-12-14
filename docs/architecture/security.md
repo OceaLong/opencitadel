@@ -20,24 +20,27 @@ tiers, approvals, run grants) is described in [governance](governance.md).
 | API, UI | internal, behind the proxy |
 | Execution kernel | internal; metrics on a private scrape port |
 | PostgreSQL, Redis, object storage | internal only |
-| Sandbox broker, sandboxes, mcp-runner | private sandbox network, reachable from API/kernel only |
-| Ops Collector / Actuator | API/kernel only, bearer token; Actuator disabled by default |
+| Sandbox broker | internal network; only API/kernel hold its bearer token |
+| Sandboxes | internal-only sandbox network shared with API, kernel and the egress proxy |
+| mcp-runner | its own internal network shared only with the kernel and the egress proxy |
+| Ops Collector / Actuator | dedicated ops network joined only by API and kernel, bearer token; Actuator off by default (Compose profile `actuator`) |
 | LLM, remote MCP/A2A, web | outbound only, through the SSRF guard or the egress proxy |
 
 - The API accepts identity and commands but does not execute workflow steps; the
   execution kernel runs Activities with its own database role.
 - Agent shell, files, code and Chromium run inside sandboxes; in Compose only the
   sandbox broker gets the Docker socket.
-- The proxy sends `Strict-Transport-Security` (HTTPS), `X-Content-Type-Options:
-  nosniff`, `Referrer-Policy: strict-origin-when-cross-origin` and a
-  `Content-Security-Policy` with `frame-ancestors 'none'` and `object-src 'none'`,
-  and runs with `server_tokens off` (`deploy/nginx/nginx.conf`).
+- The proxy sends `X-Content-Type-Options: nosniff`, `Referrer-Policy:
+  strict-origin-when-cross-origin` and a `Content-Security-Policy` with
+  `frame-ancestors 'none'` and `object-src 'none'` (`deploy/nginx/templates/`;
+  the HTTPS template adds `Strict-Transport-Security`), and runs with
+  `server_tokens off` (`deploy/nginx/nginx.conf`).
 - Without a session only CORS preflight, `/api/health/live`, `/api/health/ready`,
   `/api/status`, `/api/auth/*`, public invitation preview/registration, inbound
   webhooks, shared-artifact links, `/.well-known/agent-card.json`, service-key
-  routes (`/api/a2a`, `/api/service/...`) and `/api/metrics` (disabled when
+  routes (`/api/a2a`, `/api/service/...`) and `/api/metrics` (404 when
   `METRICS_TOKEN` is empty, bearer token otherwise) are reachable
-  (`api/app/interfaces/endpoints/routes.py`).
+  (`api/app/interfaces/endpoints/routes.py`, `api/app/main.py`).
 
 ## Authentication
 
@@ -170,11 +173,13 @@ never satisfy a write predicate.
 | Execution roots | `execution_events`, `execution_outbox`, `execution_activity_tasks`, `execution_approval_projection`, `execution_delegated_grants`, … | owner predicate, and a present run-grant envelope must be valid |
 | Execution views | `execution_view_*`, `artifact_version_provenance`, `execution_usage_facts` | owner predicate |
 | Policy control plane | policy revisions, Cedar revisions, `runtime_policy_heads`, `execution_recovery_requests` | system/admin |
-| Identity | `users`, `teams`, `team_members`, `invitations`, `oauth_identities`, `refresh_tokens`, `service_api_keys` | self, team member, or system/admin |
+| Own-user rows | `service_api_keys`, `oauth_identities`, `refresh_tokens`, `notifications`, `user_quotas` | owner column = `app.user_id`, or system/admin |
+| Preferences | `inference_bindings` | `global` readable; `user`/`team` rows by owner or current team |
+| Identity | `users`, `team_members` (self); `teams`, `team_quotas`, team `invitations` (members of that team) | reads as listed; writes system/admin (team invitations: team members) |
 | Audit | `audit_logs` | write system/admin; read admin/auditor |
 
-`audit_logs`, `execution_events` and the policy revision tables also have
-immutability triggers (`opencitadel_reject_audit_log_mutation`,
+`audit_logs`, `execution_events`, `execution_stream_owners` and the policy
+revision tables also have immutability triggers (`opencitadel_reject_audit_log_mutation`,
 `opencitadel_reject_execution_event_mutation`,
 `opencitadel_reject_runtime_policy_revision_mutation`) that reject `UPDATE` and
 `DELETE` regardless of role.
@@ -190,7 +195,8 @@ active and in the Run's team. The execution-root write policies refuse a
 transaction whose envelope is present but invalid; an empty envelope keeps the
 plain owner predicate for non-send writers. The envelope binds the transaction to
 one Run's grant, not each row; only the run-grant module may set it. Writers
-that conflict with an in-flight send (revocation, team removal, user deletion)
+that conflict with an in-flight send (revocation, team removal or deletion, user
+deletion)
 wait at most 5 seconds and then fail with 409
 (`api/app/infrastructure/security/run_grant_authorization.py`).
 
@@ -239,7 +245,8 @@ starts a process. Global Skills may only reference global integrations.
 (`api/app/infrastructure/security/kek_cipher.py`); records keep only
 `secret://<uuid>` references and reads show `secret://****`. Sending back the
 mask keeps the stored value. Each KEK id has a stored key check value
-(HMAC of a fixed label), so a wrong key under a known id fails closed.
+(HMAC of a fixed label, table `integration_secret_keks`), so a wrong key under
+a known id fails closed.
 
 **CredentialProxy.** Only `api/app/application/services/credential_proxy.py`
 (and mcp-runner start-up) may resolve references; an import-linter contract in
@@ -256,7 +263,7 @@ kernel process and move the old pair into `SECRETS_PREVIOUS_KEKS`, then:
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/api/admin/secrets/kek` | rows still under each previous kek id |
-| POST | `/api/admin/secrets/kek/rotate` | body names the expected current kek id; cluster-wide advisory lock (`KEK_ROTATION_IN_PROGRESS`); batched, resumable; re-encrypts integration secrets and the stored evidence signing key; audited |
+| POST | `/api/admin/secrets/kek/rotate` | `confirm_kek_id` must equal this replica's `SECRETS_KEK_ID`; cluster-wide advisory lock (409 `KEK_ROTATION_IN_PROGRESS`); batched and resumable (`max_rows` per call, repeat until `complete`); re-encrypts integration secrets and the stored evidence signing key; audited as `admin.kek_rotation` |
 
 Remove the old KEK only when usage is empty.
 
@@ -273,10 +280,13 @@ Remove the old KEK only when usage is empty.
 | `SANDBOX_BROKER_TOKEN`, `OPS_COLLECTOR_TOKEN` | broker and Ops MCP bearer tokens |
 | `EVIDENCE_SIGNING_PRIVATE_KEY_B64`, `EVIDENCE_SIGNING_KEY_ID` | optional preset Ed25519 key (API only) |
 
-In production startup rejects placeholder values, requires `API_KEY_SECRET`,
-`AUDIT_SIGNING_KEY`, `JWT_SECRET` and `SESSION_SECRET` to be distinct,
-requires `SECRETS_KEK`, a ≥ 32-character `SANDBOX_TOKEN_SEED`, a strong
-PostgreSQL and Redis password and `COOKIE_SECURE=true`. Secrets are masked in
+In production startup rejects placeholder values; requires `API_KEY_SECRET`,
+`AUDIT_SIGNING_KEY`, `JWT_SECRET` and `SESSION_SECRET` to be ≥ 32 characters
+and distinct, `API_KEY_SECRET_ID`, `AUDIT_SIGNING_KEY_ID` and `SECRETS_KEK_ID`
+to be set, and `SECRETS_KEK` to be present and distinct from them; requires a
+≥ 32-character `SANDBOX_TOKEN_SEED` (and `SANDBOX_BROKER_TOKEN` when a broker
+URL is set), PostgreSQL and Redis passwords of ≥ 16 characters, non-default
+MinIO credentials when `STORAGE_PROVIDER=minio`, and `COOKIE_SECURE=true`. Secrets are masked in
 API responses and never enter logs, metric labels, public events, Runtime
 Policy revisions or evidence packages.
 
@@ -293,7 +303,9 @@ re-validated.
 **Sandbox egress** goes only through the Squid proxy (`deploy/squid/squid.conf`).
 The base config denies non-safe ports, CONNECT outside SSL ports, local and
 metadata names and private/metadata address ranges (resolved, so DNS rebinding is
-denied), then includes `/etc/squid/opencitadel.d/*.conf`. Operations
+denied), then includes the published mode file: the API writes it to
+`/etc/squid/opencitadel.d`, and the proxy entrypoint (`deploy/squid/entrypoint.sh`)
+validates it and installs the active copy it includes. Operations
 `egress_proxy.mode` decides the rest:
 
 - `denylist` (default): everything else is allowed.
@@ -318,14 +330,15 @@ carries the revision id; the container is labelled with it). Kubernetes Pods use
 the `RuntimeDefault` seccomp profile and optionally
 `sandbox.runtime_class_name` (gVisor, Kata); a missing RuntimeClass fails
 creation instead of falling back. `SANDBOX_RUNTIME` selects a Docker runtime
-(`runsc`, `sysbox-runc`). Chromium keeps `--no-sandbox` unless
-`sandbox.chromium_sandbox` and `sandbox.runtime_class_user_namespaces` allow
-otherwise.
+(`runsc`, `sysbox-runc`). `sandbox.chromium_sandbox` decides Chromium's own
+sandbox: `auto` (default) drops `--no-sandbox` only when
+`sandbox.runtime_class_user_namespaces` is true, `enabled` never passes it,
+`disabled` always does.
 
 The data-plane bearer token is `HMAC-SHA256(SANDBOX_TOKEN_SEED, sandbox_id)`
 (`token.py`): every API/kernel replica derives the same token, the seed never
 enters the sandbox, and the sandbox compares in constant time. stdio MCP servers
-run in per-integration `mcp-runner` containers or Pods (non-root, read-only
+run in per-integration `mcp-runner` containers or Pods (uid 10001, read-only
 root, egress through the proxy); `MCP_STDIO_IN_PROCESS=true` is development only.
 See [agent capabilities](agent-capabilities.md) and `sandbox/README.md`.
 

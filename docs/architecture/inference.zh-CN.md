@@ -20,8 +20,8 @@ Anthropic thinking 兼容、向量索引使用的 Embedding 空间标识，以�
 
 | 资源 | 持有内容 | 说明 |
 | --- | --- | --- |
-| `InferenceEndpoint` | `provider`、`base_url`、加密的 `credential`、`visibility`（`global` / `private`）、归属作用域 | `base_url` 必须通过出站 URL 策略（`resolve_outbound_url`、允许端口、私网主机白名单）；可见性创建后不可修改。 |
-| `InferenceModel` | `endpoint_id`、`model_name`、`kind`（`chat` / `embedding`）、类型化 `settings`、`capabilities`、`extra_params`、每百万 Token 输入/输出单价 | `settings.kind` 必须与 `kind` 一致；Embedding 模型不能声明 Chat 能力。 |
+| `InferenceEndpoint` | `display_name`、`provider`、`base_url`、加密的 `credential`、`visibility`（`global` / `private`）、归属作用域 | `base_url` 必须通过出站 URL 策略（`resolve_outbound_url`、允许端口、私网主机白名单）；可见性创建后不可修改。 |
+| `InferenceModel` | `endpoint_id`、`display_name`、`model_name`、`kind`（`chat` / `embedding`）、类型化 `settings`、`capabilities`、`extra_params`、每百万 Token 输入/输出单价 | `settings.kind` 必须与 `kind` 一致；Embedding 模型不能声明 Chat 能力。 |
 | `InferenceBinding` | 某个作用域下 `purpose`（`chat` / `embedding` / `rerank`）对应的 `model_id` | 在 `(scope_type, scope_key, purpose)` 上唯一；`scope_type` 为 `global`、`user` 或 `team`。 |
 
 删除有先后顺序：端点下仍有模型时返回 `inference.errors.endpointInUse`；模型被任一绑定
@@ -101,7 +101,8 @@ Fernet 密钥由 `sha256(API_KEY_SECRET)` 派生；`API_KEY_SECRET_ID`（默认 
 生产环境不允许 key id 为空。
 
 API 响应从不返回凭证本身，只返回 `credential_configured`。更新时凭证留空则保留原值。
-同一个加密器也用于保护定时任务的 Webhook 密钥；集成密钥使用独立的 `SECRETS_KEK` 方案
+同一个加密器也用于保护定时任务的 Webhook 密钥，以及 MCP/A2A 记录里看起来像密钥的内联值
+（`url`、`headers`、`env`）；以 `secret://` 引用的集成密钥使用独立的 `SECRETS_KEK` 方案
 （见[安全](security.zh-CN.md)）。
 
 ## 能力与状态
@@ -196,6 +197,11 @@ Thinking 在 Chat 模型上配置（`thinking_mode`、`thinking_budget_tokens`�
 `thinking_compatibility` 警告。输出上限被覆盖导致预算放不下时，`fit_thinking_budget`
 会去掉 thinking。
 
+上表只用于 `AnthropicLLM`。`OpenAILLM`（openai、azure、ollama）没有自己的 thinking 形态：
+开启 thinking 时套用模型 `extra_params` 中的 `thinking_model_name`（无工具调用时替换模型名）、
+`thinking_request_params` 和 `thinking_extra_body`，且仅在模型声明 `reasoning_passthrough`
+时回放加密推理项。`GeminiLLM` 不发送 thinking 参数。
+
 由于 thinking 需要回放带签名的推理块，Agent 准入
 （`api/app/application/services/agent_service.py` 中的 `_require_reasoning_passthrough`）
 会解析 Run 可能派发到的每个候选（`ReasoningCandidates`），只要有任一候选未声明
@@ -248,10 +254,11 @@ Prometheus 用 `llm_tokens_total{model,type}` 统计 Provider 上报的 Token，
 | `DELETE /bindings/{purpose}?binding_scope=` | 删除该作用域的绑定，恢复继承。 |
 | `GET /status` | 能力、熔断状态、多模态与韧性指标（`Cache-Control: no-store`）。 |
 
-常见错误键（均带 `inference.errors.` 前缀）：`endpointNotFound`、`modelNotFound`、
-`bindingNotConfigured`、`bindingModelUnavailable`、`bindingKindMismatch`、
-`credentialRequired`、`baseUrlRejected`、`unsupportedProviderKind`、`endpointInUse`、
-`modelInUse`、`emptyProbeResponse`、`embeddingDimensionMismatch`、`probeFailed`。
+常见错误键（均带 `inference.errors.` 前缀）：`endpointNotFound`、`endpointNameRequired`、
+`modelNotFound`、`bindingNotConfigured`、`bindingModelUnavailable`、`bindingKindMismatch`、
+`credentialRequired`、`baseUrlRequired`、`baseUrlRejected`、`unsupportedProviderKind`、
+`endpointInUse`、`modelInUse`、`emptyProbeResponse`、`embeddingDimensionMismatch`、
+`embeddingRequestFailed`、`embeddingSpaceMismatch`、`probeFailed`。
 
 ## 运维要点
 

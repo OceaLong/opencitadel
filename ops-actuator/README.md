@@ -93,7 +93,7 @@ uv sync --frozen
 uv run pytest -q
 ```
 
-CI runs this in the "Ops Actuator tests" job. `tests/test_rbac_baseline.py` asserts the shipped Kustomize and fixture RBAC and egress ports. The real recovery suite needs a disposable `kind-opencitadel-patrol-*` context and is local-only:
+CI runs this in the "Ops Actuator tests" job. `make test-actuator` runs it together with the API-side remediation, activity-worker and RBAC tests. `tests/test_rbac_baseline.py` asserts the shipped Kustomize and fixture RBAC and egress ports. The real recovery suite needs a disposable `kind-opencitadel-patrol-*` context and is local-only:
 
 ```bash
 ACTUATOR_K8S_INTEGRATION=1 \

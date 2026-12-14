@@ -49,7 +49,7 @@ the boundary plus the active projection generation into the opaque `at` token
 reads accept `at`, so a page of Steps and the content shown beside it come from the same
 cut. If the projection generation was rebuilt and activated since the token was issued
 (`rebuild_scope_shadow` / `activate_shadow`, or `python -m app.rebuild_execution_projection`),
-the read fails with `ViewRevisionExpired` and the client reloads. Read cuts and Run-list
+the read fails with `ViewRevisionExpired` (409 `revision_conflict`) and the client reloads. Read cuts and Run-list
 cohorts (at most 100,000 Runs) live 15 minutes; the kernel lane `execution-view-cache`
 deletes expired ones.
 
@@ -67,23 +67,24 @@ rebuild or expiry it emits an `event: refresh` with a code and closes.
 | `GET /execution-runs/{run_id}/steps`, `/steps/{step_id}` | `at`, `revision`, `cursor`, `limit` 1–500 (200) |
 | `GET /execution-runs/{run_id}/contexts`, `/contexts/{step_id}` | Context-bearing Steps; the cursor continues even when a page has no match |
 | `GET /execution-runs/{run_id}/steps/{step_id}/content` | `at` required, `content_kind` (default `output`), byte-bounded page |
-| `GET /execution-runs/{run_id}/timeline` | `bucket_count` 1–200 (100), optional `anchor_at` |
-| `GET /execution-runs/{run_id}/events`, `/events/stream` | Persistent public events; SSE resumes strictly after `Last-Event-ID` (or `after`, which must not conflict) |
+| `GET /execution-runs/{run_id}/timeline` | `start`, `end` required; optional `target_time`, `direction` (`before`), `anchor_at`; `bucket_count` 1–200 (100) |
+| `GET /execution-runs/{run_id}/events`, `/events/stream` | Persistent public events (`after`/`before`/`latest`, `limit` 1–500, default 200); SSE resumes strictly after `Last-Event-ID` (or `after`, which must not conflict) |
 | `GET /execution-runs/{run_id}/tools`, `/delegations`, `/plan`, `/definition-availability` | Tool exposure, delegations, plan history, definition availability |
 | `GET /execution-artifacts/{artifact_id}/content`, `GET /artifacts/{artifact_id}/provenance` | Versioned artifact body and provenance (`version` required) |
 | `GET /execution-sources/{citation_id}/content`, `/download` | Citation text page; binary download with `Cache-Control: no-store` |
-| `POST /execution-runs/{run_id}/tool-intents/{activity_id}/refresh`, `POST .../grant/revoke` | Commands on the same router; blocked for auditors |
+| `POST /execution-runs/{run_id}/tool-intents/{activity_id}/refresh` (202, `Idempotency-Key` header), `GET .../refresh/{command_id}`, `POST /execution-runs/{run_id}/grant/revoke` | Commands on the same router; the POSTs are blocked for auditors |
 
 `trace_url` is built from `OTEL_TRACE_URL_TEMPLATE` (see
 [observability](../operations/observability.md)); view cursors use `PUBLIC_CURSOR_SECRET`,
-falling back to `API_KEY_SECRET`. Errors map to `invalid_argument` (400),
-`permission_denied` (403), `not_found` (404), `resource_unavailable` (409) and
-`projection_rebuilding` (503).
+falling back to `API_KEY_SECRET`. Every response carries `Cache-Control: no-store`. Errors map to
+`invalid_argument` (400), `permission_denied` (403), `not_found` (404), `revision_conflict` and
+`resource_unavailable` (409), and `projection_rebuilding` (503).
 
 ## Analysis summary
 
 `GET /execution-analysis/summary` takes `filters` (JSON object, at most 8 KiB), `grain`
-(`hour` | `day`), `timezone` and an optional `watermark`. `AnalysisQuery.parse`
+(`hour` | `day`, default `day`), `timezone` (default `UTC`) and an optional `watermark`; any
+other query parameter is rejected. `AnalysisQuery.parse`
 (`api/app/application/ports/execution_analysis.py`) accepts only these filter keys:
 `family`, `session`, `model_revision`, `configuration_revision`, `mode`, `tool`, `status`,
 `purpose`, `batch_id`, `accounting`, `comparison_config_version_ids` (≤5 UUIDs), `start`,
@@ -167,12 +168,12 @@ available for the life of the revision; they do not grant access.
 | Endpoint | Notes |
 |---|---|
 | `POST /execution-comparisons` | 201, returns the first revision |
-| `POST /execution-comparisons/{id}/refresh` | Requires `expected_revision`; creates a new immutable revision |
+| `POST /execution-comparisons/{id}/refresh` | Same body as create plus `expected_revision`; creates a new immutable revision |
 | `GET /execution-comparisons/{id}?revision=` | Exact revision required; member page `limit` 1–200 (50), `cursor`, up to 5 `detail_run_ids` |
-| `POST /execution-comparisons/{id}/alignments` | `request_id`, `expected_revision` (alignment revision), 1–100 `confirm`/`unpair` edits |
-| `POST /execution-comparisons/{id}/artifact-diffs` | 202; `left`/`right` = `{run_id, step_id, artifact_id, version}`, `format` `text` \| `json` |
+| `POST /execution-comparisons/{id}/alignments` | `revision`, `request_id`, `expected_revision` (alignment revision), 1–100 `confirm`/`unpair` edits |
+| `POST /execution-comparisons/{id}/artifact-diffs` | 202; `revision`, `request_id`, `left`/`right` = `{run_id, step_id, artifact_id, version}`, `format` `text` (default) \| `json` |
 | `GET /execution-analysis/diff-jobs/{job_id}` | Diff result pages with their own cursor |
-| `GET /execution-comparisons/{id}/body` | Retained `input`/`output`/`artifact` body page, `limit_bytes` ≤65,536 |
+| `GET /execution-comparisons/{id}/body` | `revision`, `run_id`, `step_id`, `kind` `input`/`output` (default)/`artifact` (+ `artifact_id`, `version`); `limit_bytes` 4–65,536 |
 
 On every read, `ExecutionComparisonService.get` derives alignment suggestions from the
 retained Step identities of the detail Runs (`suggest_alignments` in
@@ -206,9 +207,11 @@ both exact retained versions (≤2 MiB each) through `ComparisonArtifactReader`,
 the diff in `IsolatedDiffCompute`
 (`api/app/infrastructure/execution/comparison_diff_compute.py`): a spawned process with a
 CPU rlimit, a 5-second wall clock and a 1 MiB result cap. Text uses a unified diff; JSON is
-compared structurally (ambiguous duplicate keys are rejected); non-UTF-8 content falls back
-to a digest-only `metadata_only` result. Truncation or limits are reported as
-`input_limit`, `output_limit`, `preview_limit` or `compute_limit`. The repository rechecks
+compared structurally (ambiguous duplicate keys are rejected); if either side is a web
+artifact, both are sanitized and returned as side-by-side previews (≤32 KiB each);
+non-UTF-8 content falls back to a digest-only `metadata_only` result. Truncation or limits
+are reported as `input_limit`, `output_limit`, `preview_limit` or `compute_limit`;
+unparseable or overly complex input as `invalid_or_complex_input`. The repository rechecks
 the fixed selection and lease before publishing up to 16 pages of 64 KiB. Job states:
 `queued`, `running`, `complete`, `partial`, `failed`.
 
@@ -217,7 +220,7 @@ the fixed selection and lease before publishing up to 16 pages of 64 KiB. Job st
 
 | `source_kind` | Fixed by |
 |---|---|
-| `filter` | `selection`: `mode`, `run_ids`/`excluded_run_ids`, `filters`, `grain`, `timezone` — captured at acceptance |
+| `filter` | `selection`: `mode` (default `all_matching`), `run_ids`/`excluded_run_ids`, `filters`, `grain`, `timezone` — captured at acceptance |
 | `comparison` | `comparison_id` + `revision` |
 | `batch` | `batch_id`, `evaluation_revision`, `source` (`rule`/`human`/`model`), `dimension`, `rubric_id`, optional `snapshot_id`/`batch_revision`, `timezone` |
 
@@ -230,7 +233,7 @@ exports. `EXECUTION_EXPORT_ACCEPT_TIMEOUT_SECONDS` (default 30) bounds acceptanc
 `ExecutionExportWorker` (`execution_export_worker.py`) processes one export per iteration
 with a 600-second budget and renews its lease every 30 seconds. It reads 200 rows per page,
 encodes with `ExportEncoder` (`execution_export_encoding.py`; 128 MiB output, 256 KiB per
-row, 4 KiB per text cell), and writes 1 MiB chunks (at most 128). Each chunk first commits
+row, 4 KiB per text cell, 128 KiB per JSON cell), and writes 1 MiB chunks (at most 128). Each chunk first commits
 a durable write intent, then is uploaded, read back and checked by size and SHA-256. Up to
 5 uploads may be pending; unknown SDK outcomes stay in the cleanup inventory. Before
 `publish`, the worker takes a fresh authority proof; publication repeats it atomically with
@@ -243,8 +246,8 @@ runs `ExportDownloader.prepare`: `acquire_use` (≤5 concurrent download uses, e
 minutes), verify every chunk's ordinal, size and digest into an anonymous temp spool,
 `finish_use` (fresh proof after provider reads), `release_use`, then stream the spool with
 `Cache-Control: no-store` and `Content-Disposition: attachment`. There is no public
-object-storage URL. Export errors map to 400, 404, 409, 410 (`export_expired`), 413
-(`export_capacity_exceeded`) and 429 (quota).
+object-storage URL. Export errors map to 400, 403, 404, 409, 410 (`export_expired`), 413
+(`export_capacity_exceeded`), 429 (quota) and 503 (`projection_rebuilding`).
 
 ## UI
 
@@ -273,7 +276,7 @@ a scatter plot. API client: `ui/src/lib/api/execution-analysis.ts`.
 | Repositories | `api/app/infrastructure/repositories/db_execution_{analysis,comparison,export}_repository.py`, `db_analysis_{charts,native,points,preferences}.py`, `db_comparison_diff_jobs.py` |
 | Domain | `api/app/domain/analysis/` |
 | Wiring | `api/app/composition/execution_{analysis,comparison,export,content}.py`, `api/app/composition/kernel.py` |
-| Migrations | `0002execution_view`, `0002view_queries`, `0016execution_analysis`, `0017execution_comparisons`, `0020execution_exports`, analysis follow-ups `0019`, `0021`–`0024`, `0026`, `0028`, `0029` |
+| Migrations | `0002execution_view`, `0002view_queries`, `0002artifact_provenance`, `0016execution_analysis`, `0017execution_comparisons`, `0018analysis_preferences`, `0020execution_exports`, analysis follow-ups `0019`, `0021`–`0029`; `0047usage_fact_latency` (usage-fact cache tokens and stage latency) |
 
 Related: [security](security.md) (database authorization and RLS),
 [evaluation](evaluation.md) (batches and scores feeding evaluation series and batch

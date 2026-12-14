@@ -67,9 +67,10 @@ Allow/Deny，所以每个请求分四个阶段求值，再折叠成一个 `RiskT
 
 请求编码（`schema.py`）：principal 是 `RunPrincipal::"agent:{run_id}"`（请求人、团队、
 作用域类型、用途、深度）；所有工具都以 `Tool::Action::"__any__"` 求值，工具元数据在
-`context.tool.*`（`name`、`effect`、`capability`、`idempotency`、`approval`、
+`context.tool.*`（`name`、`family`、`effect`、`capability`、`idempotency`、`approval`、
 `approval_kind`、`exposure_tier`、`integration_kind`）；修复动作是
-`Remediation::Action::"restart"|"scale"|"rollback"`。工具标了 `x-policy-visible` 的参数
+`Remediation::Action::"restart"|"scale"|"rollback"`。context 里还有 `stage`、
+`is_child_run` 和 `batch_size`（运行时请求恒为 1）。工具标了 `x-policy-visible` 的参数
 只能通过封闭记录 `context.args_view` 进入 Cedar（`amount: Long`、`currency`、
 `recipient_domain`、`namespace`、`target_host`、`path_prefix`），类型不对直接丢弃，不做
 转换。本轮有安全发现时，`context.suspicion_score` 以 Cedar `decimal` 出现。完整参数仍进入
@@ -125,9 +126,9 @@ T1；拒绝、T2 和被安全层提升的等级不受影响。
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| GET | `/api/admin/runtime-policy/cedar` | 当前文本与生效集合（管理员和审计员；其他读者会被审计） |
-| POST | `/validate` | 只校验不发布 |
-| POST | `/simulate` | 对单个主体做预演，返回决定和命中 id |
+| GET | `/api/admin/runtime-policy/cedar` | 当前文本与生效集合（管理员和审计员；其他人返回 403 并写审计 `runtime_policy.cedar.read_denied`） |
+| POST | `/validate` | 只校验不发布（管理员） |
+| POST | `/simulate` | 对单个主体做预演，返回决定和命中 id（管理员） |
 | POST | `/revisions` | 发布（管理员，带 `expected_head_version`） |
 
 `validate_cedar_text`（`api/app/domain/runtime_policy/cedar.py`）要求：不超过 256 KiB、
@@ -147,8 +148,8 @@ T1；拒绝、T2 和被安全层提升的等级不受影响。
   clarification 调用从不预览。
 - 只有 manifest 里带 `tool.preview` handler 的 Run 定义才会预览。
 - 发送时重新计算预览。摘要不同就不发送，以 `TOOL_PREVIEW_CHANGED` 结束这次发送；
-  `ApprovalSuperseded` 让旧审批作废，调用重新预览并生成一张标注 `preview_changed` 的新
-  审批。连续变化达到 `PREVIEW_CHANGE_LIMIT`（3）次则以 `TOOL_PREVIEW_UNSTABLE` 失败。
+  `ApprovalSuperseded` 让旧审批作废，调用重新预览并生成一张新审批（收件箱
+  `preview_changed=true`）。连续变化达到 `PREVIEW_CHANGE_LIMIT`（3）次则以 `TOOL_PREVIEW_UNSTABLE` 失败。
 
 ## 审批
 
@@ -156,7 +157,8 @@ T1；拒绝、T2 和被安全层提升的等级不受影响。
 
 审批是 Run 事件流里的正式事实（`ApprovalRequested`、`ApprovalDecided`、
 `ApprovalQuorumProgress`、`ApprovalEscalated`、`ApprovalExtended`、`ApprovalExpired`、
-`ApprovalSuperseded`、`ApprovalBatchRequested`、`ApprovalBatchExpired`），投影到
+`ApprovalSuperseded`、`ApprovalBatchRequested`、`ApprovalBatchExpired`，以及定时器到点但审批
+暂时不能裁决时的 `ApprovalTimerDeferred`），投影到
 `execution_approval_projection`。提示词、聊天消息、模型输出都不能审批任何东西，只有决策
 接口可以。
 
@@ -166,7 +168,7 @@ T1；拒绝、T2 和被安全层提升的等级不受影响。
 | --- | --- | --- |
 | GET | `/api/approvals` | 当前工作区的审批收件箱；`status`（`pending`、`approved`、`rejected`、`declined_with_feedback`、`cancelled`、`expired`），`limit` 1–200（默认 50），`offset`，`group_by=root_run` |
 | POST | `/api/approval-batches/{approval_id}/commands/decide` | 单条审批；`decision` = `approved` / `rejected` / `declined_with_feedback`，`feedback` ≤ 2048 字符；审计员不可用 |
-| POST | `/api/approval-batches/{batch_id}/commands/decide-batch` | 同一轮的多个 invocation，每项带 `expected_subject_digest` |
+| POST | `/api/approval-batches/{batch_id}/commands/decide-batch` | 同一轮 1–16 个不重复的 invocation，每项带 `expected_subject_digest`；审计员不可用 |
 | POST | `/api/service/approval-batches/{approval_id}/commands/decide` | 显式声明 `approvals:decide` 的服务 Key |
 
 收件箱条目带冻结的 `tier`、`matched_policy_ids`、`quorum_progress`（T2 待审时为
@@ -184,7 +186,8 @@ T1；拒绝、T2 和被安全层提升的等级不受影响。
 始终成立：审计员不能审批（`AUDITOR_CANNOT_DECIDE`）；同一审批人第二次投票被拒
 （`QUORUM_DUPLICATE_APPROVER`）；团队里审批人必须仍是成员（在团队审批锁下读取）；
 `clarification` 只能由请求人回答；T2 永远不能自审；`governance.self_approval=deny` 禁止
-其他一切自审。
+其他一切自审（`SELF_APPROVAL_FORBIDDEN`）。拒绝返回 403，错误码在 `data.code`，不落任何
+写入。
 
 | 冻结的 `governance.tiers` | 可审批的人 | 请求人自审 |
 | --- | --- | --- |
@@ -240,9 +243,9 @@ TTL 的 `at_fraction`（默认 0.75）处。webhook URL 在发送时再次过出
 
 发送时 `PostgresRunGrantGuard`（`api/app/infrastructure/security/run_grant_authorization.py`）
 对授权行加 `FOR SHARE`，对请求人的 `users`/`team_members` 行加 `FOR KEY SHARE`，一直持有到
-物理发送返回。因此撤销授权（`POST /api/execution-runs/{run_id}/grant/revoke`）、取消 Run、
-移出团队或停用用户，要么先提交（调用以 `TOOL_AUTHORIZATION_CHANGED` 失败，不发送），要么
-等这次发送结束。数据库侧的校验见[安全](security.zh-CN.md#run-grant-信封)。
+物理发送返回。因此撤销授权（`POST /api/execution-runs/{run_id}/grant/revoke`，取消 Run 时
+也会撤销）、移出团队、删除团队或删除用户，要么先提交（调用以 `TOOL_AUTHORIZATION_CHANGED`
+失败，不发送），要么等这次发送结束。发送途中提交的用户状态变更只拦下一次发送。数据库侧的校验见[安全](security.zh-CN.md#run-grant-信封)。
 
 `code_execute` 发起的程序化调用在父 invocation 冻结的作用域和授权下逐个复核；只有冻结
 契约为 `read_only` + `native_safe` 的工具能被代码调用（`TOOL_NOT_CALLABLE_FROM_CODE`），
@@ -337,8 +340,12 @@ UI 事件。见[部署](../operations/deployment.zh-CN.md)。
 计数器（标签只用有限的类别，从不放标识符；大多在内核里记录）：
 `policy_decisions_total{tier,outcome}`、`policy_drift_total`、
 `approval_escalations_total{level}`、`credential_leak_blocked_total{surface,kind}`、
-`secret_redactions_total`、`credential_redactions_total`、
-`injection_classifier_fallbacks_total{reason}`、`evidence_anchor_unavailable_total{kind}`。
+`secret_redactions_total{source_kind,kind}`、`credential_redactions_total{surface,kind}`、
+`injection_classifier_fallbacks_total{reason}`、`evidence_anchor_unavailable_total{kind}`，
+以及 `governance_*` 系列（`governance_policy_denials_total`、
+`governance_tool_executions_total`、`governance_approval_decision_seconds`、
+`governance_remediation_transitions_total`、`governance_audit_chain_verifications_total`；
+`api/app/infrastructure/observability/governance_metrics.py`）。
 见[可观测性](../operations/observability.zh-CN.md)。
 
 ## 运维要点

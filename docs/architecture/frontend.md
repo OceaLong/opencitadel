@@ -18,38 +18,42 @@ The browser therefore talks to one origin and all API calls go to `/api`.
 
 | Path | Contents |
 | --- | --- |
-| `ui/src/app/` | App Router routes (`page.tsx`, `layout.tsx`), `healthz/route.ts`, global error and loading pages |
+| `ui/src/app/` | App Router routes (`page.tsx`, `layout.tsx`), `healthz/route.ts`, `error.tsx`, `global-error.tsx`, `loading.tsx`, `not-found.tsx` |
 | `ui/src/providers/` | React context providers mounted by the root layout and `AppShell` |
 | `ui/src/hooks/` | Domain hooks: session detail and streams, execution workbench, pagination, capabilities, inference settings |
 | `ui/src/lib/api/` | The only place that knows API paths: `fetch.ts` transport, one client module per domain, `generated/schema.d.ts`, `types/` |
 | `ui/src/lib/session-events/` | SSE event normalization, ordered event store, timeline projections, streaming-text reducer |
 | `ui/src/lib/execution-view/` | Workbench state: URL selection, playback, trace loading, action availability, event subscription |
+| `ui/src/lib/analysis-view/`, `ui/src/lib/evaluation-view/` | View helpers for analysis (baselines, diffs, chart contracts) and evaluation pages |
 | `ui/src/lib/data/` | `ClientDataScope` and `ScopedResourceCache` |
-| `ui/src/components/` | UI by domain: `session/`, `execution/`, `admin/`, `settings/`, `knowledge/`, `patrol/`, `automation/`, `evaluation/`, `analysis/`, `ui/` (Radix-based primitives) |
+| `ui/src/components/` | UI by domain: `session/`, `execution/`, `admin/`, `settings/`, `knowledge/`, `patrol/`, `automation/`, `evaluation/`, `analysis/`, `resource/` (version status, build candidates), `workspace/` (session and knowledge context panels), `tool-use/` (tool-call renderers), `ui/` (Radix-based primitives) |
 | `ui/src/i18n/` | next-intl request config, locale detection, `translate()` for non-React code |
 | `ui/messages/` | `en.json`, `zh.json` — the only translation catalogs |
 
 ## Routes
 
-Navigation is defined in `ui/src/lib/nav-modules.ts` (icon rail modules) and
-`ui/src/lib/admin-nav.ts` (admin side panel).
+Navigation is defined in `ui/src/lib/nav-modules.ts` (icon rail modules: Analysis,
+Evaluations, Chat, Ops Patrol, Automation, Knowledge, plus Admin) and
+`ui/src/lib/admin-nav.ts` (admin side panel). Approvals and Teams have no rail icon;
+they are reached from the header indicator and the account menu.
 
 | Module | Routes | Notes |
 | --- | --- | --- |
-| Chat | `/`, `/sessions`, `/sessions/[id]`, `/runs/[id]` | `/` starts a session (model, skill, knowledge/context and operator-scope pickers); `/sessions/[id]` is the conversation workbench; `/runs/[id]` is the Live/Playback execution workbench |
+| Chat | `/`, `/sessions`, `/sessions/[id]`, `/runs/[id]` | `/` starts a session (model, skill, knowledge/context and operator-scope pickers); `/sessions` redirects to `/`; `/sessions/[id]` is the conversation workbench; `/runs/[id]` is the Live/Playback execution workbench |
 | Approvals | `/approvals` | Cross-session reviewer inbox; header indicator polls every 60 s |
 | Knowledge | `/knowledge`, `/knowledge/[id]` | Knowledge bases, candidate builds, version history |
 | Automation | `/automation` | Scheduled jobs and their firing history |
 | Ops Patrol | `/patrols`, `/patrols/new`, `/patrols/[id]`, `/patrols/[id]/edit`, `/patrol-runs`, `/patrol-runs/[id]` | Patrol packs, runs, evidence and remediation |
 | Analysis | `/analysis`, `/analysis/comparisons/[id]` | Captured analysis, comparisons, exports |
-| Evaluations | `/evaluations` and `datasets`, `configs`, `rubrics`, `suites`, `recordings`, `environments`, `batches/[id]`, `reviews` | Evaluation control plane |
+| Evaluations | `/evaluations` and `datasets`, `datasets/[id]`, `configs`, `configs/[id]`, `rubrics`, `rubrics/[id]`, `suites`, `suites/[id]`, `recordings`, `environments`, `batches/[id]`, `reviews` | Evaluation control plane |
 | Admin | `/admin`, `/admin/users`, `/admin/teams`, `/admin/invitations`, `/admin/execution-definitions`, `/admin/observability`, `/admin/audit`, `/admin/governance`, `/admin/compliance`, `/admin/compliance/report`, `/admin/compliance/sessions/[sessionId]` | Visible to `global_role` admin or auditor (`AdminGuard`); items marked `adminOnly` are hidden from auditors |
 | Teams | `/teams`, `/teams/[id]` | Workspaces, members, approver groups |
 | Shell-less | `/login`, `/register`, `/invitations/[token]`, `/share/artifact/[token]` | Rendered without the app shell |
 
 Settings are a dialog, not a route (`ui/src/components/open-citadel-settings.tsx`):
-General, Inference, Skills, Memory, Integrations (MCP servers, service keys)
-and an admin-only Runtime section (Runtime Policy) that auditors can read.
+General (language, theme, password), Inference, Skills, Memory,
+Integrations (MCP servers, A2A agents, service keys) and an admin-only Runtime
+section (Runtime Policy) that auditors can read.
 
 ## Provider stack
 
@@ -155,6 +159,13 @@ playback `at` is a separate URL parameter.
   authorized read reconciles it. Approval cards are in
   `ui/src/components/execution/approval-*.tsx` and
   `ui/src/components/session/approval-*.tsx`.
+- Clarifications use `ClarificationCard`
+  (`ui/src/components/session/clarification-card.tsx`). An agent question is answered
+  through the same approval decision (the chosen option as `approved`, decline as
+  `rejected`); an MCP elicitation (`source: "mcp_input"`) renders its requested schema as
+  a form and posts to
+  `POST /execution-runs/{run_id}/input-requests/{request_id}/commands/answer`
+  (`ui/src/lib/api/input-requests.ts`) with `accept` or `decline`.
 
 ## Internationalization
 

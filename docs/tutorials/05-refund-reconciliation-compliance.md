@@ -65,7 +65,7 @@ The Web Operator scope dialog on the Chat page appears only for the
      reconciliation report artifact.`
    - **Model ID**: your tool-capable chat model
    - **Skill ID**: 退款对账稽核
-   - **Operator scope**: Owned infrastructure
+   - **Operator scope**: Owned
    - **Operator domains**: `ops-console`
 3. Save, then click **Run now**. The job starts an Agent Run in a new session
    and the UI opens it; the job's runs list links back to it later.
@@ -73,7 +73,7 @@ The Web Operator scope dialog on the Chat page appears only for the
 ## 2. Follow the run and decide approvals
 
 In the run's session, read-only calls
-(`browser_view`, `browser_screenshot`) run immediately. Every interactive
+(`browser_view`, `browser_screenshot`, `browser_console_view`) run immediately. Every interactive
 browser call (`browser_navigate`, `browser_click`, `browser_input`, …) and
 every workspace write (`write_file`, `artifact_write`, `artifact_finalize`)
 waits for one approval under the default baseline policy. Pending approvals
@@ -147,7 +147,9 @@ echo $?   # 0 verified, 1 failed, 2 usage error, 3 not fully trusted
 ## 5. Test the fixture
 
 ```bash
-cd demo/ops-console && python -m pytest tests/
+cd demo/ops-console
+pip install -r requirements.txt pytest
+python -m pytest -q tests
 ```
 
 ## Further reading

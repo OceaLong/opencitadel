@@ -43,7 +43,7 @@
 Step 列表、上下文、Step 详情和内容读取都接受 `at`，因此一页 Step 和旁边展示的内容来自
 同一个切面。若令牌签发后投影 generation 被重建并激活
 （`rebuild_scope_shadow` / `activate_shadow`，或运行 `python -m app.rebuild_execution_projection`），
-读取返回 `ViewRevisionExpired`，客户端需要重新加载。read cut 和 Run 列表 cohort（最多
+读取返回 `ViewRevisionExpired`（409 `revision_conflict`），客户端需要重新加载。read cut 和 Run 列表 cohort（最多
 100,000 个 Run）存活 15 分钟，过期后由内核 lane `execution-view-cache` 清理。
 
 内容读取（`ExecutionContentService`、`ExecutionEventService`，在
@@ -59,22 +59,22 @@ scope；遇到撤权、重建或过期时发出带 code 的 `event: refresh` 并
 | `GET /execution-runs/{run_id}/steps`、`/steps/{step_id}` | `at`、`revision`、`cursor`、`limit` 1–500（默认 200） |
 | `GET /execution-runs/{run_id}/contexts`、`/contexts/{step_id}` | 带上下文的 Step；某页没有匹配时游标仍会继续 |
 | `GET /execution-runs/{run_id}/steps/{step_id}/content` | 必须带 `at`，`content_kind` 默认 `output`，按字节分页 |
-| `GET /execution-runs/{run_id}/timeline` | `bucket_count` 1–200（默认 100），可选 `anchor_at` |
-| `GET /execution-runs/{run_id}/events`、`/events/stream` | 持久化公开事件；SSE 严格从 `Last-Event-ID`（或 `after`，二者不得冲突）之后续传 |
+| `GET /execution-runs/{run_id}/timeline` | 必须带 `start`、`end`；可选 `target_time`、`direction`（默认 `before`）、`anchor_at`；`bucket_count` 1–200（默认 100） |
+| `GET /execution-runs/{run_id}/events`、`/events/stream` | 持久化公开事件（`after`/`before`/`latest`，`limit` 1–500，默认 200）；SSE 严格从 `Last-Event-ID`（或 `after`，二者不得冲突）之后续传 |
 | `GET /execution-runs/{run_id}/tools`、`/delegations`、`/plan`、`/definition-availability` | 工具暴露、委派、计划历史、定义可用性 |
 | `GET /execution-artifacts/{artifact_id}/content`、`GET /artifacts/{artifact_id}/provenance` | 按版本读取产物内容和来源（必须带 `version`） |
 | `GET /execution-sources/{citation_id}/content`、`/download` | 引用文本分页；二进制下载带 `Cache-Control: no-store` |
-| `POST /execution-runs/{run_id}/tool-intents/{activity_id}/refresh`、`POST .../grant/revoke` | 同一路由上的命令；审计员不可调用 |
+| `POST /execution-runs/{run_id}/tool-intents/{activity_id}/refresh`（202，需 `Idempotency-Key` 头）、`GET .../refresh/{command_id}`、`POST /execution-runs/{run_id}/grant/revoke` | 同一路由上的命令；审计员不可调用其中的 POST |
 
 `trace_url` 由 `OTEL_TRACE_URL_TEMPLATE` 生成（见 [可观测性](../operations/observability.md)）；
-视图游标使用 `PUBLIC_CURSOR_SECRET`，未配置时回退到 `API_KEY_SECRET`。错误映射为
-`invalid_argument`（400）、`permission_denied`（403）、`not_found`（404）、
-`resource_unavailable`（409）和 `projection_rebuilding`（503）。
+视图游标使用 `PUBLIC_CURSOR_SECRET`，未配置时回退到 `API_KEY_SECRET`。所有响应都带
+`Cache-Control: no-store`。错误映射为 `invalid_argument`（400）、`permission_denied`（403）、
+`not_found`（404）、`revision_conflict` 与 `resource_unavailable`（409）、`projection_rebuilding`（503）。
 
 ## 分析摘要
 
 `GET /execution-analysis/summary` 接收 `filters`（JSON 对象，最多 8 KiB）、`grain`
-（`hour` | `day`）、`timezone` 和可选的 `watermark`。`AnalysisQuery.parse`
+（`hour` | `day`，默认 `day`）、`timezone`（默认 `UTC`）和可选的 `watermark`；出现其他查询参数直接拒绝。`AnalysisQuery.parse`
 （`api/app/application/ports/execution_analysis.py`）只接受以下过滤键：
 `family`、`session`、`model_revision`、`configuration_revision`、`mode`、`tool`、`status`、
 `purpose`、`batch_id`、`accounting`、`comparison_config_version_ids`（最多 5 个 UUID）、`start`、
@@ -149,12 +149,12 @@ scope；遇到撤权、重建或过期时发出带 code 的 `event: refresh` 并
 | 端点 | 说明 |
 |---|---|
 | `POST /execution-comparisons` | 201，返回第一个 revision |
-| `POST /execution-comparisons/{id}/refresh` | 必须带 `expected_revision`；生成新的不可变 revision |
+| `POST /execution-comparisons/{id}/refresh` | 请求体同创建，另加 `expected_revision`；生成新的不可变 revision |
 | `GET /execution-comparisons/{id}?revision=` | 必须指定确切 revision；成员分页 `limit` 1–200（默认 50）、`cursor`，最多 5 个 `detail_run_ids` |
-| `POST /execution-comparisons/{id}/alignments` | `request_id`、`expected_revision`（对齐 revision），1–100 条 `confirm`/`unpair` 编辑 |
-| `POST /execution-comparisons/{id}/artifact-diffs` | 202；`left`/`right` 为 `{run_id, step_id, artifact_id, version}`，`format` 为 `text` \| `json` |
+| `POST /execution-comparisons/{id}/alignments` | `revision`、`request_id`、`expected_revision`（对齐 revision），1–100 条 `confirm`/`unpair` 编辑 |
+| `POST /execution-comparisons/{id}/artifact-diffs` | 202；`revision`、`request_id`，`left`/`right` 为 `{run_id, step_id, artifact_id, version}`，`format` 为 `text`（默认）\| `json` |
 | `GET /execution-analysis/diff-jobs/{job_id}` | 差异结果分页，有独立游标 |
-| `GET /execution-comparisons/{id}/body` | 保留的 `input`/`output`/`artifact` 内容分页，`limit_bytes` ≤65,536 |
+| `GET /execution-comparisons/{id}/body` | `revision`、`run_id`、`step_id`、`kind` 取 `input`/`output`（默认）/`artifact`（另带 `artifact_id`、`version`）；`limit_bytes` 4–65,536 |
 
 每次读取时，`ExecutionComparisonService.get` 根据详情 Run 的保留 Step 身份生成对齐建议
 （`api/app/domain/analysis/comparison.py` 的 `suggest_alignments`），依次尝试：
@@ -181,8 +181,10 @@ scope；遇到撤权、重建或过期时发出带 code 的 `event: refresh` 并
 `ComparisonArtifactReader` 读取两侧确切的保留版本（每侧 ≤2 MiB），在 `IsolatedDiffCompute`
 （`api/app/infrastructure/execution/comparison_diff_compute.py`）中计算：独立 spawn 进程、
 CPU rlimit、5 秒墙钟、结果上限 1 MiB。文本使用 unified diff；JSON 做结构化比较（有歧义的
-重复键直接拒绝）；非 UTF-8 内容退化为只比摘要的 `metadata_only`。截断或超限分别标为
-`input_limit`、`output_limit`、`preview_limit` 或 `compute_limit`。发布前仓储会重新校验固定选择
+重复键直接拒绝）；任一侧是网页产物时，两侧脱敏后作为并排预览返回（每侧 ≤32 KiB）；
+非 UTF-8 内容退化为只比摘要的 `metadata_only`。截断或超限分别标为 `input_limit`、
+`output_limit`、`preview_limit` 或 `compute_limit`；无法解析或过于复杂的输入标为
+`invalid_or_complex_input`。发布前仓储会重新校验固定选择
 和租约，最多写入 16 页、每页 64 KiB。任务状态：`queued`、`running`、`complete`、`partial`、
 `failed`。
 
@@ -191,7 +193,7 @@ CPU rlimit、5 秒墙钟、结果上限 1 MiB。文本使用 unified diff；JSON
 
 | `source_kind` | 固定依据 |
 |---|---|
-| `filter` | `selection`：`mode`、`run_ids`/`excluded_run_ids`、`filters`、`grain`、`timezone`——受理时捕获 |
+| `filter` | `selection`：`mode`（默认 `all_matching`）、`run_ids`/`excluded_run_ids`、`filters`、`grain`、`timezone`——受理时捕获 |
 | `comparison` | `comparison_id` + `revision` |
 | `batch` | `batch_id`、`evaluation_revision`、`source`（`rule`/`human`/`model`）、`dimension`、`rubric_id`，可选 `snapshot_id`/`batch_revision`、`timezone` |
 
@@ -202,7 +204,7 @@ CPU rlimit、5 秒墙钟、结果上限 1 MiB。文本使用 unified diff；JSON
 
 `ExecutionExportWorker`（`execution_export_worker.py`）每轮处理一个导出，预算 600 秒，
 每 30 秒续租一次。每页读 200 行，用 `ExportEncoder`（`execution_export_encoding.py`；输出上限
-128 MiB、单行 256 KiB、单个文本单元格 4 KiB）编码，按 1 MiB 分块写出（最多 128 块）。每块先
+128 MiB、单行 256 KiB、单个文本单元格 4 KiB、单个 JSON 单元格 128 KiB）编码，按 1 MiB 分块写出（最多 128 块）。每块先
 提交持久化写入意图，再上传、回读并按大小和 SHA-256 校验。最多允许 5 个上传处于挂起状态；
 SDK 结果未知的写入留在清理清单中。`publish` 之前 worker 会取一次新的权限证明，发布时
 再与租约 fence 原子地重复一次。CSV 文本单元格若（去掉前导空白后）以 `=`、`+`、`-`、`@`
@@ -213,8 +215,8 @@ SDK 结果未知的写入留在清理清单中。`publish` 之前 worker 会取�
 `ExportDownloader.prepare`：`acquire_use`（每个导出最多 5 个并发下载 use，每个最长 10 分钟），
 把每块的序号、大小和摘要校验后写入匿名临时 spool，`finish_use`（对象存储读取之后的新权限
 证明），`release_use`，最后以 `Cache-Control: no-store`、`Content-Disposition: attachment`
-流式返回 spool。不存在公开的对象存储 URL。导出错误映射为 400、404、409、410
-（`export_expired`）、413（`export_capacity_exceeded`）和 429（配额）。
+流式返回 spool。不存在公开的对象存储 URL。导出错误映射为 400、403、404、409、410
+（`export_expired`）、413（`export_capacity_exceeded`）、429（配额）和 503（`projection_rebuilding`）。
 
 ## 前端
 
@@ -241,7 +243,7 @@ SDK 结果未知的写入留在清理清单中。`publish` 之前 worker 会取�
 | 仓储 | `api/app/infrastructure/repositories/db_execution_{analysis,comparison,export}_repository.py`、`db_analysis_{charts,native,points,preferences}.py`、`db_comparison_diff_jobs.py` |
 | 领域 | `api/app/domain/analysis/` |
 | 装配 | `api/app/composition/execution_{analysis,comparison,export,content}.py`、`api/app/composition/kernel.py` |
-| 迁移 | `0002execution_view`、`0002view_queries`、`0016execution_analysis`、`0017execution_comparisons`、`0020execution_exports`，分析后续迁移 `0019`、`0021`–`0024`、`0026`、`0028`、`0029` |
+| 迁移 | `0002execution_view`、`0002view_queries`、`0002artifact_provenance`、`0016execution_analysis`、`0017execution_comparisons`、`0018analysis_preferences`、`0020execution_exports`，分析后续迁移 `0019`、`0021`–`0029`；`0047usage_fact_latency`（用量事实的缓存 token 与阶段延迟） |
 
 相关文档：[安全](security.md)（数据库授权与 RLS）、[评测](evaluation.md)（为评测序列和
 批次导出提供数据的批次与得分）、[前端](frontend.md)。

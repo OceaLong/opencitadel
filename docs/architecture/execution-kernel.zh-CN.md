@@ -37,25 +37,29 @@ API 进程只负责写入命令和读取投影（`api/app/application/execution/
 `EXECUTION_IDLE_POLL_SECONDS`；Redis 不可用时按同样节奏轮询 PostgreSQL。
 Redis 只是提示，PostgreSQL 才是事实来源。
 
-同一个 supervisor 还运行若干关键维护循环：执行定义能力发布、调度器（leader
-tick，顺带清理队列）、评测 worker、`execution-definitions`、
-`execution-export(-cleanup)`、`comparison-artifact-diff`、
-`notification-delivery`、`patrol-recheck`、`execution-recovery`、
-`execution-effects`、`artifact-provenance`、`execution-usage`、
-`execution-object-retention`、`execution-view-cache`，以及（未配置固定
-`SANDBOX_ADDRESS` 时）`sandbox-pool` 和 `sandbox-maintenance`。关键任务持续
-失败会让整个进程退出。
+同一个 supervisor 还运行若干关键维护循环（`api/app/composition/kernel.py`）：
+`execution-definition-capabilities`、`scheduler`（leader tick，顺带清理队列）、
+`evaluation-scheduler` / `-reconciler` / `-scoring` / `-cleanup`、
+`execution-definitions`、`execution-export(-cleanup)`、
+`comparison-artifact-diff`、`notification-delivery`、`patrol-recheck`、
+`execution-recovery`、`execution-effects`、`artifact-provenance`、
+`execution-usage`、`execution-object-retention`、`execution-view-cache`，以及
+（未配置固定 `SANDBOX_ADDRESS` 时）`sandbox-pool` 和 `sandbox-maintenance`。
+关键任务持续失败会让整个进程退出。Redis 可用时还运行辅助任务
+`runtime-policy-hints`，它失败不会让进程退出。
 
-启动时会断言：每个规划器声明的 Activity 类型都有 handler
-（`validate_decision_registry`），每个已发布的执行定义都能解析到本地代码
+启动时会断言：每个 Run 家族都有规划器、每个规划器声明的 Activity 类型都有
+handler（`validate_decision_registry`），每个已发布的执行定义都能解析到本地代码
 （`definitions.validate_handlers`）。关停是排水式的：两个平面停止 claim，
 在途 handler 有 `0.8 x OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS` 的时间完成，
 之后才取消；忽略取消的 handler 会让进程以状态码 70 退出。
 
 健康检查：心跳通道每 5 秒重写 `EXECUTION_KERNEL_HEALTH_FILE`（默认
 `/tmp/opencitadel-execution-kernel.health`）并刷新执行类 gauge。
-`python -m app.execution_kernel_health liveness` 在标记文件超过 30 秒未更新时
-失败；`readiness` 检查运行时策略标记和数据库授权。指标在
+`python -m app.execution_kernel_health liveness` 在标记文件超过
+`EXECUTION_KERNEL_HEALTH_MAX_AGE_SECONDS`（30）秒未更新时失败；`readiness`
+另外检查运行时策略标记、数据库角色、执行 schema 已迁移，以及该角色对
+`execution_events` 只能追加。指标在
 `EXECUTION_KERNEL_METRICS_PORT`（9108）暴露：配置了 `METRICS_TOKEN` 时要求
 Bearer，未配置时只绑定回环地址。
 
@@ -66,20 +70,30 @@ Bearer，未配置时只绑定回环地址。
 `RunStatus` 取值 `new`、`queued`、`running`、`waiting`、`completed`、
 `failed`、`cancelled`。`decide(state, command)` 校验状态转移并返回
 `Decision`（事件、Activity 请求、定时命令）；`evolve(state, event)` 是改变
-状态的唯一途径。`run.py` 中的主要规则：
+状态的唯一途径。`waiting` 状态的 Run 带有 `wait_reason`：`approval`、`retry`、
+`activity_retry`、`external_outcome_unknown`、`result_material_missing`、
+`contract_changed`、`authorization_changed` 或 `tool_intent_refresh_failed`。
+`run.py` 中的主要规则：
 
 | 转移 | 规则 |
 |------|------|
-| `CreateRun` -> `RunCreated` | 只能从 `new` 发生；载荷包含家族、定义 pin 与 manifest、策略快照、`semantic_payload`（输入引用与摘要） |
+| `CreateRun` -> `RunCreated` | 只能从 `new` 发生，进入 `queued`；载荷包含家族、定义 pin 与 manifest、策略快照、`semantic_payload`（输入引用与摘要） |
 | `StartRun` -> `RunStarted` | 只能从 `queued` 发生 |
 | `WaitRun` -> `RunWaiting` | 只能从 `running` 发生；`approval` 原因要求存在未决审批 |
 | `ApprovalRequested` | 仅在没有在途 Activity 时把 Run 停在 `waiting(approval)` |
 | `ResumeRun` -> `RunResumed` | `retry`、`external_outcome_unknown`、`result_material_missing` 三种等待不允许 |
+| `RefreshToolIntent` -> `ToolIntentRefreshRequested` + `RunResumed` | 仅 agent；从 `waiting(contract_changed / authorization_changed / tool_intent_refresh_failed)` 续期一个确定未发送的调用意图 |
+| `FailRun` -> `RunFailed` | 不可重试时，可从 `running` 或 `waiting` 发生 |
 | `FailRun(retryable)` -> `RunAttemptFailed` | 进入 `waiting(retry)`，并登记一个 `min(5 s x 2^retry_generation, 300 s)` 后触发的 `RetryRun` 定时器；外部副作用未知时拒绝 |
-| `RetryRun` -> `RunRetried` | 回到 `queued`，`retry_generation + 1`，轮次与尝试计数清零 |
+| `RetryRun` -> `RunRetried` | 只能从 `waiting(retry)` 且无活跃 Activity 时发生；回到 `queued`，`retry_generation + 1`，轮次与尝试计数清零 |
 | `RetryActivity` -> `ActivityAttemptScheduled` | 进入 `waiting(activity_retry)`，并登记 `ResumeRun` 定时器；generation 不变 |
 | `CompleteRun` -> `RunCompleted` | 只能在 `running` 且没有活跃 Activity 时发生 |
-| `CancelRun` -> `RunCancelled` | 任何已创建状态都可以；同时取消活跃 Activity |
+| `CancelRun` -> `RunCancelled` | 任何已创建的非终态都可以（对已取消的 Run 重复取消为空操作）；同时取消活跃 Activity |
+
+终态 Run 只把对应的终态命令、迟到的 `ExpireApproval` / `EscalateApproval` 和
+`RevokeGrant` 当作空操作吸收；`RecordModelUsage` 与
+`RecordArtifactVersionProduced` 仍会被接受。存在完整性冲突的副作用操作会阻止所有
+推进类命令（启动、恢复、重试、完成、新 Activity 或审批）。
 
 终态事件会在同一事务里把该 Run 未完成的 `execution_activity_tasks` 行置为
 `cancelled`（`RUN_CANCELLED` / `RUN_FAILED` / `RUN_COMPLETED`），并取消匹配的
@@ -103,6 +117,26 @@ Run 命令（`_COMMAND_PAYLOADS` 加 `EFFECT_COMMAND_MODELS`）：
 `RecordModelUsage`、`RecordArtifactVersionProduced`、`PrepareEffectOperation`、
 `StartEffectDispatch`、`RecordEffectObservation`、`ResolveActivityOutcome`、
 `SupplyActivityResult`、`AbandonEffectResolution`。
+
+Run 事件（`_EVENT_SPECS` 加 `EFFECT_EVENT_TYPES`）：
+
+- Run：`RunCreated`、`RunStarted`、`RunWaiting`、`RunResumed`、
+  `RunAttemptFailed`、`RunRetried`、`RunCompleted`、`RunFailed`、`RunCancelled`。
+- Activity：`ActivityRequested`、`ActivityCallStarted`、`ActivityCompleted`、
+  `ActivityFailed`、`ActivityOutcomeUnknown`、`ActivityCancelled`、
+  `ActivityAttemptScheduled`。
+- 审批：`ApprovalRequested`、`ApprovalDecided`、`ApprovalExpired`、
+  `ApprovalBatchRequested`、`ApprovalBatchExpired`、`ApprovalSuperseded`、
+  `ApprovalQuorumProgress`、`ApprovalEscalated`、`ApprovalExtended`、
+  `ApprovalTimerDeferred`、`PolicyEvaluated`、`PreviewProduced`。
+- 轮次、工具与计划：`RoundBatchDeclared`、`ToolIntentRefreshRequested`、
+  `ToolExposureChanged`、`PlanVersionProduced`、`GrantRevoked`。
+- 委派：`DelegationStarted`、`DelegationCompleted`、`DelegationFailed`。
+- 用量与产物：`ModelUsageRecorded`、`RunUsageAccrued`、`ArtifactVersionProduced`。
+- 副作用：`EffectOperationPrepared`、`EffectDispatchStarted`、
+  `EffectReceiptRecorded`、`EffectOutcomeObserved`、
+  `EffectManualResolutionAccepted`、`EffectResultAttached`、
+  `EffectResolutionAbandoned`、`EffectIntegrityConflict`。
 
 无论来源，每条命令都经过 `execution_command_inbox`：
 
@@ -136,8 +170,8 @@ PostgreSQL 事务里处理一条命令：
 3. 加载经过校验的状态（`VerifiedAggregateLoader`）：最新快照、锚点事件哈希
    校验、尾部重放并校验哈希。
 4. 调用 `RunAggregate.decide()`，把领域错误映射为拒绝码。
-5. 追加事件（乐观 `expected_version`；冲突时最多重试 3 次，退避
-   10/30/50 ms）。
+5. 追加事件（乐观 `expected_version`；冲突时最多尝试 3 次，退避
+   10/30 ms）。
 6. 同一事务内：绑定内容事件、投影副作用事件、结算 Activity 运行行（状态，以及
    不进事件流的 `decision_payload`）、每个事件写一行 `execution_outbox`、插入新的
    `execution_activity_tasks` 与 `execution_scheduled_commands`、取消取消事件
@@ -174,8 +208,9 @@ Schema 演进遵循 `api/app/domain/execution/EVOLUTION.md`：已持久化的版
 （`PostgresRunDecisionSource`），补齐已结算 Activity 的决策载荷（经摘要校验），
 再调用 `next_command()`（`api/app/application/execution/decisions/__init__.py`）。
 有定义 pin 时使用被 pin 的规划器；旧的 `DECISION_PLANNERS` 表只在未配置定义
-注册表时服务未 pin 的 Run。得到的命令经 `RunService` 提交。规划器抛异常会在
-投影上记一次失败；无法解码的投影行被隔离到 `execution_poisoned_runs`，不影响
+注册表时服务未 pin 的 Run。得到的命令经 `RunService` 提交。规划器抛异常时分别在
+5 秒、10 秒后重试；第三次失败把 Run 停放到 `execution_poisoned_runs`（不再做决策），
+并通知其归属用户（`execution_blocked`）。无法解码的投影行同样隔离到这里，不影响
 整批。`RequestApproval` 与 `DeclareRoundBatch` 会注入当前 Operations Policy 的
 审批 TTL，且 TTL 参与命令 id 计算。
 
@@ -219,7 +254,7 @@ Activity 是由事件请求、由注册 handler 执行的一个外部工作单�
 |------|---------|--------|
 | `model.call` | `activities/model_call.py` | agent、ask |
 | `retrieval.search` | `activities/retrieval.py` | agent、ask |
-| `context.prepare`、`context.compact` | 上下文运行时 handler | 带上下文协议的 agent/ask 定义 |
+| `context.prepare`、`context.compact` | `activities/context_prepare.py`、`activities/context_compact.py` | 带上下文协议的 agent/ask 定义 |
 | `safety.classify` | `activities/safety_classify.py` | `agent.v5` |
 | `tool.call` | `activities/tool_call.py` | agent |
 | `tool.preview` | `activities/tool_preview.py` | `agent.v4` 及以上 |
@@ -255,15 +290,18 @@ claim 任务，使用独立连接池（`execution_activity_max_concurrency + 1` 
 - handler 抛出基础设施错误（`SQLAlchemyError`、`OSError`、`TimeoutError`）且
   自身幂等或可安全恢复时，按 `min(5 s x claim_generation, 60 s)` 退避推迟；
   其他异常结算为 `ACTIVITY_HANDLER_ERROR`，非幂等 handler 则结算为
-  `NON_IDEMPOTENT_OUTCOME_UNKNOWN`。被 claim 超过
+  `NON_IDEMPOTENT_OUTCOME_UNKNOWN`。调用尚未开始、却被 claim 超过
   `EXECUTION_ACTIVITY_MAX_CLAIM_ATTEMPTS`（5）次的行转为 `dead_lettered`，
-  由超时定时器收敛 Run。
+  同一事务向 inbox 写入 `FailActivity(ACTIVITY_DEAD_LETTERED)`，下一轮即收敛
+  Run（超时定时器仍作兜底）。调用已开始的行不会因计数被转为死信。
 - 非幂等 handler 在 `call_started` 之后被重新 claim 时，直接结算为
   `ActivityOutcomeUnknown`，绝不重复执行。
 - Activity 级重试（`RetryActivity`）对 `MODEL_PROVIDER_UNAVAILABLE`、
   `MODEL_CALL_TIMEOUT`、`ACTIVITY_TIMEOUT`、`ACTIVITY_DEFERRED_LIMIT`、
   `CONTEXT_PREPARATION_TRANSIENT` 以新的尝试身份重跑同一个逻辑 Activity，退避
   `min(5 s x 2^attempt, 300 s)`，次数受 Agent 策略 `max_attempts`（默认 3）限制。
+  `tool.call` 只有在冻结的调用契约可安全恢复时才重试；其他失败直接让 Run 失败，
+  不做 Run 级重试。
 
 ## Outbox、Inbox worker 与定时器
 
@@ -441,6 +479,9 @@ agent/ask 为 4）、`compactions_per_run` 128）。
   `rebuild_verified_scope()`：标记范围重建中、从事件重建投影、校验决策输入
   （`recover_scope`）、清除标记，并审计结果。范围重建期间，该范围的 Activity
   claim 被推迟（`RunContextUnavailableError`），不会失败。
+- 运维也可以用内核的数据库凭据离线重建单个范围：
+  `python -m app.rebuild_execution_projection --scope user:<id>`（或
+  `team:<id>`；`--reexport-spans` 重新发送 GenAI span）。
 - 被隔离的 Run 和范围在恢复前一直被排除。
 
 ## 保留与垃圾回收
@@ -507,8 +548,9 @@ agent/ask 为 4）、`compactions_per_run` 128）。
 | `execution_delegations`、`execution_run_plans`、`execution_tool_exposure` | 委派、计划与暴露记录 |
 | `execution_mcp_input_requests` | MCP elicitation 请求 |
 | `execution_effect_operations`、`execution_effect_receipts`、`execution_effect_requests` | 副作用日志与对账 |
-| `execution_context_checkpoints`、`execution_context_checkpoint_heads`、`execution_context_summary_proposals` | 上下文检查点 |
-| `execution_definitions`、`execution_definition_heads`、`execution_worker_capabilities`、`execution_definition_changes`、`execution_definition_admissions` | 执行定义 |
+| `execution_context_cuts`、`execution_context_checkpoints`、`execution_context_checkpoint_heads`、`execution_context_summary_proposals` | 上下文来源切面与检查点 |
+| `execution_objects`、`execution_object_runs` | 私有对象登记与 GC 栅栏 |
+| `execution_definitions`、`execution_definition_heads`、`execution_worker_capabilities`、`execution_definition_requests`、`execution_definition_changes`、`execution_definition_admissions` | 执行定义 |
 
 这些表由 `api/alembic/versions/` 创建，并受租户 RLS 保护。
 
@@ -517,13 +559,14 @@ agent/ask 为 4）、`compactions_per_run` 128）。
 | 配置 | 默认值 | 含义 |
 |------|--------|------|
 | `EXECUTION_ACTIVITY_BATCH_SIZE` | 100 | 每条控制面通道的批大小 |
-| `EXECUTION_ACTIVITY_MAX_CONCURRENCY` | 8 | 每进程并发 Activity claim 数；应不超过 `POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW` |
+| `EXECUTION_ACTIVITY_MAX_CONCURRENCY` | 8 | 每进程并发 Activity claim 数；超过 `POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW` 时内核拒绝启动 |
 | `EXECUTION_IDLE_POLL_SECONDS` | 1.0 | 空闲等待 / Redis 阻塞时长 |
 | `EXECUTION_ACTIVITY_MAX_CLAIM_ATTEMPTS` | 5 | Activity 死信阈值 |
 | `EXECUTION_INBOX_MAX_CLAIM_ATTEMPTS` | 10 | inbox 死信阈值 |
 | `EXECUTION_MAX_ACTIVE_RUNS_PER_SCOPE` | 200 | 每个归属范围的活跃根 Run 数（0 = 不限） |
 | `EXECUTION_KERNEL_METRICS_PORT` | 9108 | 指标端口（0 = 关闭） |
 | `EXECUTION_KERNEL_HEALTH_FILE` | `/tmp/opencitadel-execution-kernel.health` | 存活标记文件 |
+| `EXECUTION_KERNEL_HEALTH_MAX_AGE_SECONDS` | 30 | 标记文件超过此时长即判定存活失败 |
 | `OPENCITADEL_SHUTDOWN_TIMEOUT_SECONDS` | 90 | 关停排水窗口 |
 | 保留相关配置 | 见上文 | 队列与对象回收 |
 

@@ -108,8 +108,9 @@ It sources `scripts/configure-local.sh` and then:
 5. With `--demo`, adds the `local,patrol,demo` profiles to `.env` and runs
    `python -m app.seed_demo` inside the API container. The optional
    `DEMO_INFERENCE_BASE_URL`, `DEMO_INFERENCE_CREDENTIAL`,
-   `DEMO_INFERENCE_MODEL` and `DEMO_INFERENCE_PROVIDER` inputs let the seed
-   register an inference endpoint; empty inputs skip that step.
+   `DEMO_INFERENCE_MODEL` and `DEMO_INFERENCE_PROVIDER` (default `openai`)
+   are read from the API container environment, so put them in `.env`; with
+   them the seed registers an inference endpoint, without them it skips that step.
 6. Prints the URL (default `http://localhost:8088`), the login email and, only
    on the first successful start, the generated administrator password.
 
@@ -146,7 +147,7 @@ Settings you are most likely to touch:
 | `ENV` | `development` | `production` enables strict secret validation (below) |
 | `STORAGE_PROVIDER` | `minio` | `cos` with `COS_SECRET_ID`, `COS_SECRET_KEY`, `COS_REGION`, `COS_BUCKET` for Tencent COS; leave `COMPOSE_PROFILES` without `local` then |
 | `MINIO_PUBLIC_ENDPOINT` | empty | Reachable URL for models to fetch images; empty inlines images as base64 |
-| `TRUSTED_PROXY_CIDRS` | empty | Peers allowed to send `X-Forwarded-For` |
+| `TRUSTED_PROXY_CIDRS` | `127.0.0.1/32,::1/128` | Peers allowed to send `X-Forwarded-For`; an explicit empty value trusts none |
 | `OUTBOUND_ALLOWED_PORTS` | `80,443,8080,8443,8090,8091,11434` | Ports the API/kernel outbound client may dial |
 | `OUTBOUND_PRIVATE_HOST_ALLOWLIST` | empty | Exact private hostnames (for example an internal Ollama) |
 | `CORS_ORIGINS` | empty | Same-origin through Nginx by default |
@@ -160,9 +161,12 @@ Settings you are most likely to touch:
 With `ENV=production`, `DeploymentSettings` (`api/core/config.py`) refuses to
 start unless: `API_KEY_SECRET`, `JWT_SECRET`, `SESSION_SECRET` and
 `AUDIT_SIGNING_KEY` are non-placeholder, at least 32 characters and distinct;
-`SECRETS_KEK` and `SANDBOX_TOKEN_SEED` are set; `COOKIE_SECURE` is true (an
-HTTPS origin); the database password has at least 16 characters; `REDIS_PASSWORD`
-has at least 16 characters; MinIO does not use `minioadmin`; the bootstrap
+`SECRETS_KEK` is set and distinct from them; `SANDBOX_TOKEN_SEED` (and
+`SANDBOX_BROKER_TOKEN` when `SANDBOX_BROKER_URL` is set) has at least 32
+characters; `COOKIE_SECURE` is true (an HTTPS origin); the database password has
+at least 16 characters; `REDIS_PASSWORD` has at least 16 characters; with
+`STORAGE_PROVIDER=minio` neither MinIO key is `minioadmin`; the migration
+process has explicit migration credentials; the bootstrap
 admin password (when an email is set) has at least 12 characters; and
 `TRUSTED_PROXY_CIDRS` contains no broad private range (use the exact ingress
 address or a /24-or-narrower subnet).
@@ -417,7 +421,12 @@ enabled `ingress.host`). Credentials are generated once into role-specific
 Secrets and reused on upgrade; `helm template` cannot look them up, so pass
 them explicitly or use `existingSecrets`. NOTES prints how to read the first
 administrator login. Ingress is off by default: route `/api` to
-`<release>-api:8000` and `/` to `<release>-ui:3000`. Full value reference:
+`<release>-api:8000` and `/` to `<release>-ui:3000`. Optional toggles, all off by
+default: `pdb.enabled` (PodDisruptionBudgets for API and kernel),
+`monitoring.serviceMonitor` / `monitoring.prometheusRule` /
+`monitoring.grafanaDashboards` (see [observability](observability.md)),
+`observability.otel.*` (the `OTEL_*` variables), `evidenceSigning.*` (an
+API-only evidence key preset) and `backup.enabled`. Full value reference:
 [chart README](../../deploy/helm/opencitadel/README.md). The Ops Collector and
 Actuator can also be deployed standalone from `deploy/kustomize/`; see
 [Ops Patrol operations](ops-patrol.md).
@@ -472,7 +481,8 @@ keep the original encryption and signing keys, and check login, session
 history, a knowledge document, an exported evidence package and pending
 approvals before accepting it.
 
-The Helm `backup.enabled` CronJob is a database-only `pg_dump` to a PVC.
+The Helm `backup.enabled` CronJob is a database-only `pg_dump` to a PVC
+(`backup.schedule` default `0 2 * * *`, `backup.retention` 7 dumps).
 Regression tests for the tooling run without Docker:
 `python3 -m unittest discover -s scripts/tests -p test_backup_tooling.py -v`.
 

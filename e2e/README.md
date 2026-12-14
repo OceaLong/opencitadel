@@ -129,7 +129,8 @@ isolation, bootstrap, evidence validation or cleanup:
 cd e2e
 npm ci
 npx playwright install chromium
-npm test                # or: npm run test:list, npm run test:meta
+npm test                # or: npm run test:headed, test:list, test:meta,
+                        #     test:artifact-preview, test:analysis-native
 ```
 
 ## Related

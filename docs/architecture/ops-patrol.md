@@ -68,7 +68,7 @@ Two built-in templates are loaded by `load_patrol_template` (`api/app/applicatio
 | --- | --- | --- |
 | `draft` | create, any edit, or a passing validation | An edit requires the current `version`, increments it, clears validation and disables the linked scheduled job |
 | `validating` | `POST .../validate` after static checks pass | Admits a `patrol` Run (`operation=validate`) |
-| `invalid` | failed static or live validation | `validation_summary.errors` lists the reasons |
+| `invalid` | failed static or live validation, or the validation Run ended without a result | `validation_summary.errors` lists the reasons (`Validation Run terminated: <code>` when the kernel Run failed or was cancelled) |
 | `active` | `POST .../activate` | Allowed only when `last_validated_version == version` and the summary is `ok`; enables the scheduled job if `schedule.enabled` |
 | `paused` | `POST .../pause` | Disables the scheduled job |
 
@@ -85,15 +85,15 @@ Deletion is a soft delete and is allowed only from `draft`, `invalid` or `paused
 | `running` | Admitted; a trigger writes the Run directly in `running` (`queued` exists in the enum and is treated as active) |
 | `completed` | All enabled checks passed |
 | `completed_with_findings` | At least one `warn`, `fail` or `error` |
-| `failed` | The kernel Run failed before finalization; every enabled check without a result gets `error` with `RESULT_SUBMISSION_MISSING` and a Finding |
-| `cancelled` | `POST /api/patrol-runs/{id}/cancel`; also submits a `CancelRun` command |
+| `failed` | The kernel Run ended (`RunFailed`) before finalization; the formal projector writes the status and `summary.error_code` (the kernel failure code). No check results or Findings are synthesized |
+| `cancelled` | `POST /api/patrol-runs/{id}/cancel` (also submits a `CancelRun` command), or the projector on `RunCancelled` |
 
 Trigger types: `manual` (requires an `Idempotency-Key` header; a reused key returns the existing Run), `schedule` (the scheduled job admits an `automation` Run whose child is the `patrol` Run), `replay` (only when the deployment sets `PATROL_FIXTURE_REPLAY_ENABLED` and `ENV` is not `production`), and `remediation` (recheck). Admission fails when the Operations Policy has `patrol.admission=paused`, when the Pack is not `active`, when it already has a `queued`/`running` Run (also enforced by the partial unique index `uq_patrol_runs_active_pack`), when no validated capability hash exists, or when the session quota is exhausted.
 
 Admission copies the Pack into an immutable `pack_snapshot` (config, MCP server id, capability hash, enabled tools, owner/team). `PatrolExecutionActivityHandler` loads the snapshot, collects, and calls `finalize_run`, which:
 
 - rejects a capability hash that differs from the snapshot (`collectorCapabilityMismatch`);
-- evaluates every configured check (a missing enabled result is `error`/`RESULT_MISSING`; a non-`ok` probe is `error` with the Collector's error code; missing or unverified required evidence is `error`/`EVIDENCE_INCOMPLETE`); disabled checks are `skipped`;
+- evaluates every configured check (a missing enabled result is `error`/`RESULT_MISSING`; a non-`ok` probe is `error` with the Collector's error code, `PROBE_FAILED` when it has none, or `COLLECTOR_CALL_FAILED` when the MCP call itself failed; missing or unverified required evidence is `error`/`EVIDENCE_INCOMPLETE`); these errors always have `warning` severity, assertion failures use `warn`→`warning` or `fail`→`severity_on_fail`; disabled checks are `skipped`;
 - writes `patrol_check_results`, upserts Findings, settles a linked remediation if this is a recheck, computes counts and `evidence_completeness` (share of non-skipped checks with complete evidence), completes the Session and queues the terminal notification, all in one transaction;
 - afterwards renders the report into a `doc` artifact named `patrol-{run_id}.md` (headings are in Chinese) and records metrics. An output failure is stored in `summary.output_error` and never changes the verdict.
 
@@ -105,7 +105,7 @@ A Finding fingerprint is `sha256` of `[pack_id, check_id, target_ref, "", first 
 
 ## Evidence package
 
-`GET /api/patrol-runs/{id}/evidence` (`PatrolEvidenceService.build_package`) starts from the Run Session's evidence package, drops its manifest and signatures, and adds `patrol/run.json`, `patrol/pack-snapshot.json`, `patrol/check-results.json`, `patrol/findings.json`, `patrol/report.md` and `patrol/evidence-index.json`. `manifest.json` carries `schema_version`, Run and Session ids, `generated_at`, the SHA-256 of every member (including `signing-keys.json`) and `signing_key_id`. `signatures.json` holds an Ed25519 signature from the active `evidence_signing_keys` key when one is configured, plus an HMAC-SHA256 over the exact manifest bytes keyed by `AUDIT_SIGNING_KEY`; `chain-signature.txt` repeats the HMAC. Each download writes a `patrol_evidence_downloaded` audit row with the manifest digest. See [security](security.md) for the signing key ring.
+`GET /api/patrol-runs/{id}/evidence` (`PatrolEvidenceService.build_package`) starts from the Run Session's evidence package, drops its manifest and signatures, and adds `patrol/run.json`, `patrol/pack-snapshot.json`, `patrol/check-results.json`, `patrol/findings.json`, `patrol/report.md` and `patrol/evidence-index.json`. `manifest.json` carries `schema_version`, Run and Session ids, `generated_at`, the SHA-256 of every member (including `signing-keys.json`) and `signing_key_id`. `signatures.json` holds an Ed25519 signature from the active `evidence_signing_keys` key (generated by the API on first start unless preset), plus an HMAC-SHA256 over the exact manifest bytes keyed by `AUDIT_SIGNING_KEY`; `chain-signature.txt` repeats the HMAC. Each download writes a `patrol_evidence_downloaded` audit row with the manifest digest. See [security](security.md) for the signing key ring.
 
 ## Remediation
 
@@ -119,7 +119,7 @@ A Finding fingerprint is `sha256` of `[pack_id, check_id, target_ref, "", first 
 - a check whose probe tool starts with `k8s_`; all other probes have no actions;
 - `params` within the whitelist: `restart_workload` and `rollback_workload` take none, `scale_workload` requires a positive integer `replicas`;
 - a `namespace` in the probe args and a workload from the request override or the probe's `workload` argument (kind from the probe's `kind` argument, default `Deployment`);
-- an enabled MCP server named exactly `ops-actuator` with global visibility (looked up with `get_by_name` and no workspace scope), whose capability manifest has `schema_version` 2, the Pack's `target_ref`, and an `effect_contract` with `execute`, `resolve=get_operation`, `target_identity=get_target`;
+- an enabled MCP server named exactly `ops-actuator` with global visibility (looked up with `get_by_name` and no workspace scope) that returns a non-empty `overall_capability_hash` and whose capability manifest has `schema_version` 2, the Pack's `target_ref`, an `effect_contract` (`version` 2, `execute`, `resolve=get_operation`, `target_identity=get_target`), and the requested action plus `get_operation`/`get_target` in `enabled_tools`;
 - a `get_target` answer that matches the namespace, workload, kind and `target_ref` and returns the current UID.
 
 The service then freezes the operation identity: `idempotency_key = rem:{id}`, `actuator_operation_id = id`, the Actuator capability hash, target UID and `actuator_payload_digest` (SHA-256 of `action, target_ref, namespace, workload, kind, target_uid, parameters`). If the Operations Policy has `patrol.remediation=disabled` the proposal is refused. The remediation is evaluated by the policy engine (see [governance](governance.md)) as the proposing user in the proposing workspace; `deny` refuses it. A read-only `plan_operation` call produces a plan (`before_snapshot`, `planned_patch`, `impact_summary`, `plan_digest` over action, target, capability hash, baseline `uid/generation/replicas/template_sha256` and patch); when the plan is unavailable and the tier is T2 under `require_preview`, the proposal is refused with `PREVIEW_REQUIRED`. Finally a Session and a `remediation` Run (parent and correlation = the Patrol execution Run) are admitted with the frozen verdict and plan in its digest-bound input.
@@ -130,7 +130,7 @@ The service then freezes the operation identity: `idempotency_key = rem:{id}`, `
 
 ### Execution
 
-Before the first send, `RemediationActivityHandler` checks, in order: `patrol.remediation` is `enabled` (`propose_only` allows proposals but not execution); no kill-switch entry matches the remediation Run or the Patrol execution Run; a second policy evaluation equals the recorded verdict (otherwise `POLICY_DRIFT`); the approved plan is recomputed and unchanged (a changed plan raises `TOOL_PREVIEW_CHANGED` with a new card for re-approval, bounded by the preview change limit); the write arguments contain no credential-shaped values (`CREDENTIAL_LEAK_BLOCKED`). `PatrolRemediationService.execute` then recomputes the parameter hash (`PARAMS_TAMPERED`), requires the live Actuator capability hash to equal the baseline (`CAPABILITY_DRIFT`), claims the proposal `proposed → executing` under a row lock, and sends exactly one write through the kernel effect store with `provider_identity=ops-actuator`.
+The Activity is not idempotent: once the operation was claimed or left the effect journal's `prepared` state, a re-run goes straight to recovery. Before the first send, `RemediationActivityHandler` checks, in order: `patrol.remediation` is `enabled` (`propose_only` allows proposals but not execution); no kill-switch entry matches the remediation Run or the Patrol execution Run; a second policy evaluation equals the recorded verdict (otherwise `POLICY_DRIFT`); the approved plan is recomputed and unchanged (a changed plan raises `TOOL_PREVIEW_CHANGED` with a new card for re-approval, bounded by the preview change limit; a recompute that fails is the retryable `TOOL_PREPARATION_FAILED`, never drift); the write arguments contain no credential-shaped values (`CREDENTIAL_LEAK_BLOCKED`). `PatrolRemediationService.execute` then recomputes the parameter hash (`PARAMS_TAMPERED`), requires the live Actuator capability hash to equal the baseline (`CAPABILITY_DRIFT`), claims the proposal `proposed → executing` under a row lock, and sends exactly one write through the kernel effect store with `provider_identity=ops-actuator`.
 
 The Actuator response is accepted only as a bound receipt: the envelope and receipt must repeat the operation id, payload digest, key digest, target and action, and the referenced `actuator://operations/{id}/receipts/{rev}` evidence must hash to the receipt and be unexpired. Outcomes:
 
@@ -139,14 +139,14 @@ The Actuator response is accepted only as a bound receipt: the envelope and rece
 | `proposed` | Waiting for approval |
 | `executing` | Send claimed |
 | `executed` | Receipt `applied` with after-observation; recheck pending |
-| `unknown` | Outcome not proven (lost response, invalid receipt, session ended mid-call, contradictory evidence `ACTUATOR_EVIDENCE_CONFLICT`); only `get_operation` may resolve it, never a second write |
+| `unknown` | Outcome not proven (`ACTUATOR_OUTCOME_UNKNOWN` lost response, `ACTUATOR_RECEIPT_INVALID`, `ACTUATOR_RESOLVE_UNAVAILABLE`, `ACTUATOR_RESULT_MATERIAL_MISSING` applied without after-observation, contradictory evidence `ACTUATOR_EVIDENCE_CONFLICT`); only `get_operation` may resolve it, issued by the kernel effect reconciler (lane `execution-effects`), never a second write |
 | `verified` | Recheck passed; the original Finding is `resolved` by `system:remediation` |
-| `failed` | Receipt `not_applied`, rejected before send, or recheck failed/aborted |
-| `cancelled` | Session ended before the send |
+| `failed` | Receipt `not_applied`, rejected before send (`PARAMS_TAMPERED`, `CAPABILITY_DRIFT`, `CREDENTIAL_LEAK_BLOCKED`, ...), the remediation Run terminated while `executing`, or recheck failed/aborted |
+| `cancelled` | The remediation Run ended while still `proposed` (approval rejected or expired, Run cancelled); the projector writes it, with `not_sent` for a declined approval |
 
 ### Recheck
 
-On `executed`, `_ensure_recheck` admits a Patrol Run with `trigger_type=remediation` and idempotency key `recheck:{remediation_id}`, using the original Run's `pack_snapshot` and capability hash (Pack edits cannot change the question). Dispatch retries up to 5 times with backoff `30 × 2^(n-1)` seconds; the kernel worker `patrol-recheck` (`reconcile_rechecks`) recovers stranded rechecks, and `POST /api/patrol-remediations/{id}/retry-recheck` forces one. Settlement compares only the remediated check: `pass` → `verified`; otherwise `failed` with `recheck_failed`, `recheck_definition_mismatch`, `recheck_result_missing`, or `recheck_aborted` when the recheck Run fails or is cancelled.
+On `executed`, `_ensure_recheck` admits a Patrol Run with `trigger_type=remediation` and idempotency key `recheck:{remediation_id}`, using the original Run's `pack_snapshot` and capability hash (Pack edits cannot change the question). Dispatch retries up to 5 times with backoff `30 × 2^(n-1)` seconds (a failed dispatch records `recheck_dispatch_failed`); the kernel lane `patrol-recheck` (`reconcile_rechecks`) dispatches stranded rechecks and settles rechecks the projector ended, and `POST /api/patrol-remediations/{id}/retry-recheck` resets the counter and forces one. Settlement compares only the remediated check: `pass` → `verified`; otherwise `failed` with `recheck_failed`, `recheck_definition_mismatch`, `recheck_result_missing`, or `recheck_aborted` when the recheck Run fails or is cancelled.
 
 ## Ops Actuator contract
 
@@ -162,7 +162,7 @@ The Actuator (`ops-actuator/`) exposes `get_capabilities`, `get_target`, `get_op
 
 ## Retention
 
-`PatrolRetentionService.cleanup` runs from the scheduler loop under the `PATROL_RETENTION_LEASE_KEY` lease and reads `patrol_retention` from the active Operations Policy:
+`PatrolRetentionService.cleanup` runs from the execution kernel's scheduler loop under the `PATROL_RETENTION_LEASE_KEY` lease and reads `patrol_retention` from the active Operations Policy:
 
 | Key | Default | Range | Effect |
 | --- | --- | --- | --- |
@@ -213,7 +213,9 @@ All routes are under `/api` and require an authenticated workspace context; muta
 | `opencitadel_patrol_collector_errors_total` | `code` |
 | `governance_remediation_transitions_total` | `to_status` |
 
-Audit actions include `patrol_pack_*`, `patrol_run_triggered`, `patrol_run_finalized`, `patrol_finding_decided`, `patrol_evidence_downloaded`, `patrol_remediation_proposed`, `patrol_remediation_policy_denied`, `patrol_remediation_executing`, `patrol_remediation_operation_observed`, `patrol_remediation_rejected_before_send` and `patrol_remediation_recheck_*`. See [observability](../operations/observability.md).
+The `opencitadel_patrol_*` metrics are recorded when a Run is finalized; Runs that the projector marks `failed` or `cancelled` are not counted.
+
+Audit actions include `patrol_pack_*`, `patrol_run_triggered`, `patrol_result_submitted`, `patrol_run_finalized`, `patrol_run_cancelled`, `patrol_run_review_started`, `patrol_finding_decided`, `patrol_evidence_downloaded`, `patrol_remediation_proposed`, `patrol_remediation_policy_denied`, `patrol_remediation_executing`, `patrol_remediation_operation_observed`, `patrol_remediation_rejected_before_send` and `patrol_remediation_recheck_*`. See [observability](../operations/observability.md).
 
 ## Related
 

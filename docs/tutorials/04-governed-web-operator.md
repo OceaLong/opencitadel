@@ -62,8 +62,10 @@ in `.env`:
 SANDBOX_CHROME_ARGS="--proxy-server=http://opencitadel-sandbox-egress:3128 --proxy-bypass-list=ops-console"
 ```
 
-Then re-run `bash scripts/quickstart.sh --demo` so `opencitadel-api` and
-`opencitadel-execution-kernel` pick it up. The seed is idempotent. Do not add
+Then re-run `bash scripts/quickstart.sh --demo` so `opencitadel-sandbox-broker`
+(which creates the sandbox containers), `opencitadel-api` and
+`opencitadel-execution-kernel` are recreated with it; sandboxes created before
+the change keep the old flags, so start a new session. The seed is idempotent. Do not add
 bypass entries for real internal systems without a security review; see
 [Security](../architecture/security.md).
 
@@ -108,8 +110,8 @@ Browser tools have two policies (`api/app/domain/services/tools/browser.py`):
 
 | Tools | Policy | Effect | Baseline tier |
 |---|---|---|---|
-| `browser_view`, `browser_screenshot` | `WEB_READ` | read_only | T0, runs without approval |
-| `browser_navigate`, `browser_restart`, `browser_click`, `browser_input`, `browser_press_key`, `browser_select_option`, scrolling, console tools | `INTERACTIVE_BROWSER` | interactive | T1, one approval per invocation |
+| `browser_view`, `browser_screenshot`, `browser_console_view` | `WEB_READ` | read_only | T0, runs without approval |
+| `browser_navigate`, `browser_restart`, `browser_click`, `browser_input`, `browser_move_mouse`, `browser_press_key`, `browser_select_option`, `browser_scroll_up` / `browser_scroll_down`, `browser_console_exec` | `INTERACTIVE_BROWSER` | interactive | T1, one approval per invocation |
 
 With the default execution policy (`governance.tiers = "baseline"`), every
 call that is not read-only (or kernel state) needs one approval. When the Run

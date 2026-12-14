@@ -60,7 +60,7 @@ bash scripts/quickstart.sh --demo
 docker compose stop ops-console
 ```
 
-再点一次 **立即运行**。`demo-console-health` 这次失败：TCP 连接被拒，Collector 仍返回 `status=ok` 且 `data.healthy=false`，服务端断言 `$.healthy eq true` 据此判为 `fail`，严重度 `critical`。Run 结束为 `completed_with_findings`，出现一个 open 的 Finding。
+再点一次 **立即运行**。`demo-console-health` 这次失败：TCP 连接被拒，Collector 仍返回 `status=ok` 且 `data.healthy=false`，服务端断言 `$.healthy eq true` 据此判为 `fail`，严重度取该检查的 `severity_on_fail`（种子中为 `warning`）。Run 结束为 `completed_with_findings`，出现一个 open 的 Finding。
 
 用 **确认**、**已处理** 或 **误报** 处置该 Finding（误报必须填写原因）。问题未修复时再次运行，会刷新同一个 Finding（`occurrence_count` 增加），而不是新开一个。
 
@@ -68,7 +68,7 @@ docker compose stop ops-console
 docker compose start ops-console
 ```
 
-对已停止的 HTTP 端点做检查表现不同：探针返回 `unavailable`，断言被跳过，检查记为 `error` 并带 Collector 错误码。两者都会生成 Finding，但只有 `fail` 体现 Pack 自己的阈值和严重度。
+对已停止的 HTTP 端点做检查表现不同：探针返回 `unavailable`，断言被跳过，检查记为 `error` 并带 Collector 错误码，严重度固定为 `warning`。两者都会生成 Finding，但只有 `fail` 体现 Pack 自己的阈值和严重度。
 
 ### 6. 自建 Pack 并开启定时
 
@@ -122,11 +122,11 @@ env:
 3. 填写 workload 名称（`opencitadel-ui`）；基线探针本身不带 workload 名。
 4. 查看影响说明和回滚方案，勾选确认后提交。
 
-API 会检查 Actuator 能力清单、用 `get_target` 解析目标 UID、让 `plan_operation` 给出只读计划、评估策略等级，并准入一个 `remediation` Run。修复状态为 `proposed`。
+API 会检查 Actuator 能力清单、用 `get_target` 解析目标 UID、检查 `patrol.remediation`、评估策略等级、让 `plan_operation` 给出只读计划，并准入一个 `remediation` Run。修复状态为 `proposed`。
 
 ### 4. 审批
 
-点 **查看审批会话**，或打开审批收件箱（`/approvals`）。T1/T2 审批会显示计划卡片：计划摘要、目标与 UID、影响和补丁。批准即可。（T0 无需审批；T3 直接拒绝；审批被拒时 Run 结束，Actuator 不会被调用。）
+点 **查看审批会话**，或打开审批收件箱（`/approvals`）。T1/T2 审批会显示计划卡片：计划摘要、目标与 UID、影响和补丁。批准即可。（T0 无需审批；T3 直接拒绝；审批被拒或过期时 Run 结束，Actuator 不会被调用，修复变为 `cancelled`。）
 
 发送前，Activity 会再次检查修复模式、kill switch 和策略裁决，并重算计划；如果审批后 workload 已变化，会请你重新审批新计划。随后只发送一次 `restart_workload`，携带 `rem:{id}`、operation id、payload digest 和目标 UID。
 
@@ -143,11 +143,11 @@ API 会检查 Actuator 能力清单、用 `get_target` 解析目标 UID、让 `p
 
 ## 第 3 部分：在一次性 kind 集群上预演
 
-`scripts/run-patrol-fixtures.sh`（即 `make test-patrol-fixtures`）是仅限本地的检查，不在 CI 中运行。它需要 Docker、kind、kubectl、jq 和 uv，会自建 `kind-opencitadel-patrol-*` 集群，逐个应用 `demo/patrol/fixtures/` 中的故障，通过真实 Collector 适配器观测 Kubernetes 类用例，每个用例后重置基线，并把得分写入 `tmp/patrol-fixture-score.json`。
+`scripts/run-patrol-fixtures.sh`（即 `make test-patrol-fixtures`）是仅限本地的检查，不在 CI 中运行。它需要 Docker、kind、kubectl、jq 和 uv，会自建 `kind-opencitadel-patrol-*` 集群（或复用 `PATROL_DEMO_CONTEXT` 指定的集群），先断言 Collector 只读、Actuator 写权限范围，再逐个应用 `demo/patrol/fixtures/` 中的故障，通过真实 Collector 适配器观测 Kubernetes 类用例（01–09、20），每个用例后重置基线，然后跑 Collector 黄金夹具测试和 API 巡检集成测试，并把得分写入 `tmp/patrol-fixture-score.json`。结束时删除集群，除非设置 `PATROL_KEEP_DEMO_CLUSTER=true`。
 
 ```bash
 make test-patrol-fixtures
 PATROL_RUN_REMEDIATION_FIXTURE=true ./scripts/run-patrol-fixtures.sh   # 追加夹具 21：经真实 Actuator 重启
 ```
 
-夹具 21 把 Kustomize 版 Actuator 部署进 kind 集群，通过带认证的 Actuator 重启一个 CrashLoop 的 Deployment，检查幂等重放，修好工作负载后确认恢复。它验证的是适配器和权限边界，不是平台的审批链。详见 [demo/patrol](../../demo/patrol/README.zh-CN.md)。
+夹具 21 构建并把 Kustomize 版 Actuator 部署进 kind 集群，通过带认证的 Actuator 重启一个 CrashLoop 的 Deployment（`scripts/drive_remediation_fixture.py`），检查幂等重放，修好工作负载后确认恢复；之后脚本还会跑 Actuator 的操作恢复集成测试。它验证的是适配器和权限边界，不是平台的审批链。详见 [demo/patrol](../../demo/patrol/README.zh-CN.md)。

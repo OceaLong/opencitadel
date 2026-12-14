@@ -41,10 +41,11 @@ no cron library dependency on purpose.
 1. Returns without action when the Operations Policy `scheduler.enabled` is false
    (checked again just before admission).
 2. Patrol jobs delegate to `PatrolRunService.trigger_pack` with idempotency key
-   `schedule:<job>:<firing>` (see [ops patrol](ops-patrol.md)).
+   `schedule:<job>:<firing>`; it admits the Automation Run (`scheduled:<job>:<firing>`)
+   whose child is the Patrol Run (see [ops patrol](ops-patrol.md)).
 3. Generic jobs lock the job row (`FOR UPDATE`). A firing with the same `fired_at` that
-   already has a session returns that session; a job whose summary is still `running`
-   is skipped.
+   already has a session returns that session; a disabled job is skipped, and a job whose
+   summary is still `running` is skipped (its current session is returned).
 4. Session quota is checked inside the same transaction; a bound knowledge base is
    validated by `ResourceGuardService` and its current published version is bound to the
    new session (see [knowledge base](knowledge-base.md)).
@@ -72,7 +73,8 @@ If admission raises before a Run exists, `record_trigger_failure` stores
   (default 600 s): the same body in the same window returns the earlier session with
   `duplicate: true`.
 - Responses: `401` for a missing or wrong signature, `404` for an unknown or disabled
-  job, otherwise `{"session_id", "duplicate"}`.
+  job (or when no session was admitted, for example with `scheduler.enabled=false`),
+  otherwise `{"session_id", "duplicate"}`.
 
 ### Status reconciliation
 
@@ -119,18 +121,22 @@ Redis is unavailable, no replica becomes leader and scheduling pauses until it r
 `RECYCLE_BIN_RETENTION_DAYS` (default 30; `0` disables automatic purge). Each purge writes
 a `recycle_bin.auto_purge` audit record.
 
-Other maintenance (notification delivery, artifact provenance, execution usage,
-exports, recovery) runs in separate supervised lanes (`run_maintenance_loop`, every 5 s)
-so a slow lane never delays scheduling.
+Other maintenance runs in separate supervised lanes (`run_maintenance_loop`, every 5 s)
+so a slow lane never delays scheduling: `notification-delivery`, `artifact-provenance`,
+`execution-usage`, `execution-export` and its cleanup, `execution-recovery`,
+`execution-effects`, `execution-definitions`, `comparison-artifact-diff`,
+`patrol-recheck`, `execution-object-retention` and `execution-view-cache`.
 
 ## Notifications
 
 `NotificationService` (`api/app/application/services/notification_service.py`) has two
 outputs:
 
-- **Inbox** rows in `notifications` (types such as `job_started`, `job_complete`,
-  `job_failed`, `job_cancelled`, `approval_waiting`, `approval_expired`,
-  `approval_escalated`, `clarification_waiting`, `artifact_final`, `patrol_complete`),
+- **Inbox** rows in `notifications` (`NotificationType`: `job_started`,
+  `job_complete`, `job_failed`, `job_cancelled`, `execution_blocked`,
+  `approval_waiting`, `approval_expired`, `approval_expired_declined`,
+  `approval_expired_extended`, `approval_escalated`, `clarification_waiting`,
+  `clarification_expired`, `artifact_final`, `patrol_complete`),
   readable through `GET /api/notifications` and the SSE stream
   `GET /api/notifications/stream`.
 - **Deliveries** in `notification_deliveries`, one per channel, with an id derived from
@@ -142,7 +148,7 @@ timeout):
 
 | Channel | Transport |
 | --- | --- |
-| `webhook` | HTTPS POST of `{message, user_id, delivery_id}`; `Idempotency-Key` header; `X-OpenCitadel-Signature: sha256=<hmac>` when the channel has a secret. URL must be HTTP(S) without credentials. |
+| `webhook` | HTTP(S) POST of `{message, user_id, delivery_id}` through the SSRF-safe client (15 s timeout); `Idempotency-Key` header; `X-OpenCitadel-Signature: sha256=<hmac>` when the channel has a secret. URL must be HTTP(S) without credentials. |
 | `email` | SMTP via `SMTP_HOST` and related settings; unavailable when `SMTP_HOST` is empty. |
 | `mcp` | Calls the configured tool of an MCP integration (`server_id`, `tool_name`, `message_arg`, optional `idempotency_arg`). |
 

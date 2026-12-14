@@ -162,6 +162,8 @@ Token 和金额上限来自 batch 的预算命名空间。每次物理发送（�
 fallback）在 I/O 之前按预算清单里经代码评审的上限做预留（`evaluation_budget_reservations`，
 见 [budget-inventory.md](../../deploy/evaluation/budget-inventory.md)）。未知用量保持未知并
 继续占着预留；结果不确定时禁止不安全的重试、打分和归档。
+被测 Run 委派出的子 Run 也向同一个 batch 预留，其发送计入该结果的被测用量
+（迁移 `0070delegated_usage_summary`）。
 
 ## Suite bundle
 
@@ -217,7 +219,10 @@ Judge cassette 时报 `judge_recording_missing`。
 报告（`tmp/eval-gate/summary.md`、`tmp/eval-gate/junit.xml`）只包含规则 id、维度名、分数、
 计数和原因码。CI 的 "Evaluation gate" job 直接调用 CLI（make 会把所有失败统一成自己的
 退出码 2），先跑默认阈值，再在第二个数据库上跑 `eval-gate.demo-fail.yaml` 并要求退出码为 1。
-内置 bundle 的用例和重录步骤见
+内置 bundle 用
+`ENV=test python -m app.eval_gate record --provider http://127.0.0.1:18080 --out <dir> [--judge]`
+重建（`api/app/eval_gate_record.py`）：只对确定性的验收 provider（回环地址）录制，`--judge`
+还会为每个被测输出录一份 Judge cassette。bundle 的用例和重录步骤见
 [`api/evaluation_gate/README.md`](../../api/evaluation_gate/README.md)。
 
 ## 参考
@@ -226,7 +231,7 @@ Judge cassette 时报 `judge_recording_missing`。
 
 | 范围 | 路由 | 文件 |
 | --- | --- | --- |
-| 数据集 | `GET/POST /datasets`、`GET /datasets/{id}`、`PATCH /datasets/{id}/cases/{case_key}`、`POST /datasets/{id}/imports/validate`、`POST /datasets/{id}/imports/{import_id}/apply`、`POST /datasets/{id}/from-run[/preview]`、`POST /datasets/{id}/publish`、`GET /datasets/{id}/versions`、`GET /dataset-versions/{id}` | `evaluation_dataset_routes.py` |
+| 数据集 | `GET/POST /datasets`、`GET /datasets/{id}`、`PATCH /datasets/{id}/cases/{case_key}`、`POST /datasets/{id}/imports/validate`、`POST /datasets/{id}/imports/{import_id}/apply`、`POST /datasets/{id}/from-run[/preview]`、`POST /datasets/{id}/publish`、`GET /datasets/{id}/versions`、`GET /dataset-versions/{id}`、`POST /dataset-versions/{id}/analysis-certification` | `evaluation_dataset_routes.py` |
 | 配置、rubric、suite | `GET/POST /{configs|rubrics|suites}`、`GET/PATCH/DELETE /{collection}/{id}`、`POST /{collection}/{id}/publish`、`GET /{collection}/versions[/{id}]`、`GET /config-options/tools`、`POST /batches/preflight`、bundle 导出/导入 | `evaluation_configuration_routes.py` |
 | Batch | `POST /batches`、`GET /batches`、`GET /batches/{id}`、`/results`、`/environments`、`/summary`、`/pairwise`、`/events/stream`（SSE）、`POST /batches/{id}/commands/{cancel|retry-failed}` | `evaluation_batch_routes.py`、`evaluation_summary_routes.py` |
 | 录制 | `GET/POST /recordings`、`GET /recordings/sources/{run_id}`、`GET /recordings/{job_id}[/result]`、`POST /recordings/{job_id}/rerecord` | `evaluation_recording_routes.py` |
@@ -257,7 +262,8 @@ Judge cassette 时报 `judge_recording_missing`。
 
 ### 数据表
 
-迁移 `api/alembic/versions/0005`–`0015`、`0030`、`0049`、`0052`。主要分组：
+迁移 `api/alembic/versions/0005`–`0015`、`0030`、`0049`、`0050`（模型发送与结算上的回放
+标记）、`0052` 和 `0070`（汇总计入委派子 Run 用量）。主要分组：
 数据集（`evaluation_datasets`、`evaluation_case_revisions`、`evaluation_dataset_versions`），
 定义（`evaluation_config_versions`、`evaluation_rubric_versions`、`evaluation_suite_versions`），
 batch（`evaluation_batches`、`evaluation_batch_results`、`evaluation_batch_attempts`、
@@ -267,7 +273,8 @@ batch（`evaluation_batches`、`evaluation_batch_results`、`evaluation_batch_at
 `evaluation_environment_operations`），预算与容量（`evaluation_budget_namespaces`、
 `evaluation_budget_reservations`、`evaluation_execution_pools`、
 `evaluation_physical_policy_versions`），打分（`evaluation_scores`、`evaluation_score_heads`、
-`evaluation_judge_intents`、`evaluation_pairwise_results`、`evaluation_review_*`），以及
+`evaluation_judge_intents`、`evaluation_judge_invalidations`、`evaluation_pairwise_results`、
+`evaluation_review_*`），以及
 `evaluation_summary_snapshots`、`evaluation_resource_archives`。
 
 ## 运维说明

@@ -53,8 +53,8 @@ OpenCitadel 地址以 quickstart 打印为准（默认 `http://localhost:8088`�
 SANDBOX_CHROME_ARGS="--proxy-server=http://opencitadel-sandbox-egress:3128 --proxy-bypass-list=ops-console"
 ```
 
-然后重新执行 `bash scripts/quickstart.sh --demo`，让 `opencitadel-api` 和
-`opencitadel-execution-kernel` 重建生效；seed 是幂等的。真实内网系统不要未经安全评审就加
+然后重新执行 `bash scripts/quickstart.sh --demo`，让 `opencitadel-sandbox-broker`（负责创建沙箱容器）、
+`opencitadel-api` 和 `opencitadel-execution-kernel` 重建生效；改动前已创建的沙箱仍用旧参数，需新开会话。seed 是幂等的。真实内网系统不要未经安全评审就加
 bypass，参见 [安全](../architecture/security.md)。
 
 运维策略里的 `egress_proxy.mode`（设置 → Runtime policy）改变不了这一点：`denylist`（默认）
@@ -92,8 +92,8 @@ Skill 弹出；其他 Skill 启动时没有主机边界，除非通过 API 或�
 
 | 工具 | 策略 | effect | 基线档位 |
 |---|---|---|---|
-| `browser_view`、`browser_screenshot` | `WEB_READ` | read_only | T0，无需审批直接执行 |
-| `browser_navigate`、`browser_restart`、`browser_click`、`browser_input`、`browser_press_key`、`browser_select_option`、滚动、console 类工具 | `INTERACTIVE_BROWSER` | interactive | T1，每次调用一次审批 |
+| `browser_view`、`browser_screenshot`、`browser_console_view` | `WEB_READ` | read_only | T0，无需审批直接执行 |
+| `browser_navigate`、`browser_restart`、`browser_click`、`browser_input`、`browser_move_mouse`、`browser_press_key`、`browser_select_option`、`browser_scroll_up` / `browser_scroll_down`、`browser_console_exec` | `INTERACTIVE_BROWSER` | interactive | T1，每次调用一次审批 |
 
 默认执行策略（`governance.tiers = "baseline"`）下，凡不是只读（或内核状态）的调用都需要一次审批。
 Run 请求审批时，会话里出现审批卡片，展示冻结的工具名、参数和风险信息：

@@ -102,7 +102,7 @@ chat and authorizes nothing else; the next interactive call asks again.
 
 | What | Where |
 |---|---|
-| Governance trends | **Admin → Governance** (`/admin/governance`): governance events by day, approval outcomes, Ops Patrol trend, remediation outcomes |
+| Governance trends | **Admin → Governance** (`/admin/governance`): pending approvals, audit chain status, governance events by day, approval outcomes, Ops Patrol trend, remediation outcomes |
 | Audit hash chain | **Admin → Audit log** (`/admin/audit`) → **Verify chain** |
 | Session timelines | **Admin → Evidence center** (`/admin/compliance`) → open the Web Operator session → Run, approval and Activity timelines; **Verify chain** checks the execution chain |
 | Signed package | Evidence center → **Download ZIP**; `manifest.json` lists each member's SHA-256, signatures are in `signatures.json` and `chain-signature.txt` |

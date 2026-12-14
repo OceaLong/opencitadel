@@ -24,7 +24,7 @@ Most are wrapped by `make` targets.
 | [`seed_execution_visualization.py`](seed_execution_visualization.py) | | Deterministic capacity fixture construction used by the capacity tooling |
 | [`execution_capacity/`](execution_capacity/) | `make test-capacity` | Capacity source, live load and reference-evidence tooling with its own tests |
 | [`check-docs.sh`](check-docs.sh) | | Documentation checks used by CI: bilingual pairs and size parity, index coverage, link resolution, diagram references, banned terms, env-template consistency |
-| [`tests/`](tests/) | | Unit tests for backup tooling, quickstart, Nginx rendering and the evidence verifier, plus live-stack checks `egress_allowlist_check.sh` and `mcp_runner_compose_check.sh` |
+| [`tests/`](tests/) | | Unit tests for backup tooling, quickstart, Nginx rendering and the evidence verifier (CI: `cd api && uv run python -m unittest discover -s ../scripts/tests`), plus live-stack checks `egress_allowlist_check.sh` and `mcp_runner_compose_check.sh` |
 
 ## Quickstart and configuration
 
@@ -87,10 +87,14 @@ shared cluster. See [Ops Patrol fault lab](../demo/patrol/README.md).
 ./scripts/check-docs.sh
 ```
 
-Run before changing docs. It requires every doc under `docs/` and every module
-README to exist as an English/Chinese pair, links in `docs/README.md` to every
-doc, resolvable relative links and images, PNG-only diagrams that are all
-referenced, and no removed terms.
+Run after changing docs; CI runs it in the "Documentation checks" job. It
+requires every doc under `docs/architecture`, `docs/operations` and
+`docs/tutorials` and every listed module README to exist as an English/Chinese
+pair (Chinese docs under `docs/` at least 60% of the English line count), links
+in `docs/README.md` / `docs/README.zh-CN.md` to every doc of that language,
+resolvable relative links and images, PNG-only diagrams that are all
+referenced, no removed terms, and consistent `.env.example` / `.env.e2e` /
+configuration reference.
 
 ## Related
 

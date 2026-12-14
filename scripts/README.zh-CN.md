@@ -23,7 +23,7 @@
 | [`seed_execution_visualization.py`](seed_execution_visualization.py) | | 容量工具使用的确定性容量夹具构建 |
 | [`execution_capacity/`](execution_capacity/) | `make test-capacity` | 容量来源、实时负载与参考机证据工具，自带测试 |
 | [`check-docs.sh`](check-docs.sh) | | CI 使用的文档检查：中英文成对与篇幅比例、索引覆盖、链接可达、图片引用、禁用术语、环境模板一致性 |
-| [`tests/`](tests/) | | 备份工具、quickstart、Nginx 渲染与证据校验器的单元测试，以及在运行中栈上执行的 `egress_allowlist_check.sh`、`mcp_runner_compose_check.sh` |
+| [`tests/`](tests/) | | 备份工具、quickstart、Nginx 渲染与证据校验器的单元测试（CI：`cd api && uv run python -m unittest discover -s ../scripts/tests`），以及在运行中栈上执行的 `egress_allowlist_check.sh`、`mcp_runner_compose_check.sh` |
 
 ## Quickstart 与配置
 
@@ -80,9 +80,11 @@ make test-patrol-fixtures
 ./scripts/check-docs.sh
 ```
 
-修改文档前运行。它要求 `docs/` 下每篇文档和每个模块 README 都有中英文成对版本、
-`docs/README.md` 链接到所有文档、相对链接与图片可达、图示只有 PNG 且都被引用，并且不出现
-已移除的术语。
+修改文档后运行；CI 的 "Documentation checks" job 也会执行。它要求
+`docs/architecture`、`docs/operations`、`docs/tutorials` 下每篇文档和清单内每个模块 README
+都有中英文成对版本（`docs/` 下中文行数不少于英文的 60%）、`docs/README.md` /
+`docs/README.zh-CN.md` 链接到对应语言的所有文档、相对链接与图片可达、图示只有 PNG 且都被引用、
+不出现已移除的术语，并且 `.env.example` / `.env.e2e` / 配置参考保持一致。
 
 ## 相关文档
 

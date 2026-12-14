@@ -36,10 +36,11 @@
 `ScheduledJobService.trigger_job`（`api/app/application/services/scheduled_job_service.py`）：
 
 1. Operations Policy 中 `scheduler.enabled` 为 false 时直接返回（准入前会再检查一次）。
-2. 巡检任务委托给 `PatrolRunService.trigger_pack`，幂等键为 `schedule:<job>:<firing>`
+2. 巡检任务委托给 `PatrolRunService.trigger_pack`，幂等键为 `schedule:<job>:<firing>`；
+   它准入 Automation Run（`scheduled:<job>:<firing>`），子 Run 为 Patrol Run
    （见[运维巡检](ops-patrol.zh-CN.md)）。
-3. 普通任务对任务行加锁（`FOR UPDATE`）。同一 `fired_at` 已有会话时直接返回该会话；摘要仍为
-   `running` 的任务本次跳过。
+3. 普通任务对任务行加锁（`FOR UPDATE`）。同一 `fired_at` 已有会话时直接返回该会话；已禁用
+   的任务跳过；摘要仍为 `running` 的任务本次跳过（返回其当前会话）。
 4. 在同一事务内检查会话配额；若绑定了知识库，由 `ResourceGuardService` 校验，并把当前已发布
    版本绑定到新会话（见[知识库](knowledge-base.zh-CN.md)）。
 5. 创建标题为 `[定时] <name>` 的 Agent 会话，推进 `next_run_at`，并以幂等键
@@ -61,8 +62,8 @@
   加密（`v2.<key_id>.<token>`，尽管列名叫 `webhook_secret_hash`）。
 - 在 `scheduler.webhook_idempotency_ttl_seconds`（默认 600 秒）的时间窗内按请求体去重：同一
   窗口内相同请求体返回之前的会话，并带 `duplicate: true`。
-- 响应：签名缺失或错误返回 `401`，任务不存在或已禁用返回 `404`，否则返回
-  `{"session_id", "duplicate"}`。
+- 响应：签名缺失或错误返回 `401`，任务不存在或已禁用（或没有准入会话，例如
+  `scheduler.enabled=false`）返回 `404`，否则返回 `{"session_id", "duplicate"}`。
 
 ### 状态对账
 
@@ -103,16 +104,21 @@ leader tick 的各步骤各自独立处理异常：
 `0` 关闭自动清除）后，按 `RECYCLE_BIN_PURGE_BATCH_SIZE`（默认 100）分批物理清除。每次清除写入
 `recycle_bin.auto_purge` 审计记录。
 
-其他维护任务（通知投递、交付物来源、执行用量、导出、恢复）运行在独立的受监管通道中
-（`run_maintenance_loop`，每 5 秒一次），慢通道不会拖慢调度。
+其他维护任务运行在独立的受监管通道中（`run_maintenance_loop`，每 5 秒一次），慢通道不会
+拖慢调度：`notification-delivery`、`artifact-provenance`、`execution-usage`、
+`execution-export` 及其清理、`execution-recovery`、`execution-effects`、
+`execution-definitions`、`comparison-artifact-diff`、`patrol-recheck`、
+`execution-object-retention` 和 `execution-view-cache`。
 
 ## 通知
 
 `NotificationService`（`api/app/application/services/notification_service.py`）有两类输出：
 
-- **站内信**：写入 `notifications`（类型包括 `job_started`、`job_complete`、`job_failed`、
-  `job_cancelled`、`approval_waiting`、`approval_expired`、`approval_escalated`、
-  `clarification_waiting`、`artifact_final`、`patrol_complete` 等），通过
+- **站内信**：写入 `notifications`（`NotificationType`：`job_started`、`job_complete`、
+  `job_failed`、`job_cancelled`、`execution_blocked`、`approval_waiting`、
+  `approval_expired`、`approval_expired_declined`、`approval_expired_extended`、
+  `approval_escalated`、`clarification_waiting`、`clarification_expired`、
+  `artifact_final`、`patrol_complete`），通过
   `GET /api/notifications` 和 SSE 流 `GET /api/notifications/stream` 读取。
 - **投递**：写入 `notification_deliveries`，每个渠道一条，id 由属主、幂等键和渠道序号派生，
   同一事件重复入队也不会产生重复投递。
@@ -121,7 +127,7 @@ leader tick 的各步骤各自独立处理异常：
 
 | 渠道 | 传输方式 |
 | --- | --- |
-| `webhook` | HTTPS POST `{message, user_id, delivery_id}`；带 `Idempotency-Key` 头；渠道配置了 secret 时带 `X-OpenCitadel-Signature: sha256=<hmac>`。URL 必须是 HTTP(S) 且不含凭证。 |
+| `webhook` | 经 SSRF 安全客户端（15 秒超时）HTTP(S) POST `{message, user_id, delivery_id}`；带 `Idempotency-Key` 头；渠道配置了 secret 时带 `X-OpenCitadel-Signature: sha256=<hmac>`。URL 必须是 HTTP(S) 且不含凭证。 |
 | `email` | 通过 `SMTP_HOST` 等配置走 SMTP；`SMTP_HOST` 为空时不可用。 |
 | `mcp` | 调用某个 MCP 集成上配置的工具（`server_id`、`tool_name`、`message_arg`、可选 `idempotency_arg`）。 |
 

@@ -15,7 +15,7 @@
 生产启用巡检前：
 
 - 迁移已执行，API 和执行内核健康（见[部署](deployment.zh-CN.md)）。
-- 已设置 `AUDIT_SIGNING_KEY` 并按机密管理（证据 HMAC 用它）；可选配置 Ed25519 证据签名密钥（Helm `evidenceSigning`）。
+- 已设置 `AUDIT_SIGNING_KEY` 并按机密管理（证据 HMAC 用它）。Ed25519 证据签名密钥由 API 首次启动时生成；如需预置，只通过 Helm `evidenceSigning`。
 - Collector 与 Actuator 使用不同的 token、ServiceAccount 和 NetworkPolicy。
 - Pack 需要的每个命名空间、workload、Prometheus 查询、HTTP/TLS 探针、备份状态 URL 和依赖都已在 Collector 中登记。
 - 未设置 `PATROL_FIXTURE_REPLAY_ENABLED`（`ENV=production` 时无论如何都会拒绝重放）。
@@ -35,7 +35,7 @@ Compose 服务传入的配置（`docker-compose.yml`）：
 
 | 服务 | 环境变量 | 说明 |
 | --- | --- | --- |
-| Collector | `OPS_COLLECTOR_TARGET_REF`（默认 `opencitadel-local`）、`OPS_COLLECTOR_ALLOWED_NAMESPACES`、`OPS_COLLECTOR_TOKEN`、`OPS_COLLECTOR_HTTP_PROBES`、`OPS_COLLECTOR_DEPENDENCIES` | 默认探针：`primary-endpoint` → `http://opencitadel-api:8000/api/status`，`demo-console` → `http://ops-console:9099/health`；依赖 `primary-dependencies`（postgres:5432）和 `demo-console-tcp`（ops-console:9099）。不挂载 kubeconfig，Kubernetes 探针会失败。加入 `opencitadel-ops-network` 和 `opencitadel-network`。 |
+| Collector | `OPS_COLLECTOR_TARGET_REF`（默认 `opencitadel-local`）、`OPS_COLLECTOR_ALLOWED_NAMESPACES`、`OPS_COLLECTOR_TOKEN`、`OPS_COLLECTOR_HTTP_PROBES`、`OPS_COLLECTOR_DEPENDENCIES` | 默认探针：`primary-endpoint` → `http://opencitadel-api:8000/api/status`，`demo-console` → `http://ops-console:9099/health`；依赖 `primary-dependencies`（`opencitadel-postgres:5432`）和 `demo-console-tcp`（`ops-console:9099`）。不挂载 kubeconfig，Kubernetes 探针会失败。加入 `opencitadel-ops-network` 和 `opencitadel-network`。 |
 | Actuator | `OPS_ACTUATOR_TARGET_REF`、`OPS_ACTUATOR_ALLOWED_NAMESPACES`、`OPS_ACTUATOR_TOKEN` | 无 workload 登记、无 kubeconfig：只能验证传输和认证。只加入 `opencitadel-ops-network`。 |
 
 两者都以 UID 10001 运行，根文件系统只读，丢弃全部 capability，`no-new-privileges`，`/tmp` 为 32 MiB tmpfs，不映射宿主端口。
@@ -65,14 +65,14 @@ Compose 服务传入的配置（`docker-compose.yml`）：
 ```bash
 helm upgrade --install opencitadel deploy/helm/opencitadel \
   --namespace opencitadel --create-namespace \
-  --values values.production.yaml \
+  --set publicUrl=https://citadel.example.com \
   --set opsCollector.enabled=true \
   --set opsCollector.targetRef=cluster-a \
   --set-json 'opsCollector.allowedNamespaces=["opencitadel"]'
 
 # 仅在需要审批修复时：
 helm upgrade opencitadel deploy/helm/opencitadel \
-  --namespace opencitadel --values values.production.yaml \
+  --namespace opencitadel --reuse-values \
   --set opsActuator.enabled=true \
   --set opsActuator.targetRef=cluster-a \
   --set-json 'opsActuator.allowedWorkloads={"opencitadel":{"opencitadel-api":{"kind":"deployment","min_replicas":2,"max_replicas":10}}}'
@@ -155,11 +155,17 @@ Actuator：名字必须恰为 `ops-actuator`，可见性必须为 `global`（修
 
 ## 证据校验
 
-下载的 `patrol-{run_id}.zip` 包含会话证据文件、`patrol/*.json`、`patrol/report.md`、`manifest.json`、`signing-keys.json`、`signatures.json` 和 `chain-signature.txt`。离线校验：
+下载的 `patrol-{run_id}.zip` 包含会话证据文件、`patrol/*.json`、`patrol/report.md`、`manifest.json`、`signing-keys.json`、`signatures.json` 和 `chain-signature.txt`。用与会话证据包相同的工具离线校验：
 
-1. 对 `manifest.json.file_hashes` 中每个成员重算 SHA-256。
-2. 用 `manifest.signing_key_id` 对应的 `AUDIT_SIGNING_KEY` 计算 `HMAC-SHA256(密钥, manifest.json 原始字节)`，与 `chain-signature.txt` / `signatures.json` 比对。
-3. 若 `signatures.json` 含 Ed25519 签名，用 `signing-keys.json` 中、且你信任的公钥验证。
+```bash
+python scripts/verify_evidence_package.py patrol-<run_id>.zip --public-keys signing-keys.trusted.json
+```
+
+`--public-keys` 是 `GET /api/compliance/signing-keys` 的存档副本（也可用 `--keys-url`）；环境变量里设置 `AUDIT_SIGNING_KEY` 时同时校验 HMAC。该工具：
+
+1. 按 `manifest.json.file_hashes` 重算每个成员的 SHA-256（未列出的成员判失败）。
+2. 用受信公钥校验 `signatures.json` 中的 Ed25519 签名；包内 `signing-keys.json` 的每个公钥都必须在受信集合中。
+3. 提供密钥时校验 `HMAC-SHA256(AUDIT_SIGNING_KEY, manifest.json 原始字节)`。
 
 不要把 HMAC 密钥发到浏览器或第三方校验工具。
 
@@ -172,21 +178,21 @@ Actuator：名字必须恰为 `ops-actuator`，可见性必须为 `global`（修
 
 ### 结果未知的修复
 
-`unknown` 表示平台无法证明写操作是否发生（响应丢失、回执无效、调用中会话结束）。原操作身份（`rem:{id}`、operation id、payload digest、目标 UID）保持冻结；唯一允许的后续动作是 `get_operation`，由内核对该修复执行 Run 的恢复流程发起（见[执行内核](../architecture/execution-kernel.md)）。当前副本数对得上不算证明。日志读不到时先修 Actuator 的 RBAC/存储；注解丢失或目标被重建的情况保持 `unknown`。`not_applied` 是终态：重试需要新提案和新审批。取消 Run 永远不能证明效果未发生。
+`unknown` 表示平台无法证明写操作是否发生（响应丢失、回执无效、查询时 Actuator 不可达、已应用但缺执行后观测）。原操作身份（`rem:{id}`、operation id、payload digest、目标 UID）保持冻结；唯一允许的后续动作是 `get_operation`，由内核 effect reconciler（lane `execution-effects`）针对该修复执行 Run 发起（见[执行内核](../architecture/execution-kernel.zh-CN.md)）。`ACTUATOR_EVIDENCE_CONFLICT`（回执互相矛盾）永远不会自动结清，需人工审阅证据。当前副本数对得上不算证明。日志读不到时先修 Actuator 的 RBAC/存储；注解丢失或目标被重建的情况保持 `unknown`。`not_applied` 是终态：重试需要新提案和新审批。取消 Run 永远不能证明效果未发生。
 
 ### 复检卡住
 
-没有复检 Run 的 `executed` 修复由内核 `patrol-recheck` worker 重试（最多 5 次，带退避）；`POST /api/patrol-remediations/{id}/retry-recheck` 可再强制一次。此时该 Pack 不能有其他活跃 Run。
+没有复检 Run 的 `executed` 修复由内核 lane `patrol-recheck` 重试（最多 5 次，带退避；每次失败记 `recheck_dispatch_failed`，第五次之后不再自动重试）。`POST /api/patrol-remediations/{id}/retry-recheck` 会清零计数并再强制一次。此时该 Pack 不能有其他活跃 Run。
 
 ## 验证
 
-CI（`.github/workflows/ci.yml`）在 `ops-collector/`、`ops-actuator/` 中执行 `uv run pytest -q`（"Ops Collector tests"、"Ops Actuator tests" 两个 job），并跑完整 API 测试。本地：
+CI（`.github/workflows/ci.yml`）在 `ops-collector/`、`ops-actuator/` 中执行 `uv run pytest -q`（"Ops Collector tests"、"Ops Actuator tests" 两个 job），跑完整 API 测试，并在 "Deployment render" 中分别启用两个服务渲染 Helm、渲染两个 Kustomize base。本地：
 
 ```bash
 make test-patrol        # ops-collector 测试 + 巡检 API 单测
 make test-actuator      # ops-actuator 测试 + 修复相关 API 测试
 helm template opencitadel deploy/helm/opencitadel --namespace opencitadel \
-  --values values.production.yaml \
+  --set publicUrl=https://citadel.example.com \
   --set opsCollector.enabled=true --set opsActuator.enabled=true >/dev/null
 kubectl kustomize deploy/kustomize/ops-collector >/dev/null
 kubectl kustomize deploy/kustomize/ops-actuator >/dev/null
@@ -206,20 +212,26 @@ kubectl kustomize deploy/kustomize/ops-actuator >/dev/null
 | 验证：`Collector tool policy missing` / `not fixed read-only` | MCP 服务器上的工具策略 |
 | 验证：`output schema hash mismatch` | Collector 镜像改了 envelope schema；更新 Pack 的 `output_schema_hash` |
 | 验证：`namespace outside Pack scope` / `raw probe arguments are forbidden` | Pack 探针参数 |
+| 验证：`Validation Run terminated: <code>` | 内核验证 Run 失败或被取消；检查内核健康后重新验证 |
 | 检查 `error`，错误码 `PROBE_DENIED` / `NAMESPACE_DENIED` | Collector 中 id 未登记或命名空间不在白名单 |
 | 检查 `error`，错误码 `EVIDENCE_INCOMPLETE` | 探针没有返回必需的证据类型 |
 | 检查 `error`，错误码 `UPSTREAM_*`、`AUTH_FAILED`、`TARGET_NOT_FOUND` | 登记目标是否可达、NetworkPolicy 出站 |
+| 检查 `error`，错误码 `COLLECTOR_CALL_FAILED` | 对 Collector 的 MCP 调用失败（连接、超时、响应格式错误） |
+| Run `failed`，带 `summary.error_code` | 内核 Run 在定稿前结束；查看执行 Run 的失败码 |
 | 定稿时 `collectorCapabilityMismatch` | Collector 以不同清单重新部署；重新验证并激活 |
 | 触发：`runAlreadyActive` / `packNotActive` / `admissionPaused` | 活跃 Run、Pack 状态、Operations Policy |
 | 没有定时 Run | Pack 为 `active` 且 `schedule.enabled`、调度器在运行、时区 |
 | 提案：`actuatorServerMissing` | `ops-actuator` 未以 global 注册或已停用 |
+| 提案：`capabilityBaselineUnavailable` / 契约错误 | Actuator 不可达，或其清单缺 `effect_contract` v2、所请求动作或 Pack 的 `target_ref` |
 | 提案：`actionNotAllowed` | Finding 的探针不是 `k8s_*` |
 | 提案：`workloadMissing` | 请求中传 `workload` |
 | 提案：`disabled` / `policyDenied` | `patrol.remediation`、策略等级/法定人数、`PREVIEW_REQUIRED` |
 | Activity `POLICY_DENIED` / `POLICY_DRIFT` / `KILL_SWITCH` | 模式已改为非 `enabled`、策略修订版变化、kill switch |
-| 修复 `failed`，错误码 `CAPABILITY_DRIFT` / `TOOL_PREVIEW_CHANGED` | 审批后 Actuator 重新部署或 workload 变化；重新提案 |
+| Activity `TOOL_PREPARATION_FAILED` | `plan_operation` 重算失败（Actuator 或 API server 不可达）；会重试，不发送 |
+| 修复 `failed`，错误码 `CAPABILITY_DRIFT` | 提案后 Actuator 重新部署；重新提案 |
+| `TOOL_PREVIEW_CHANGED` 后再次要求审批 | 审批后 workload 已变化；审批新计划。超过预览变更上限时 Run 失败（`TOOL_PREVIEW_UNSTABLE`） |
 | Actuator `TARGET_DENIED` / `KIND_MISMATCH` / `REPLICAS_OUT_OF_BOUNDS` | `OPS_ACTUATOR_ALLOWED_WORKLOADS` |
 | Actuator `OPERATION_JOURNAL_UNAVAILABLE` | 日志 Role、命名空间配额、API server 可达性 |
-| 保留期清理不运行 | 调度 leader 租约、`patrol_retention` 取值 |
+| 保留期清理不运行 | 执行内核调度租约（`scheduler:patrol-retention`）、`patrol_retention` 取值 |
 
 日志和审计记录带 Run、Pack、会话、检查和修复 id，但从不包含 token 或请求头。

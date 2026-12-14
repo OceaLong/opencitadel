@@ -95,7 +95,8 @@ make configure             # 只写 .env，不启动任何服务
 5. 带 `--demo` 时把 `local,patrol,demo` 写入 `.env` 的 profile，并在 API 容器内运行
    `python -m app.seed_demo`。可选的 `DEMO_INFERENCE_BASE_URL`、
    `DEMO_INFERENCE_CREDENTIAL`、`DEMO_INFERENCE_MODEL`、`DEMO_INFERENCE_PROVIDER`
-   让 seed 顺带注册推理 Endpoint；留空则跳过。
+   （默认 `openai`）从 API 容器环境读取，需写进 `.env`；配置后 seed 顺带注册推理
+   Endpoint，留空则跳过。
 6. 打印访问地址（默认 `http://localhost:8088`）、登录邮箱，以及仅在首次成功启动时
    打印一次的管理员初始密码。
 
@@ -128,7 +129,7 @@ Execution / Operations Policy 头版本，后续迁移保留已有头版本。
 | `ENV` | `development` | `production` 启用严格密钥校验（见下） |
 | `STORAGE_PROVIDER` | `minio` | 腾讯云 COS 用 `cos`，并填 `COS_SECRET_ID`、`COS_SECRET_KEY`、`COS_REGION`、`COS_BUCKET`；此时 `COMPOSE_PROFILES` 去掉 `local` |
 | `MINIO_PUBLIC_ENDPOINT` | 空 | 模型可直接抓取图片的地址；留空则图片以 base64 内联 |
-| `TRUSTED_PROXY_CIDRS` | 空 | 允许携带 `X-Forwarded-For` 的对端 |
+| `TRUSTED_PROXY_CIDRS` | `127.0.0.1/32,::1/128` | 允许携带 `X-Forwarded-For` 的对端；显式设为空则不信任任何对端 |
 | `OUTBOUND_ALLOWED_PORTS` | `80,443,8080,8443,8090,8091,11434` | API/内核出站客户端可连接的端口 |
 | `OUTBOUND_PRIVATE_HOST_ALLOWLIST` | 空 | 精确的私网主机名（例如内部 Ollama） |
 | `CORS_ORIGINS` | 空 | 默认经 Nginx 同源访问 |
@@ -141,9 +142,11 @@ Execution / Operations Policy 头版本，后续迁移保留已有头版本。
 
 `ENV=production` 时，`DeploymentSettings`（`api/core/config.py`）在以下条件不满足时
 拒绝启动：`API_KEY_SECRET`、`JWT_SECRET`、`SESSION_SECRET`、`AUDIT_SIGNING_KEY`
-非占位值、至少 32 字符且互不相同；已设置 `SECRETS_KEK` 与 `SANDBOX_TOKEN_SEED`；
-`COOKIE_SECURE` 为 true（即 HTTPS Origin）；数据库密码至少 16 字符；
-`REDIS_PASSWORD` 至少 16 字符；MinIO 不使用 `minioadmin`；设置了管理员邮箱时其初始
+非占位值、至少 32 字符且互不相同；已设置 `SECRETS_KEK` 且与上述密钥不同；
+`SANDBOX_TOKEN_SEED`（以及设置了 `SANDBOX_BROKER_URL` 时的 `SANDBOX_BROKER_TOKEN`）
+至少 32 字符；`COOKIE_SECURE` 为 true（即 HTTPS Origin）；数据库密码至少 16 字符；
+`REDIS_PASSWORD` 至少 16 字符；`STORAGE_PROVIDER=minio` 时两个 MinIO 密钥都不是
+`minioadmin`；迁移进程显式配置了迁移凭据；设置了管理员邮箱时其初始
 密码至少 12 字符；`TRUSTED_PROXY_CIDRS` 不含宽泛私网段（请填写入口代理的精确地址或
 /24 及更窄的子网）。
 
@@ -367,7 +370,11 @@ Origin（`publicUrl`、`env.FRONTEND_BASE_URL` 或启用的 `ingress.host`）时
 凭据首次安装时生成到按角色拆分的 Secret，升级时复用；`helm template` 无法查询已有
 Secret，需显式传入或使用 `existingSecrets`。NOTES 会给出读取首个管理员登录信息的命令。
 Ingress 默认关闭：把 `/api` 路由到 `<release>-api:8000`，`/` 路由到
-`<release>-ui:3000`。完整取值见 [Chart README](../../deploy/helm/opencitadel/README.zh-CN.md)。
+`<release>-ui:3000`。以下可选开关默认都关闭：`pdb.enabled`（API 与内核的
+PodDisruptionBudget）、`monitoring.serviceMonitor` / `monitoring.prometheusRule` /
+`monitoring.grafanaDashboards`（见[可观测性](observability.zh-CN.md)）、
+`observability.otel.*`（对应 `OTEL_*` 变量）、`evidenceSigning.*`（仅注入 API 的证据
+签名密钥预置）和 `backup.enabled`。完整取值见 [Chart README](../../deploy/helm/opencitadel/README.zh-CN.md)。
 Ops Collector 与 Actuator 也可用 `deploy/kustomize/` 单独部署，见
 [Ops Patrol 运维](ops-patrol.zh-CN.md)。
 
@@ -414,7 +421,8 @@ bash scripts/restore.sh backups/2026-12-11 restore_drill_20261211
 请把数据卷挂到另一个隔离项目，从密钥管理系统重新设置角色密码，保留原加密与签名密钥，
 并在接受前检查登录、会话历史、一份知识库文档、一份已导出的证据包和待处理审批。
 
-Helm 的 `backup.enabled` CronJob 只是把数据库 `pg_dump` 到 PVC。备份工具的回归测试
+Helm 的 `backup.enabled` CronJob 只是把数据库 `pg_dump` 到 PVC（`backup.schedule`
+默认 `0 2 * * *`，`backup.retention` 保留 7 份）。备份工具的回归测试
 无需 Docker：
 `python3 -m unittest discover -s scripts/tests -p test_backup_tooling.py -v`。
 

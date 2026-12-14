@@ -22,7 +22,7 @@ span 不由请求处理器产生。执行内核的 formal projector
 | --- | --- | --- |
 | `RunCompleted` / `RunFailed` / `RunCancelled` | `invoke_agent <family>` | `gen_ai.operation.name=invoke_agent`、`gen_ai.agent.id`（manifest 摘要）、`gen_ai.agent.name`、`gen_ai.conversation.id`、`opencitadel.run.id`、`opencitadel.run.parent_id`、`opencitadel.run.purpose` |
 | `ActivityCompleted` / `ActivityFailed` / `ActivityOutcomeUnknown` / `ActivityCancelled`（工具与子 Run 类 Activity） | `execute_tool <tool>` | `gen_ai.tool.name`、`gen_ai.tool.call.id`、`gen_ai.tool.type`（`mcp`、`a2a`、`code.execute` 为 `code`，其余为 native）、`opencitadel.effect`、`opencitadel.effect.state` |
-| `phase=settlement` 的 `ModelUsageRecorded` | `chat <model>`；上下文压缩为 `compact` | `gen_ai.provider.name`、`gen_ai.request.model`、`gen_ai.response.model`、`gen_ai.response.finish_reasons`、`gen_ai.usage.input_tokens` / `output_tokens` / `cache_read_input_tokens`、`opencitadel.stream.ttft_ms`、`opencitadel.context.manifest_digest`、`opencitadel.budget.reserved` |
+| `phase=settlement` 的 `ModelUsageRecorded` | `chat <model>`；上下文压缩为 `compact` | `gen_ai.provider.name`、`gen_ai.request.model`、`gen_ai.response.model`、`gen_ai.response.finish_reasons`、`gen_ai.usage.input_tokens` / `output_tokens` / `cache_read_input_tokens`、`opencitadel.stream.ttft_ms`、`opencitadel.context.manifest_digest`、`opencitadel.budget.reserved`；`compact` 另带 `opencitadel.compaction.ordinal` |
 | `ApprovalDecided` / `ApprovalExpired` | `approval.wait` | `opencitadel.approval.batch_id`、`opencitadel.approval.decision`、`opencitadel.approval.wait_ms`、`opencitadel.approval.tier`、`opencitadel.policy.decision` |
 
 派生规则：
@@ -98,7 +98,7 @@ python -m app.rebuild_execution_projection --scope user:<user_id> --reexport-spa
 | --- | --- | --- |
 | `OTEL_ENABLED` | `false` | 安装 OTel provider；关闭时任何进程都不发 span、日志或 OTLP 指标。 |
 | `OTEL_SERVICE_NAME` | `opencitadel-api` | `service.name` resource 属性（内核默认取同一个值）。 |
-| `OTEL_EXPORTER_ENDPOINT` | 空 | OTLP/gRPC 端点，如 `http://opencitadel-otel-collector:4317`。为空时不挂 span/log exporter。 |
+| `OTEL_EXPORTER_ENDPOINT` | 空 | OTLP/gRPC 端点，如 `http://opencitadel-otel-collector:4317`。为空时不挂 span/log exporter，OTLP 指标 reader 退回 SDK 默认端点。 |
 | `OTEL_CAPTURE_CONTENT` | `none` | `none` 或 `redacted_preview`（见上）。 |
 | `OTEL_REEXPORT_ON_REBUILD` | `false` | 重建 CLI `--reexport-spans` 的默认值。 |
 | `OTEL_TRACE_URL_TEMPLATE` | 空 | 含 `{trace_id}` 的 trace 查看器 URL。 |
@@ -151,7 +151,7 @@ Service 暴露 `executionKernel.metricsPort`（默认 `9108`），内核 Network
 | --- | --- | --- |
 | HTTP | `api/app/interfaces/observability/http_metrics.py` | `http_requests_total{method,route,status}`、`http_request_duration_seconds{method,route}`；`route` 是路由模板或 `<unmatched>`，从不用原始路径。 |
 | 认证 / 安全 | `api/app/interfaces/observability/security_metrics.py` | `auth_login_failures_total`、`auth_token_rejected_total`、`csrf_failures_total`、`rate_limit_rejected_total`、`service_key_auth_failures_total` |
-| 内核健康 | `api/app/infrastructure/observability/execution_metrics.py` | `execution_inbox_rows`、`execution_outbox_lag_seconds`、`execution_outbox_redelivery_rows`、`execution_timer_lag_seconds`、`execution_activity_rows`、`execution_effect_*`、`execution_projector_cursor_lag`、`execution_activity_lease_events_total`、`execution_replay_failures_total`、`execution_poisoned_runs_total`、`execution_lane_duration_seconds`、`execution_approval_audit_parked_rows` |
+| 内核健康 | `api/app/infrastructure/observability/execution_metrics.py` | `execution_inbox_rows`、`execution_inbox_oldest_age_seconds`、`execution_activity_oldest_age_seconds`、`execution_outbox_lag_seconds`、`execution_outbox_redelivery_rows`、`execution_timer_lag_seconds`、`execution_activity_rows`、`execution_effect_*`、`execution_projector_cursor_lag`、`execution_activity_lease_events_total`、`execution_replay_failures_total`、`execution_poisoned_runs_total`、`execution_poisoned_scopes_total`、`execution_optimistic_conflicts_total`、`execution_projection_credential_redactions_total`、`execution_lane_duration_seconds`、`execution_approval_audit_parked_rows` |
 | 模型时延 | 同上 | `execution_model_ttft_seconds{provider}`、`execution_stream_result_mismatch_total{provider}`、`execution_round_parallelism`、`execution_policy_decisions_total{decision,tier}` |
 | Token | `api/app/infrastructure/observability/llm_metrics.py` | `llm_tokens_total{model,type}`，`type` 取 `input`、`output`、`cache_read`、`cache_write`；`model` 是配置的模型名，不用 provider 返回的版本号。 |
 | OTel 导出 | `api/app/infrastructure/observability/genai_exporter.py` | `execution_otel_spans_exported_total`、`execution_otel_export_errors_total` |

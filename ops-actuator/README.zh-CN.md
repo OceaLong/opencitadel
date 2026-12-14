@@ -93,7 +93,7 @@ uv sync --frozen
 uv run pytest -q
 ```
 
-CI 的 "Ops Actuator tests" job 执行这条命令。`tests/test_rbac_baseline.py` 校验随仓库发布的 Kustomize 和夹具 RBAC 以及出站端口。真实恢复测试需要一次性 `kind-opencitadel-patrol-*` context，仅限本地：
+CI 的 "Ops Actuator tests" job 执行这条命令。`make test-actuator` 会连同 API 侧的修复、Activity worker 和 RBAC 测试一起运行。`tests/test_rbac_baseline.py` 校验随仓库发布的 Kustomize 和夹具 RBAC 以及出站端口。真实恢复测试需要一次性 `kind-opencitadel-patrol-*` context，仅限本地：
 
 ```bash
 ACTUATOR_K8S_INTEGRATION=1 \
@@ -109,4 +109,4 @@ uv run pytest -q tests/integration/test_operation_recovery.py
 - [Ops Patrol 架构](../docs/architecture/ops-patrol.zh-CN.md)
 - [Ops Patrol 运维手册](../docs/operations/ops-patrol.zh-CN.md)
 - [教程 06](../docs/tutorials/06-ops-patrol.zh-CN.md)
-- [治理](../docs/architecture/governance.md)
+- [治理](../docs/architecture/governance.zh-CN.md)

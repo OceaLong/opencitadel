@@ -108,7 +108,7 @@ These ids are the ones the built-in `kubernetes-baseline-v1` template references
 docker compose --profile patrol up -d --build opencitadel-ops-collector
 ```
 
-The Compose service passes only target ref, namespaces, token, HTTP probes and dependencies, and mounts no kubeconfig; Kubernetes tools return errors there. For a real cluster use Helm (`opsCollector.enabled=true`) or `deploy/kustomize/ops-collector` (empty token Secret, must be filled). Deployment, RBAC and NetworkPolicy details: [Ops Patrol operations](../docs/operations/ops-patrol.md).
+The Compose service passes only target ref, namespaces, token, HTTP probes and dependencies, and mounts no kubeconfig; Kubernetes tools return errors there. Its defaults register the probes `primary-endpoint` and `demo-console` and the dependencies `primary-dependencies` and `demo-console-tcp`, which is what the built-in `compose-services-baseline-v1` template checks. The HTTP process needs `OPS_COLLECTOR_TOKEN` (32+ characters); `make configure` / `make quickstart` generate it in a new `.env`. For a real cluster use Helm (`opsCollector.enabled=true`) or `deploy/kustomize/ops-collector` (empty token Secret, must be filled). Deployment, RBAC and NetworkPolicy details: [Ops Patrol operations](../docs/operations/ops-patrol.md).
 
 Development over stdio:
 
@@ -125,7 +125,7 @@ cd ops-collector
 uv run pytest -q
 ```
 
-CI runs this in the "Ops Collector tests" job. `tests/integration/test_golden_fixtures.py` checks the fixture structure in CI; its live cases only run inside the local kind lab (`make test-patrol-fixtures`, see [demo/patrol](../demo/patrol/README.md)).
+CI runs this in the "Ops Collector tests" job; `make test-patrol` adds the API-side Pack, assertion-engine and Patrol Run tests. `tests/integration/test_golden_fixtures.py` checks the fixture structure in CI; its live cases only run inside the local kind lab (`make test-patrol-fixtures`, see [demo/patrol](../demo/patrol/README.md)).
 
 ## Related
 
